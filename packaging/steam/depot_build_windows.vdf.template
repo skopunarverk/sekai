@@ -1,0 +1,17 @@
+// SteamPipe Windows x86_64 depot template for Sekai.
+// Copy to `depot_build_windows.vdf` and replace DepotID before running steamcmd.
+
+"DepotBuild"
+{
+    "DepotID" "REPLACE_WITH_WINDOWS_DEPOT_ID"
+    "ContentRoot" "../../dist/steam/content/windows"
+
+    "FileMapping"
+    {
+        "LocalPath" "*"
+        "DepotPath" "."
+        "recursive" "1"
+    }
+
+    "FileExclusion" "*.pdb"
+}

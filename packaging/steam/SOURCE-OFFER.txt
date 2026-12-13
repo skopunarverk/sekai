@@ -1,0 +1,50 @@
+Sekai - Free & Open-Source Software Notice (GNU AGPL-3.0-only)
+================================================================
+
+Sekai is distributed free of charge as Free and Open-Source Software under the
+GNU Affero General Public License, version 3.0 only (AGPL-3.0-only).
+
+Exact Build & Corresponding Source Identification
+-------------------------------------------------
+Package Version: @SEKAI_VERSION@
+Git Commit SHA : @SEKAI_GIT_SHA@
+Tree Status    : @SEKAI_TREE_STATUS@
+Source Tree URL: https://github.com/skopunarverk/sekai/tree/@SEKAI_GIT_REF@
+Source Archive : https://github.com/skopunarverk/sekai/archive/@SEKAI_GIT_REF@.tar.gz
+
+Note: Formal public releases (Steam / GitHub Releases) MUST be built from a
+clean, tagged, publicly pushed git commit with `--locked` dependencies so the
+exact Corresponding Source URL above reproduces this binary under AGPL Section 6(d).
+
+You may download, inspect, build, modify, and redistribute Sekai under the terms
+of the GNU AGPL-3.0-only license included alongside this application in:
+
+    licenses/LICENSE-AGPL-3.0
+
+Upstream & Third-Party Notices
+------------------------------
+- Civ Atlas terrain crate (AGPL-3.0-only):
+    licenses/NOTICE-ATLAS.md
+    licenses/civ-atlas-terrain/LICENSE
+    licenses/civ-atlas-terrain/NOTICE.md
+    licenses/civ-atlas-terrain/licenses/*
+- Original Sekai / eframe template notices:
+    licenses/LICENSE-MIT
+    licenses/LICENSE-APACHE
+- plotbiomes Whittaker-Ricklefs biome polygons (MIT):
+    licenses/LICENSE-plotbiomes
+- Sekai bundled cartographic & UI fonts (SIL Open Font License 1.1; copyright &
+  foundry attributions in licenses/fonts/README.md):
+    licenses/fonts/OFL.txt
+    licenses/fonts/README.md
+- Embedded epaint_default_fonts (0.31.1) font licenses:
+    licenses/epaint-default-fonts/UFL.txt                      (Ubuntu-Light, Ubuntu Font Licence 1.0)
+    licenses/epaint-default-fonts/Hack-Regular.txt             (Hack, MIT / Bitstream Vera)
+    licenses/epaint-default-fonts/NotoEmoji-OFL.txt            (Noto Emoji, SIL OFL 1.1)
+    licenses/epaint-default-fonts/emoji-icon-font-mit-license.txt (emoji-icon-font, MIT, John Slegers)
+
+Generated Works
+---------------
+Maps, city plans, heightmaps, water masks, and climate/mineral data generated
+by Sekai are free to use for personal, tabletop RPG, literary, and commercial
+game projects without any additional license restrictions.

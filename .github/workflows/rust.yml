@@ -30,8 +30,8 @@ jobs:
     name: Check wasm32
     runs-on: ubuntu-latest
     env:
-      RUSTFLAGS: --cfg getrandom_backend="wasm_js"
-      RUSTDOCFLAGS: --cfg getrandom_backend="wasm_js"
+      RUSTFLAGS: -D warnings --cfg getrandom_backend="wasm_js"
+      RUSTDOCFLAGS: -D warnings --cfg getrandom_backend="wasm_js"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -160,15 +160,21 @@ jobs:
 
       - name: Build for Windows
         if: matrix.os == 'windows-latest'
+        env:
+          SEKAI_BUILD_GIT_SHA: ${{ github.sha }}
+          SEKAI_BUILD_GIT_DIRTY: "0"
         run: |
           $env:CROSS_NO_WARNINGS=0
-          cross build --verbose --release --target=${{ matrix.TARGET }}
+          cross build --verbose --release --locked --target=${{ matrix.TARGET }}
         shell: pwsh
 
       - name: Build for macOS and Linux
         if: matrix.os != 'windows-latest'
+        env:
+          SEKAI_BUILD_GIT_SHA: ${{ github.sha }}
+          SEKAI_BUILD_GIT_DIRTY: "0"
         run: |
-          CROSS_NO_WARNINGS=0 cross build --verbose --release --target=${{ matrix.TARGET }}
+          CROSS_NO_WARNINGS=0 cross build --verbose --release --locked --target=${{ matrix.TARGET }}
 
       - name: Rename
         run: cp target/${{ matrix.TARGET }}/release/${{ env.BINARY_NAME }}${{ matrix.EXTENSION }} ${{ env.BINARY_NAME }}-${{ matrix.TARGET }}${{ matrix.EXTENSION }}
@@ -194,6 +200,9 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Package self-contained AGPL nightly archives & checksums
+        run: bash packaging/steam/package-release-archives.sh artifacts release-assets "${GITHUB_SHA}" "${GITHUB_SHA}"
+
       - name: Delete old nightly tag
         run: |
           git tag -d nightly || true
@@ -201,16 +210,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload all binaries to nightly release
+      - name: Upload all archives to nightly release
         uses: svenstaro/upload-release-action@v2
         with:
           repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: artifacts/*
+          file: release-assets/*
           file_glob: true
           tag: nightly
           release_name: Nightly Build
           body: |
             Automated nightly build from the latest commit on main branch.
+            Each platform archive bundles the binary, `SOURCE-OFFER.txt`, and the complete `licenses/` tree.
 
             **Commit:** ${{ github.sha }}
           prerelease: true
@@ -232,19 +242,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Generate checksums
-        run: |
-          cd artifacts
-          sha256sum * > SHA256SUMS.txt
+      - name: Package self-contained AGPL release archives & checksums
+        run: bash packaging/steam/package-release-archives.sh artifacts release-assets "${GITHUB_SHA}" "${GITHUB_REF_NAME}"
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" artifacts/* --clobber
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
               --title "Sekai ${GITHUB_REF_NAME}" \
               --generate-notes
           fi

@@ -17,6 +17,8 @@ pub mod ui;
 /// Renderer-neutral, read-only world presentation contracts.
 pub mod view;
 pub mod world;
+#[cfg(not(target_arch = "wasm32"))]
+pub use app::show_fatal_error_dialog;
 pub use app::TemplateApp;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]

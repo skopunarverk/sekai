@@ -1,0 +1,31 @@
+// SteamPipe App Build configuration template for Sekai (Free & Open-Source, DRM-free).
+//
+// 1. Copy this file to `packaging/steam/app_build.vdf` (git-ignored) and fill in your real
+//    Steam AppID and ONLY the DepotIDs for platforms you have actually staged and verified.
+// 2. Build & assemble depots from a clean, pushed release tag via:
+//      .\packaging\steam\package-steam.ps1
+//      ./packaging/steam/package-steam.sh linux
+//      ./packaging/steam/package-steam.sh macos
+// 3. Preview first (`"Preview" "1"`), then upload with SteamCMD:
+//      steamcmd +login <steam_builder_account> +run_app_build <abs_path>/app_build.vdf +quit
+//
+// Note: Sekai links no proprietary Steamworks SDK binaries. Steam Overlay and Steam Auto-Cloud
+// are configured in the Steamworks web portal without linking SDK libraries.
+
+"AppBuild"
+{
+    "AppID" "REPLACE_WITH_APP_ID"
+    "Desc" "Sekai v0.3.0 - Free & Open-Source Release (AGPL-3.0)"
+    "BuildOutput" "../../dist/steam/output"
+    "ContentRoot" "../../dist/steam/content"
+    "Preview" "1"
+    "SetLive" ""
+
+    "Depots"
+    {
+        // Enable only the platforms staged under dist/steam/content/<platform>/.
+        "REPLACE_WITH_WINDOWS_DEPOT_ID" "depot_build_windows.vdf"
+        // "REPLACE_WITH_LINUX_DEPOT_ID"   "depot_build_linux.vdf"
+        // "REPLACE_WITH_MACOS_DEPOT_ID"   "depot_build_macos.vdf"
+    }
+}

@@ -1,8 +1,13 @@
 [package]
 name = "sekai"
 default-run = "sekai"
-version = "0.2.0"
-authors = ["Emil Ernerfeldt <emil.ernerfeldt@gmail.com>"]
+version = "0.3.0"
+authors = ["Sekai Contributors <dyzdyz010@gmail.com>"]
+description = "Free, open-source spherical fantasy world & atlas generator built with Rust, egui, and wgpu."
+homepage = "https://skopunarverk.github.io/sekai/"
+repository = "https://github.com/skopunarverk/sekai"
+keywords = ["map-generator", "worldbuilding", "procedural", "cartography", "wgpu"]
+categories = ["graphics", "rendering", "simulation"]
 edition = "2021"
 license = "AGPL-3.0-only"
 include = [

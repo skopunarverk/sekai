@@ -189,25 +189,25 @@ pub struct GlobalMapSvgInput<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MapLayout {
-    width_px: u32,
-    height_px: u32,
-    map_x: f64,
-    map_y: f64,
-    map_w: f64,
-    map_h: f64,
-    full_bounds: ProjectionBounds,
-    view_min_x: f64,
-    view_max_x: f64,
-    view_min_y: f64,
-    view_max_y: f64,
-    is_viewport: bool,
-    zoom_factor: f64,
-    px_per_rad: f64,
+pub(super) struct MapLayout {
+    pub(super) width_px: u32,
+    pub(super) height_px: u32,
+    pub(super) map_x: f64,
+    pub(super) map_y: f64,
+    pub(super) map_w: f64,
+    pub(super) map_h: f64,
+    pub(super) full_bounds: ProjectionBounds,
+    pub(super) view_min_x: f64,
+    pub(super) view_max_x: f64,
+    pub(super) view_min_y: f64,
+    pub(super) view_max_y: f64,
+    pub(super) is_viewport: bool,
+    pub(super) zoom_factor: f64,
+    pub(super) px_per_rad: f64,
 }
 
 impl MapLayout {
-    fn from_options(opts: &GlobalMapSvgOptions) -> Self {
+    pub(super) fn from_options(opts: &GlobalMapSvgOptions) -> Self {
         let width_px = opts.width_px.clamp(1_024, 4_096);
         let full_bounds = opts.projection.bounds();
         let full_span_x = (full_bounds.max_x() - full_bounds.min_x()).max(1.0e-6);
@@ -515,12 +515,12 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
 
 /// Rasterizes the high-resolution shaded relief + active composite overlay backdrop inside the
 /// active view extent, matching the live GPU renderer's exact color formulas.
-fn rasterize_global_backdrop(
+pub(super) fn rasterize_global_backdrop(
     input: &GlobalMapSvgInput<'_>,
     opts: &GlobalMapSvgOptions,
     layout: &MapLayout,
 ) -> (u32, u32, Vec<u8>) {
-    let rw = opts.raster_width_px.clamp(512, 2_400);
+    let rw = opts.raster_width_px.clamp(512, 4_096);
     let aspect = layout.map_w / layout.map_h.max(1.0);
     let rh = ((f64::from(rw) / aspect).round() as u32).max(256);
     let total = (rw as usize) * (rh as usize);
@@ -858,6 +858,20 @@ fn write_graticule(
     let _ = writeln!(out, "</g>");
 }
 
+/// Maps river channel width (m) to the 3 print-grade cartographic stroke buckets (SSOT shared
+/// between vector SVG and raster PNG exporters).
+#[inline]
+pub(super) fn river_width_bucket(width_m: Option<f32>) -> usize {
+    let w = width_m.unwrap_or(120.0);
+    if w >= 650.0 {
+        2
+    } else if w >= 220.0 {
+        1
+    } else {
+        0
+    }
+}
+
 fn write_rivers(
     out: &mut String,
     rivers: &[RiverPolylineSegment],
@@ -874,14 +888,7 @@ fn write_rivers(
         ) else {
             continue;
         };
-        let w = seg.width_m.unwrap_or(120.0);
-        let bucket = if w >= 650.0 {
-            2
-        } else if w >= 220.0 {
-            1
-        } else {
-            0
-        };
+        let bucket = river_width_bucket(seg.width_m);
         for [p0, p1] in project_spherical_arc_split_at_seam(projection, a, b) {
             let s0 = layout.proj_to_svg(f64::from(p0[0]), f64::from(p0[1]));
             let s1 = layout.proj_to_svg(f64::from(p1[0]), f64::from(p1[1]));
@@ -1031,6 +1038,42 @@ fn write_human_segment_layer(
     let _ = writeln!(out, "</g>");
 }
 
+/// Classifies whether a resource trade route should be drawn and whether it is international
+/// (`Some(true)`) or domestic (`Some(false)`). Shared SSOT between SVG and PNG exporters.
+pub(super) fn classify_trade_corridor(
+    m: &crate::world::human::RouteTradeMetrics,
+    species_list: &[crate::world::natural::MineralSpec],
+    focused_idx: Option<usize>,
+    category_filter: Option<MineralCategory>,
+    max_flow: f32,
+) -> Option<bool> {
+    let flow = if let Some(f) = focused_idx {
+        m.top_species
+            .iter()
+            .find(|c| c.species_index == f)
+            .map_or(0.0, |c| c.flow)
+    } else if let Some(cat) = category_filter {
+        m.top_species
+            .iter()
+            .filter(|c| {
+                species_list
+                    .get(c.species_index)
+                    .is_some_and(|s| s.category == cat)
+            })
+            .map(|c| c.flow)
+            .sum()
+    } else {
+        if !m.is_strategic_corridor {
+            return None;
+        }
+        m.total_flow
+    };
+    if flow <= max_flow * 0.015 {
+        return None;
+    }
+    Some(m.cross_border_flow > 0.25 * m.total_flow.max(1e-6))
+}
+
 fn write_resource_trade_layer(
     out: &mut String,
     data: (
@@ -1120,34 +1163,14 @@ fn write_resource_trade_layer(
     let mut dom_path = String::new();
     let mut dom_last: Option<(f32, f32)> = None;
     for m in trade.route_metrics() {
-        let flow = if let Some(f) = focused_idx {
-            m.top_species
-                .iter()
-                .find(|c| c.species_index == f)
-                .map_or(0.0, |c| c.flow)
-        } else if let Some(cat) = opts.category_filter {
-            m.top_species
-                .iter()
-                .filter(|c| {
-                    species_list
-                        .get(c.species_index)
-                        .is_some_and(|s| s.category == cat)
-                })
-                .map(|c| c.flow)
-                .sum()
-        } else {
-            if !m.is_strategic_corridor {
-                continue;
-            }
-            m.total_flow
-        };
-        if flow <= max_flow * 0.015 {
+        let Some(is_intl) =
+            classify_trade_corridor(m, species_list, focused_idx, opts.category_filter, max_flow)
+        else {
             continue;
-        }
+        };
         let Some(&points) = route_geom.get(&m.route_id) else {
             continue;
         };
-        let is_intl = m.cross_border_flow > 0.25 * m.total_flow.max(1e-6);
         let (dst, last) = if is_intl {
             (&mut intl_path, &mut intl_last)
         } else {

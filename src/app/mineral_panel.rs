@@ -3,6 +3,7 @@
 //! future cities, cultures, and trade configuration panels.
 
 use crate::ui::field::localization as text;
+use crate::ui::i18n::{is_english, tr};
 use crate::ui::spherical::MineralViewState;
 use crate::ui::theme::{self, DomainAccent};
 use crate::world::natural::{
@@ -58,14 +59,21 @@ pub(super) fn show_world_data_config_group(
     theme::section_card(
         ui,
         Some(DomainAccent::Warn),
-        Some("世界数据配置"),
+        Some(crate::ui::i18n::tr("世界数据配置", "World Data Config")),
         |ui| {
             let total_deposits = layer.map_or(0, |l| l.deposits().len());
             let enabled_count = catalog.species.iter().filter(|s| s.enabled).count();
-            let header = format!(
-                "矿藏配置（{enabled_count}/{} 种 · {total_deposits} 处）",
-                catalog.species.len()
-            );
+            let header = if crate::ui::i18n::is_english() {
+                format!(
+                    "Minerals ({enabled_count}/{} types · {total_deposits} deposits)",
+                    catalog.species.len()
+                )
+            } else {
+                format!(
+                    "矿藏配置（{enabled_count}/{} 种 · {total_deposits} 处）",
+                    catalog.species.len()
+                )
+            };
             egui::CollapsingHeader::new(egui::RichText::new(header).size(12.0).strong())
                 .id_salt("world_data_minerals_panel")
                 .default_open(false)
@@ -104,14 +112,15 @@ fn show_mineral_editor_body(
     let mut selected_preset = catalog.preset;
     ui.horizontal(|ui| {
         ui.label(
-            egui::RichText::new("来源预设")
+            egui::RichText::new(tr("来源预设", "Preset"))
                 .size(11.0)
                 .color(theme::rgb(p.ink_secondary)),
         );
         let preset_label = if is_customized {
             format!(
-                "{} · 已自定义",
-                text::localized_mineral_preset(selected_preset)
+                "{} · {}",
+                text::localized_mineral_preset(selected_preset),
+                tr("已自定义", "Custom")
             )
         } else {
             text::localized_mineral_preset(selected_preset).to_owned()
@@ -145,18 +154,25 @@ fn show_mineral_editor_body(
             .inner_margin(egui::Margin::symmetric(6, 5))
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "切换至「{}」将覆盖当前自定义修改，确认？",
-                        text::localized_mineral_preset(target_preset)
-                    ))
+                    egui::RichText::new(if is_english() {
+                        format!(
+                            "Switching to \"{}\" will overwrite custom edits. Continue?",
+                            text::localized_mineral_preset(target_preset)
+                        )
+                    } else {
+                        format!(
+                            "切换至「{}」将覆盖当前自定义修改，确认？",
+                            text::localized_mineral_preset(target_preset)
+                        )
+                    })
                     .size(10.5)
                     .color(theme::rgb(p.status_warn)),
                 );
                 ui.horizontal(|ui| {
-                    if ui.small_button("确认覆盖").clicked() {
+                    if ui.small_button(tr("确认覆盖", "Overwrite")).clicked() {
                         apply_preset_reset(catalog, target_preset, view, editor, outcome);
                     }
-                    if ui.small_button("取消").clicked() {
+                    if ui.small_button(tr("取消", "Cancel")).clicked() {
                         editor.pending_preset_confirm = None;
                     }
                 });
@@ -168,14 +184,21 @@ fn show_mineral_editor_body(
     ui.horizontal_wrapped(|ui| {
         let can_add = catalog.species.len() < MAX_MINERAL_SPECIES;
         if ui
-            .add_enabled(can_add, egui::Button::new("+ 新增矿种").small())
+            .add_enabled(
+                can_add,
+                egui::Button::new(tr("+ 新增矿种", "+ Add Mineral")).small(),
+            )
             .clicked()
         {
             let new_id = catalog.next_custom_id();
             let display_num = catalog.species.len() + 1;
             catalog.species.push(MineralSpec::new_custom(
                 new_id.clone(),
-                format!("自定义矿藏 {display_num}"),
+                if is_english() {
+                    format!("Custom Mineral {display_num}")
+                } else {
+                    format!("自定义矿藏 {display_num}")
+                },
             ));
             editor.editing_species_id = Some(new_id);
             editor.pending_preset_confirm = None;
@@ -185,14 +208,14 @@ fn show_mineral_editor_body(
                 outcome.overlay_dirty = true;
             }
         }
-        if is_customized && ui.small_button("重置为预设").clicked() {
+        if is_customized && ui.small_button(tr("重置为预设", "Reset Preset")).clicked() {
             editor.pending_preset_confirm = Some(catalog.preset);
         }
         if ui
             .small_button(if editor.show_json_drawer {
-                "收起 JSON"
+                tr("收起 JSON", "Hide JSON")
             } else {
-                "JSON 导入/导出"
+                tr("JSON 导入/导出", "JSON Import/Export")
             })
             .clicked()
         {
@@ -203,9 +226,9 @@ fn show_mineral_editor_body(
             }
         }
         let map_label = if view.show_deposits || view.mineral_mode {
-            "隐藏矿点"
+            tr("隐藏矿点", "Hide Pins")
         } else {
-            "地图显示"
+            tr("地图显示", "Show on Map")
         };
         if ui.small_button(map_label).clicked() {
             if view.show_deposits || view.mineral_mode {
@@ -225,9 +248,12 @@ fn show_mineral_editor_body(
     if editor.show_json_drawer {
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new("可复制保存或粘贴自定义矿藏 JSON 配置：")
-                .size(10.5)
-                .color(theme::rgb(p.ink_secondary)),
+            egui::RichText::new(tr(
+                "可复制保存或粘贴自定义矿藏 JSON 配置：",
+                "Copy or paste a custom mineral catalog JSON:",
+            ))
+            .size(10.5)
+            .color(theme::rgb(p.ink_secondary)),
         );
         egui::ScrollArea::vertical()
             .id_salt("mineral_json_scroll")
@@ -241,22 +267,32 @@ fn show_mineral_editor_body(
                 );
             });
         ui.horizontal(|ui| {
-            if ui.small_button("从当前刷新").clicked() {
+            if ui.small_button(tr("从当前刷新", "Refresh")).clicked() {
                 match catalog.to_json_pretty() {
                     Ok(json) => {
                         editor.json_buffer = json;
-                        editor.status_message = Some((false, "已导出当前配置".into()));
+                        editor.status_message = Some((
+                            false,
+                            tr("已导出当前配置", "Exported current catalog").into(),
+                        ));
                     }
                     Err(err) => {
-                        editor.status_message = Some((true, format!("当前配置未通过校验：{err}")));
+                        editor.status_message = Some((
+                            true,
+                            format!(
+                                "{}：{err}",
+                                tr("当前配置未通过校验", "Catalog validation failed")
+                            ),
+                        ));
                     }
                 }
             }
-            if ui.small_button("复制到剪贴板").clicked() {
+            if ui.small_button(tr("复制到剪贴板", "Copy")).clicked() {
                 ui.ctx().copy_text(editor.json_buffer.clone());
-                editor.status_message = Some((false, "已复制到剪贴板".into()));
+                editor.status_message =
+                    Some((false, tr("已复制到剪贴板", "Copied to clipboard").into()));
             }
-            if ui.small_button("应用 JSON").clicked() {
+            if ui.small_button(tr("应用 JSON", "Apply JSON")).clicked() {
                 match MineralCatalogSpec::from_json_str(&editor.json_buffer) {
                     Ok(parsed) => {
                         *catalog = parsed;
@@ -270,11 +306,16 @@ fn show_mineral_editor_body(
                         }
                         editor.status_message = Some((
                             false,
-                            format!("已导入 {} 种矿藏配置", catalog.species.len()),
+                            if is_english() {
+                                format!("Imported {} mineral types", catalog.species.len())
+                            } else {
+                                format!("已导入 {} 种矿藏配置", catalog.species.len())
+                            },
                         ));
                     }
                     Err(err) => {
-                        editor.status_message = Some((true, format!("导入失败：{err}")));
+                        editor.status_message =
+                            Some((true, format!("{}：{err}", tr("导入失败", "Import failed"))));
                     }
                 }
             }
@@ -294,7 +335,11 @@ fn show_mineral_editor_body(
         if err.species_id().is_none() {
             ui.colored_label(
                 theme::rgb(p.status_error),
-                egui::RichText::new(format!("配置校验未通过：{err}")).size(10.5),
+                egui::RichText::new(format!(
+                    "{}：{err}",
+                    tr("配置校验未通过", "Catalog validation failed")
+                ))
+                .size(10.5),
             );
         }
     }
@@ -332,11 +377,7 @@ fn show_mineral_editor_body(
                 ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(swatch_rect, 2.5, swatch_color);
 
-            let display_name = if spec.name.trim().is_empty() {
-                spec.id.as_str()
-            } else {
-                spec.name.as_str()
-            };
+            let display_name = text::localized_mineral_display_name(spec);
             let name_text =
                 egui::RichText::new(display_name)
                     .size(11.5)
@@ -351,7 +392,11 @@ fn show_mineral_editor_body(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button(if is_editing { "收起" } else { "编辑" })
+                    .small_button(if is_editing {
+                        tr("收起", "Hide")
+                    } else {
+                        tr("编辑", "Edit")
+                    })
                     .clicked()
                 {
                     editor.editing_species_id = if is_editing {
@@ -360,8 +405,11 @@ fn show_mineral_editor_body(
                         Some(spec.id.clone())
                     };
                 }
-                if theme::soft_pill(ui, is_focused, "聚焦", DomainAccent::Warn)
-                    .on_hover_text("仅在地图高亮该矿种点位（不覆盖手动热力图开关）")
+                if theme::soft_pill(ui, is_focused, tr("聚焦", "Focus"), DomainAccent::Warn)
+                    .on_hover_text(tr(
+                        "仅在地图高亮该矿种点位（不覆盖手动热力图开关）",
+                        "Highlight only this mineral on the map (without overriding heatmap toggle)",
+                    ))
                     .clicked()
                 {
                     view.focused_species_id = if is_focused {
@@ -479,7 +527,7 @@ fn show_single_species_editor(
         .num_columns(2)
         .spacing([6.0, 3.0])
         .show(ui, |ui| {
-            ui.label("名称");
+            ui.label(tr("名称", "Name"));
             let name_resp = ui.add(egui::TextEdit::singleline(&mut spec.name).desired_width(120.0));
             track_widget_response(ui, &name_resp, outcome, false);
             ui.end_row();
@@ -488,12 +536,13 @@ fn show_single_species_editor(
                 ui.label("");
                 ui.colored_label(
                     theme::rgb(p.status_error),
-                    egui::RichText::new("名称需为 1–64 个字符").size(10.0),
+                    egui::RichText::new(tr("名称需为 1–64 个字符", "Name must be 1–64 characters"))
+                        .size(10.0),
                 );
                 ui.end_row();
             }
 
-            ui.label("分类");
+            ui.label(tr("分类", "Category"));
             egui::ComboBox::from_id_salt(format!("mineral_cat_{}", spec.id))
                 .selected_text(text::localized_mineral_category(spec.category))
                 .width(120.0)
@@ -516,7 +565,7 @@ fn show_single_species_editor(
                 });
             ui.end_row();
 
-            ui.label("色标");
+            ui.label(tr("色标", "Color"));
             let color_resp = ui.color_edit_button_srgb(&mut spec.color_srgb);
             if color_resp.changed() {
                 outcome.catalog_edited = true;
@@ -526,7 +575,7 @@ fn show_single_species_editor(
             }
             ui.end_row();
 
-            ui.label("海陆域");
+            ui.label(tr("海陆域", "Domain"));
             egui::ComboBox::from_id_salt(format!("mineral_dom_{}", spec.id))
                 .selected_text(text::localized_mineral_domain(spec.domain))
                 .width(120.0)
@@ -549,7 +598,7 @@ fn show_single_species_editor(
                 });
             ui.end_row();
 
-            ui.label("尺度模式");
+            ui.label(tr("尺度模式", "Pattern"));
             egui::ComboBox::from_id_salt(format!("mineral_pat_{}", spec.id))
                 .selected_text(text::localized_mineral_pattern(spec.pattern))
                 .width(120.0)
@@ -572,20 +621,20 @@ fn show_single_species_editor(
                 });
             ui.end_row();
 
-            ui.label("目标上限");
+            ui.label(tr("目标上限", "Target Cap"));
             let count_resp = ui.add(
                 egui::Slider::new(&mut spec.target_count, 0..=MAX_DEPOSITS_PER_SPECIES).integer(),
             );
             track_widget_response(ui, &count_resp, outcome, heatmap_visible);
             ui.end_row();
 
-            ui.label("最低适宜度");
+            ui.label(tr("最低适宜度", "Min Suit."));
             let suit_resp =
                 ui.add(egui::Slider::new(&mut spec.min_suitability, 0.05..=0.95).fixed_decimals(2));
             track_widget_response(ui, &suit_resp, outcome, heatmap_visible);
             ui.end_row();
 
-            ui.label("最小间距");
+            ui.label(tr("最小间距", "Min Spacing"));
             let space_resp = ui.add(
                 egui::Slider::new(&mut spec.min_spacing_km, 50.0..=5_000.0)
                     .suffix(" km")
@@ -596,124 +645,137 @@ fn show_single_species_editor(
         });
 
     ui.add_space(3.0);
-    egui::CollapsingHeader::new("成矿通路亲和度（S = max(w·E)）")
-        .id_salt(format!("mineral_aff_{}", spec.id))
-        .default_open(true)
-        .show(ui, |ui| {
-            let aff = &mut spec.affinities;
-            for (genesis, value) in [
-                (MineralGenesis::SubductionArc, &mut aff.subduction_arc),
-                (MineralGenesis::CollisionOrogen, &mut aff.collision_orogen),
-                (MineralGenesis::ContinentalRift, &mut aff.continental_rift),
-                (MineralGenesis::OceanicRidge, &mut aff.oceanic_ridge),
-                (MineralGenesis::VolcanicHotspot, &mut aff.volcanic_hotspot),
-                (MineralGenesis::CratonShield, &mut aff.craton_shield),
-                (MineralGenesis::SedimentaryBasin, &mut aff.sedimentary_basin),
-                (MineralGenesis::RiverPlacer, &mut aff.river_placer),
-                (MineralGenesis::Meteoritic, &mut aff.meteoritic),
-            ] {
-                let resp = ui.add(
-                    egui::Slider::new(value, 0.0..=1.0)
-                        .text(text::localized_mineral_genesis(genesis))
-                        .fixed_decimals(2),
-                );
-                track_widget_response(ui, &resp, outcome, heatmap_visible);
-            }
-            if aff.max_weight() <= 0.0
-                || row_error.and_then(MineralSpecError::field) == Some(MineralSpecField::Affinities)
-            {
+    egui::CollapsingHeader::new(tr(
+        "成矿通路亲和度（S = max(w·E)）",
+        "Metallogenic Affinities (S = max(w·E))",
+    ))
+    .id_salt(format!("mineral_aff_{}", spec.id))
+    .default_open(true)
+    .show(ui, |ui| {
+        let aff = &mut spec.affinities;
+        for (genesis, value) in [
+            (MineralGenesis::SubductionArc, &mut aff.subduction_arc),
+            (MineralGenesis::CollisionOrogen, &mut aff.collision_orogen),
+            (MineralGenesis::ContinentalRift, &mut aff.continental_rift),
+            (MineralGenesis::OceanicRidge, &mut aff.oceanic_ridge),
+            (MineralGenesis::VolcanicHotspot, &mut aff.volcanic_hotspot),
+            (MineralGenesis::CratonShield, &mut aff.craton_shield),
+            (MineralGenesis::SedimentaryBasin, &mut aff.sedimentary_basin),
+            (MineralGenesis::RiverPlacer, &mut aff.river_placer),
+            (MineralGenesis::Meteoritic, &mut aff.meteoritic),
+        ] {
+            let resp = ui.add(
+                egui::Slider::new(value, 0.0..=1.0)
+                    .text(text::localized_mineral_genesis(genesis))
+                    .fixed_decimals(2),
+            );
+            track_widget_response(ui, &resp, outcome, heatmap_visible);
+        }
+        if aff.max_weight() <= 0.0
+            || row_error.and_then(MineralSpecError::field) == Some(MineralSpecField::Affinities)
+        {
+            ui.colored_label(
+                theme::rgb(p.status_error),
+                egui::RichText::new(tr(
+                    "至少需保留 1 项大于 0 的成矿亲和度",
+                    "At least one affinity weight must be > 0",
+                ))
+                .size(10.0),
+            );
+        }
+    });
+
+    egui::CollapsingHeader::new(tr(
+        "地表海拔 / 气温 / 干湿硬门槛（可选）",
+        "Elevation / Temp / Aridity Thresholds (Optional)",
+    ))
+    .id_salt(format!("mineral_env_{}", spec.id))
+    .default_open(false)
+    .show(ui, |ui| {
+        optional_bound_row(
+            ui,
+            tr("最低海拔", "Min Elev"),
+            &mut spec.elevation_min_m,
+            1_400.0,
+            -8_000.0..=8_000.0,
+            " m",
+            outcome,
+            heatmap_visible,
+        );
+        optional_bound_row(
+            ui,
+            tr("最高海拔", "Max Elev"),
+            &mut spec.elevation_max_m,
+            1_200.0,
+            -8_000.0..=8_000.0,
+            " m",
+            outcome,
+            heatmap_visible,
+        );
+        optional_bound_row(
+            ui,
+            tr("最低年均温", "Min Temp"),
+            &mut spec.temperature_min_c,
+            4.0,
+            -45.0..=45.0,
+            " °C",
+            outcome,
+            heatmap_visible,
+        );
+        optional_bound_row(
+            ui,
+            tr("最高年均温", "Max Temp"),
+            &mut spec.temperature_max_c,
+            -3.0,
+            -45.0..=45.0,
+            " °C",
+            outcome,
+            heatmap_visible,
+        );
+        optional_bound_row(
+            ui,
+            tr("最低干湿指数", "Min Aridity"),
+            &mut spec.aridity_min,
+            0.65,
+            0.0..=10.0,
+            "",
+            outcome,
+            heatmap_visible,
+        );
+        optional_bound_row(
+            ui,
+            tr("最高干湿指数", "Max Aridity"),
+            &mut spec.aridity_max,
+            0.50,
+            0.0..=10.0,
+            "",
+            outcome,
+            heatmap_visible,
+        );
+        if let Some(err) = row_error {
+            if matches!(
+                err.field(),
+                Some(
+                    MineralSpecField::ElevationRange
+                        | MineralSpecField::TemperatureRange
+                        | MineralSpecField::AridityRange
+                )
+            ) {
                 ui.colored_label(
                     theme::rgb(p.status_error),
-                    egui::RichText::new("至少需保留 1 项大于 0 的成矿亲和度").size(10.0),
+                    egui::RichText::new(format!("{err}")).size(10.0),
                 );
             }
-        });
-
-    egui::CollapsingHeader::new("地表海拔 / 气温 / 干湿硬门槛（可选）")
-        .id_salt(format!("mineral_env_{}", spec.id))
-        .default_open(false)
-        .show(ui, |ui| {
-            optional_bound_row(
-                ui,
-                "最低海拔",
-                &mut spec.elevation_min_m,
-                1_400.0,
-                -8_000.0..=8_000.0,
-                " m",
-                outcome,
-                heatmap_visible,
-            );
-            optional_bound_row(
-                ui,
-                "最高海拔",
-                &mut spec.elevation_max_m,
-                1_200.0,
-                -8_000.0..=8_000.0,
-                " m",
-                outcome,
-                heatmap_visible,
-            );
-            optional_bound_row(
-                ui,
-                "最低年均温",
-                &mut spec.temperature_min_c,
-                4.0,
-                -45.0..=45.0,
-                " °C",
-                outcome,
-                heatmap_visible,
-            );
-            optional_bound_row(
-                ui,
-                "最高年均温",
-                &mut spec.temperature_max_c,
-                -3.0,
-                -45.0..=45.0,
-                " °C",
-                outcome,
-                heatmap_visible,
-            );
-            optional_bound_row(
-                ui,
-                "最低干湿指数",
-                &mut spec.aridity_min,
-                0.65,
-                0.0..=10.0,
-                "",
-                outcome,
-                heatmap_visible,
-            );
-            optional_bound_row(
-                ui,
-                "最高干湿指数",
-                &mut spec.aridity_max,
-                0.50,
-                0.0..=10.0,
-                "",
-                outcome,
-                heatmap_visible,
-            );
-            if let Some(err) = row_error {
-                if matches!(
-                    err.field(),
-                    Some(
-                        MineralSpecField::ElevationRange
-                            | MineralSpecField::TemperatureRange
-                            | MineralSpecField::AridityRange
-                    )
-                ) {
-                    ui.colored_label(
-                        theme::rgb(p.status_error),
-                        egui::RichText::new(format!("{err}")).size(10.0),
-                    );
-                }
-            }
-        });
+        }
+    });
 
     if allow_delete {
         ui.add_space(4.0);
         if ui
-            .small_button(egui::RichText::new("删除此矿种").color(theme::rgb(p.status_error)))
+            .small_button(
+                egui::RichText::new(tr("删除此矿种", "Delete Mineral"))
+                    .color(theme::rgb(p.status_error)),
+            )
             .clicked()
         {
             *deleted = true;

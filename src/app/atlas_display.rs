@@ -332,6 +332,7 @@ impl FieldDocument for AtlasFieldDocument {
 
 pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
     let snapshot = document.snapshot();
+    use crate::ui::i18n::{is_english, tr};
     let params = snapshot.fine_terrain().coarse_terrain().params();
     let p = crate::ui::theme::palette(ui);
     let label_col = |ui: &mut egui::Ui, s: &str| {
@@ -345,25 +346,33 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
         .num_columns(2)
         .spacing([10.0, 2.5])
         .show(ui, |ui| {
-            label_col(ui, "已发布种子");
+            label_col(ui, tr("已发布种子", "Published Seed"));
             ui.label(
                 egui::RichText::new(params.seed.to_string())
                     .monospace()
                     .size(11.5),
             );
             ui.end_row();
-            label_col(ui, "格元数量");
+            label_col(ui, tr("格元数量", "Cells"));
             ui.label(
-                egui::RichText::new(format!(
-                    "{}（请求 {}）",
-                    document.surface().cells().len(),
-                    params.cells
-                ))
+                egui::RichText::new(if is_english() {
+                    format!(
+                        "{} (req. {})",
+                        document.surface().cells().len(),
+                        params.cells
+                    )
+                } else {
+                    format!(
+                        "{}（请求 {}）",
+                        document.surface().cells().len(),
+                        params.cells
+                    )
+                })
                 .monospace()
                 .size(11.5),
             );
             ui.end_row();
-            label_col(ui, "气候求解");
+            label_col(ui, tr("气候求解", "Climate"));
             ui.label(
                 egui::RichText::new(text::atlas_climate_quality_label(
                     document.quality_profile(),
@@ -372,18 +381,26 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 .size(11.0),
             );
             ui.end_row();
-            label_col(ui, "板块数量");
+            label_col(ui, tr("板块数量", "Plates"));
             ui.label(
-                egui::RichText::new(format!(
-                    "{}（请求 {}）",
-                    snapshot.tectonics().plate_count(),
-                    params.plates
-                ))
+                egui::RichText::new(if is_english() {
+                    format!(
+                        "{} (req. {})",
+                        snapshot.tectonics().plate_count(),
+                        params.plates
+                    )
+                } else {
+                    format!(
+                        "{}（请求 {}）",
+                        snapshot.tectonics().plate_count(),
+                        params.plates
+                    )
+                })
                 .monospace()
                 .size(11.5),
             );
             ui.end_row();
-            label_col(ui, "河段 / 湖泊");
+            label_col(ui, tr("河段 / 湖泊", "Rivers / Lakes"));
             ui.label(
                 egui::RichText::new(format!(
                     "{} / {}",
@@ -397,7 +414,7 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
             let sr = document.settlement_routes();
             let land_route_count = sr.routes().iter().filter(|r| r.tier.is_land()).count();
             let water_route_count = sr.routes().len().saturating_sub(land_route_count);
-            label_col(ui, "聚落 / 陆路 / 水运 / 关隘");
+            label_col(ui, tr("聚落 / 陆路 / 水运 / 关隘", "Cities/Roads/Sea/Pass"));
             ui.label(
                 egui::RichText::new(format!(
                     "{} / {} / {} / {}",
@@ -411,7 +428,7 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
             );
             ui.end_row();
             let civ = document.civilization();
-            label_col(ui, "自然州 / 文化 / 政权");
+            label_col(ui, tr("自然州 / 文化 / 政权", "Regions/Cultures/States"));
             let civ_text = if civ.mode().is_civilization() {
                 format!(
                     "{} / {} / {}",
@@ -420,96 +437,129 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                     civ.polities().len()
                 )
             } else {
-                "纯地理模式（未启用）".to_owned()
+                tr("纯地理模式（未启用）", "Geographic mode (off)").to_owned()
             };
             ui.label(egui::RichText::new(civ_text).monospace().size(11.5));
             ui.end_row();
         });
     ui.add_space(2.0);
-    ui.collapsing(text::ATLAS_SOURCE_DETAILS_LABEL, |ui| {
-        ui.label(text::atlas_source_version(
-            civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
-            civ_atlas_terrain::UPSTREAM_REVISION,
-        ));
-        let climate_resolution = document.climate_face_resolution();
-        let climate_spacing_m =
-            climate_resolution.map_or(document.source_cell_spacing_m(), |face_resolution| {
-                crate::generators::natural::climate_grid_spacing_m(
-                    document.surface().radius().get(),
-                    face_resolution,
-                )
-            });
-        ui.label(text::atlas_source_scales(
-            crate::world::natural::ATLAS_FINE_SCALE.pixels_per_unit(),
-            document.source_cell_spacing_m(),
-            climate_resolution,
-            climate_spacing_m,
-        ));
-        ui.weak(text::ATLAS_DISPLAY_LOD_HINT);
-        ui.label(text::atlas_source_water(
-            snapshot.rivers().len(),
-            snapshot.lakes().len(),
-            snapshot.initial_water_inventory_m3(),
-        ));
-        if let Some((min, max)) = document.river_flow_range {
-            ui.label(text::atlas_current_flow_range(min, max));
-        }
-        ui.weak(text::ATLAS_HYDROLOGY_HINT);
-    });
-    ui.collapsing(text::ATLAS_MONTHLY_RUNOFF_LABEL, |ui| {
-        let id = ui.make_persistent_id("atlas_budget_month");
-        let mut month = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or(1);
-        if ui
-            .add(
-                egui::Slider::new(&mut month, 1..=crate::world::natural::CLIMATE_MONTH_COUNT)
-                    .text(text::ATLAS_BUDGET_MONTH_LABEL),
-            )
-            .changed()
-        {
-            ui.data_mut(|data| data.insert_temp(id, month));
-        }
-        let rates = snapshot.runoff_budget().monthly_terms_m3_s(month - 1);
-        egui::Grid::new("atlas_monthly_runoff").show(ui, |ui| {
-            for (label, rate) in text::ATLAS_RUNOFF_TERMS.into_iter().zip(rates) {
-                ui.label(label);
-                ui.monospace(format!("{rate:.2}"));
-                ui.end_row();
+    ui.collapsing(
+        tr(text::ATLAS_SOURCE_DETAILS_LABEL, "Source, Scale & Scope"),
+        |ui| {
+            ui.label(text::atlas_source_version(
+                civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
+                civ_atlas_terrain::UPSTREAM_REVISION,
+            ));
+            let climate_resolution = document.climate_face_resolution();
+            let climate_spacing_m =
+                climate_resolution.map_or(document.source_cell_spacing_m(), |face_resolution| {
+                    crate::generators::natural::climate_grid_spacing_m(
+                        document.surface().radius().get(),
+                        face_resolution,
+                    )
+                });
+            ui.label(text::atlas_source_scales(
+                crate::world::natural::ATLAS_FINE_SCALE.pixels_per_unit(),
+                document.source_cell_spacing_m(),
+                climate_resolution,
+                climate_spacing_m,
+            ));
+            ui.weak(tr(
+                text::ATLAS_DISPLAY_LOD_HINT,
+                "Elevation & coastlines refine continuously on zoom; wind and biome follow source cells.",
+            ));
+            ui.label(text::atlas_source_water(
+                snapshot.rivers().len(),
+                snapshot.lakes().len(),
+                snapshot.initial_water_inventory_m3(),
+            ));
+            if let Some((min, max)) = document.river_flow_range {
+                ui.label(text::atlas_current_flow_range(min, max));
             }
-        });
-        ui.weak(text::ATLAS_MONTHLY_RUNOFF_HINT);
-    });
-    ui.collapsing(text::P4_WATER_ENERGY_BUDGET_LABEL, |ui| {
-        let budget = snapshot.climate().budget_report();
-        ui.label(format!(
-            "{}：{} {:.3} {}｜{} {:.3} {}",
-            text::P4_PRECIPITATION_REFERENCE_LABEL,
-            text::P4_GLOBAL_DAILY_MEAN_LABEL,
-            budget.precipitation_global_mean_mm_day(),
-            text::P4_WATER_FLUX_UNIT,
-            text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
-            budget.evaporation_global_mean_mm_day() - budget.precipitation_global_mean_mm_day(),
-            text::P4_WATER_FLUX_UNIT,
-        ));
-        ui.label(format!(
-            "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
-            text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
-            budget.evaporation_precipitation_relative_imbalance(),
-            text::P4_ASR_LABEL,
-            budget.absorbed_shortwave_global_mean_w_m2(),
-            text::P4_RADIATIVE_FLUX_UNIT,
-            text::P4_OLR_LABEL,
-            budget.outgoing_longwave_global_mean_w_m2(),
-            text::P4_RADIATIVE_FLUX_UNIT,
-        ));
-        ui.label(format!(
-            "{}：{:+.3} {}｜{}：{:.3}",
-            text::P4_TOA_NET_LABEL,
-            budget.toa_net_radiation_global_mean_w_m2(),
-            text::P4_RADIATIVE_FLUX_UNIT,
-            text::P4_PLANETARY_ALBEDO_LABEL,
-            budget.planetary_albedo_global_mean(),
-        ));
-    });
+            ui.weak(tr(
+                text::ATLAS_HYDROLOGY_HINT,
+                "Coastlines & lakes use fine-bed connectivity; lakes deduct Priestley-Taylor evaporation.",
+            ));
+        },
+    );
+    ui.collapsing(
+        tr(
+            text::ATLAS_MONTHLY_RUNOFF_LABEL,
+            "Global Monthly Runoff (m³/s)",
+        ),
+        |ui| {
+            let id = ui.make_persistent_id("atlas_budget_month");
+            let mut month = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or(1);
+            if ui
+                .add(
+                    egui::Slider::new(&mut month, 1..=crate::world::natural::CLIMATE_MONTH_COUNT)
+                        .text(tr(text::ATLAS_BUDGET_MONTH_LABEL, "Month")),
+                )
+                .changed()
+            {
+                ui.data_mut(|data| data.insert_temp(id, month));
+            }
+            let rates = snapshot.runoff_budget().monthly_terms_m3_s(month - 1);
+            let en_terms = [
+                "Land runoff",
+                "Lake precip.",
+                "Ocean outflow",
+                "Lake evap.",
+                "Lake storage",
+                "Endorheic sink",
+            ];
+            egui::Grid::new("atlas_monthly_runoff").show(ui, |ui| {
+                for ((zh_label, en_label), rate) in text::ATLAS_RUNOFF_TERMS
+                    .into_iter()
+                    .zip(en_terms)
+                    .zip(rates)
+                {
+                    ui.label(tr(zh_label, en_label));
+                    ui.monospace(format!("{rate:.2}"));
+                    ui.end_row();
+                }
+            });
+            ui.weak(tr(
+                text::ATLAS_MONTHLY_RUNOFF_HINT,
+                "Monthly mean flow rates; lakes deduct Priestley-Taylor evaporation.",
+            ));
+        },
+    );
+    ui.collapsing(
+        tr(text::P4_WATER_ENERGY_BUDGET_LABEL, "Water & Energy Budget"),
+        |ui| {
+            let budget = snapshot.climate().budget_report();
+            ui.label(format!(
+                "{}：{} {:.3} {}｜{} {:.3} {}",
+                text::P4_PRECIPITATION_REFERENCE_LABEL,
+                text::P4_GLOBAL_DAILY_MEAN_LABEL,
+                budget.precipitation_global_mean_mm_day(),
+                text::P4_WATER_FLUX_UNIT,
+                text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
+                budget.evaporation_global_mean_mm_day() - budget.precipitation_global_mean_mm_day(),
+                text::P4_WATER_FLUX_UNIT,
+            ));
+            ui.label(format!(
+                "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
+                text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
+                budget.evaporation_precipitation_relative_imbalance(),
+                text::P4_ASR_LABEL,
+                budget.absorbed_shortwave_global_mean_w_m2(),
+                text::P4_RADIATIVE_FLUX_UNIT,
+                text::P4_OLR_LABEL,
+                budget.outgoing_longwave_global_mean_w_m2(),
+                text::P4_RADIATIVE_FLUX_UNIT,
+            ));
+            ui.label(format!(
+                "{}：{:+.3} {}｜{}：{:.3}",
+                text::P4_TOA_NET_LABEL,
+                budget.toa_net_radiation_global_mean_w_m2(),
+                text::P4_RADIATIVE_FLUX_UNIT,
+                text::P4_PLANETARY_ALBEDO_LABEL,
+                budget.planetary_albedo_global_mean(),
+            ));
+        },
+    );
     for metric in snapshot.climate_quality().metrics() {
         if metric.status() == crate::world::natural::QualityMetricStatus::Fail {
             ui.colored_label(
@@ -524,10 +574,11 @@ pub(super) fn show_author_controls(
     ui: &mut egui::Ui,
     inputs: &mut super::authoring::AuthorInputs,
 ) -> bool {
+    use crate::ui::i18n::tr;
     use civ_atlas_terrain::TerrainShape;
     let mut focused = false;
     ui.horizontal(|ui| {
-        ui.label(text::ATLAS_INTEGER_LABELS[0]);
+        ui.label(tr(text::ATLAS_INTEGER_LABELS[0], "Source Cell Count"));
         focused |= ui
             .add(
                 egui::DragValue::new(&mut inputs.atlas_shape.cells)
@@ -541,7 +592,8 @@ pub(super) fn show_author_controls(
         (atlas_climate_model_profile(profile) == ClimateModelProfile::C2LayeredV1)
             .then(|| atlas_climate_face_resolution(profile))
     };
-    egui::ComboBox::from_label(text::ATLAS_QUALITY_LABEL)
+    egui::ComboBox::from_label(tr(text::ATLAS_QUALITY_LABEL, "Quality"))
+        .width(156.0)
         .selected_text(text::atlas_climate_quality_label(
             inputs.formation_quality_profile,
             requested_face_resolution(inputs.formation_quality_profile),
@@ -560,12 +612,16 @@ pub(super) fn show_author_controls(
             }
         })
         .response
-        .on_hover_text(text::ATLAS_PERFORMANCE_HINT);
+        .on_hover_text(tr(
+            text::ATLAS_PERFORMANCE_HINT,
+            "Draft/Standard use fast diagnostic climate & tiered coast checks; High runs full coast checks & C2 fluid climate.",
+        ));
     let human_mode_label = |mode: HumanGeographyMode| match mode {
-        HumanGeographyMode::Civilization => "文明政权（M4 · 州·文化·政权）",
-        HumanGeographyMode::Geographic => "纯地理（M2/M3 · 全域宜居）",
+        HumanGeographyMode::Civilization => tr("文明政权（M4）", "Civilizations (M4)"),
+        HumanGeographyMode::Geographic => tr("纯地理（M2/M3）", "Geographic Only"),
     };
-    egui::ComboBox::from_label("人文生成模式")
+    egui::ComboBox::from_label(tr("人文模式", "Human Mode"))
+        .width(156.0)
         .selected_text(human_mode_label(inputs.human_mode))
         .show_ui(ui, |ui| {
             for mode in [
@@ -576,16 +632,20 @@ pub(super) fn show_author_controls(
             }
         })
         .response
-        .on_hover_text(
+        .on_hover_text(tr(
             "文明政权模式先构自然州、气候约束文化圈与距都衰减政权，以无人荒野留白、国都主干官道与国界阻力驱动聚落和路网；纯地理模式仅依物理宜居度全域生成。",
-        );
-    ui.collapsing(text::ATLAS_AUTHOR_DETAILS_LABEL, |ui| {
-        ui.weak(text::ATLAS_AUTHOR_HINT);
+            "Civilizations mode generates regions, climate-constrained cultures, sovereign states & borders; Geographic mode distributes settlements purely by habitability.",
+        ));
+    ui.collapsing(tr(text::ATLAS_AUTHOR_DETAILS_LABEL, "Terrain Shape (Initial Prior)"), |ui| {
+        ui.weak(tr(
+            text::ATLAS_AUTHOR_HINT,
+            "Initial terrain priors (rebuild required); temperature/rainfall only bias initial relief.",
+        ));
         let p = &mut inputs.atlas_shape;
         egui::Grid::new("atlas_author_controls")
             .num_columns(2)
             .show(ui, |ui| {
-                ui.label(text::ATLAS_INTEGER_LABELS[1]);
+                ui.label(tr(text::ATLAS_INTEGER_LABELS[1], "Plate Count"));
                 focused |= ui
                     .add(
                         egui::DragValue::new(&mut p.plates)
@@ -598,7 +658,7 @@ pub(super) fn show_author_controls(
                 if p.continents > max_continents {
                     p.continents = max_continents;
                 }
-                ui.label(text::ATLAS_INTEGER_LABELS[2]);
+                ui.label(tr(text::ATLAS_INTEGER_LABELS[2], "Continents (0 = Auto)"));
                 focused |= ui
                     .add(
                         egui::DragValue::new(&mut p.continents)
@@ -607,49 +667,57 @@ pub(super) fn show_author_controls(
                     )
                     .has_focus();
                 ui.end_row();
-                for (label, value, range) in [
+                for (label_zh, label_en, value, range) in [
                     (
                         text::ATLAS_SHAPE_LABELS[0],
+                        "Initial Land Fraction",
                         &mut p.land_fraction,
                         TerrainShape::LAND_FRACTION_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[1],
+                        "Mountain Strength",
                         &mut p.mountains,
                         TerrainShape::MOUNTAINS_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[2],
+                        "Initial Temp Offset °C",
                         &mut p.temperature,
                         TerrainShape::TEMPERATURE_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[3],
+                        "Initial Rain Multiplier",
                         &mut p.rainfall,
                         TerrainShape::RAINFALL_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[4],
+                        "Continent Gathering",
                         &mut p.gather,
                         TerrainShape::GATHER_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[5],
+                        "Coastline Ruggedness",
                         &mut p.rugged,
                         TerrainShape::RUGGED_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[6],
+                        "Terrain Hardness",
                         &mut p.hardness,
                         TerrainShape::HARDNESS_RANGE,
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[7],
+                        "North / South Bias",
                         &mut p.north,
                         TerrainShape::NORTH_RANGE,
                     ),
                 ] {
-                    ui.label(label);
+                    ui.label(tr(label_zh, label_en));
                     focused |= ui
                         .add(
                             egui::DragValue::new(value)
@@ -661,7 +729,10 @@ pub(super) fn show_author_controls(
                     ui.end_row();
                 }
             });
-        ui.weak(text::ATLAS_SCOPE_HINT);
+        ui.weak(tr(
+            text::ATLAS_SCOPE_HINT,
+            "Terrain uses Earth reference radius; climate quality tier keeps the same source cell count.",
+        ));
     });
     focused
 }

@@ -79,6 +79,7 @@ fn main() -> eframe::Result {
     let acceptance_viewport_requested =
         viewport_inner_size == ACCEPTANCE_NATIVE_VIEWPORT_INNER_SIZE;
     let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Sekai - World & Atlas Generator")
         .with_inner_size(viewport_inner_size)
         .with_decorations(native_viewport_decorated(
             frame_stats.as_deref(),
@@ -125,11 +126,27 @@ fn main() -> eframe::Result {
         viewport,
         ..Default::default()
     };
-    eframe::run_native(
+    // Keep the historical `app_name` (`"Sekai - World Generator"`) so eframe 0.31 continues reading
+    // existing `%APPDATA%\Sekai - World Generator\data\app.ron` user preferences on upgrade.
+    let run_result = eframe::run_native(
         "Sekai - World Generator",
         native_options,
         Box::new(|cc| Ok(Box::new(sekai::TemplateApp::new(cc)))),
-    )
+    );
+    if let Err(err) = &run_result {
+        let message = format!(
+            "Sekai failed to start the graphics renderer.\n\
+             Sekai 无法启动图形渲染器。\n\n\
+             Details / 错误详情:\n{err}\n\n\
+             Troubleshooting / 排查建议:\n\
+             1. Update your GPU driver (DirectX 12, Vulkan, or OpenGL 3.3+).\n\
+             2. Try launching with environment variable WGPU_BACKEND=dx12, vulkan, or gl.\n\
+             3. Report issues at https://github.com/skopunarverk/sekai/issues"
+        );
+        log::error!("{message}");
+        sekai::show_fatal_error_dialog("Sekai - Startup Error / 启动失败", &message);
+    }
+    run_result
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]

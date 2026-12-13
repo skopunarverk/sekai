@@ -13,6 +13,8 @@ pub(crate) mod composite_overlay;
 mod field_document;
 mod frame_stats;
 mod mineral_panel;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native_io;
 mod natural_field_payloads;
 mod pipeline;
 mod project_file;
@@ -26,6 +28,8 @@ mod spherical_formation_display;
 mod spherical_natural_display;
 mod spherical_presentation;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use native_io::show_fatal_error_dialog;
 pub use pipeline::{
     default_spherical_space_spec, AppRuntimeGraph, PersistedWorldOrigin, WorldPipeline,
     PRODUCT_DEFAULT_WORLD_SEED,
@@ -1112,6 +1116,7 @@ pub struct TemplateApp {
     mineral_validation_error: Option<crate::world::natural::MineralSpecError>,
     show_about_window: bool,
     about_attribution_copied: bool,
+    ui_language: Option<crate::ui::i18n::UiLanguage>,
     city_plan_viewer: crate::ui::city_plan::CityPlanViewerState,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
@@ -1127,6 +1132,8 @@ struct AppPersistenceWire<'a> {
     inputs: Option<&'a AuthorInputs>,
     spherical_canvas_state: &'a crate::ui::spherical::SphericalCanvasState,
     reduce_loading_motion: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_language: Option<crate::ui::i18n::UiLanguage>,
 }
 
 const APP_AUTOSAVE_SCHEMA_VERSION: u16 = 2;
@@ -1158,6 +1165,7 @@ struct LegacyAppInputsWire {
     formation_quality_profile: Option<crate::world::natural::NaturalQualityProfile>,
     spherical_canvas_state: crate::ui::spherical::SphericalCanvasState,
     reduce_loading_motion: bool,
+    ui_language: Option<crate::ui::i18n::UiLanguage>,
 }
 
 fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -1187,6 +1195,7 @@ impl serde::Serialize for TemplateApp {
             inputs: Some(self.authoring.draft()),
             spherical_canvas_state: &self.spherical_canvas_state,
             reduce_loading_motion: self.reduce_loading_motion,
+            ui_language: self.ui_language,
         }
         .serialize(serializer)
     }
@@ -1246,6 +1255,7 @@ impl<'de> serde::Deserialize<'de> for TemplateApp {
             authoring,
             spherical_canvas_state: wire.spherical_canvas_state,
             reduce_loading_motion: wire.reduce_loading_motion,
+            ui_language: wire.ui_language,
             ..Self::default()
         })
     }
@@ -1292,6 +1302,7 @@ impl Default for TemplateApp {
             mineral_validation_error: None,
             show_about_window: false,
             about_attribution_copied: false,
+            ui_language: None,
             city_plan_viewer: crate::ui::city_plan::CityPlanViewerState::new(),
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
@@ -1366,6 +1377,12 @@ impl TemplateApp {
             Self::default()
         };
 
+        let initial_lang = app
+            .ui_language
+            .unwrap_or_else(crate::ui::i18n::detect_system_language);
+        app.ui_language = Some(initial_lang);
+        crate::ui::i18n::set_language(initial_lang);
+
         if app.frame_sampler.is_requested_or_enabled()
             && frame_stats::runtime_medium_wind_scenario_requested()
         {
@@ -1376,6 +1393,7 @@ impl TemplateApp {
         app.render_state = cc.wgpu_render_state.clone();
         let viewport_size = cc.egui_ctx.input(|input| input.screen_rect().size());
         app.build_canvas_size = [f64::from(viewport_size.x), f64::from(viewport_size.y)];
+
         if app.frame_sampler.is_requested_or_enabled() {
             let adapter = cc
                 .wgpu_render_state
@@ -3418,19 +3436,54 @@ impl TemplateApp {
         }
     }
 
+    fn dispatch_canvas_action(&mut self, ctx: &egui::Context, action: SphericalCanvasAction) {
+        match action {
+            SphericalCanvasAction::ExportGlobalMapSvg => {
+                self.export_global_map(
+                    ctx,
+                    GlobalMapExportKind::Svg {
+                        viewport_only: false,
+                    },
+                );
+            }
+            SphericalCanvasAction::ExportViewportMapSvg => {
+                self.export_global_map(
+                    ctx,
+                    GlobalMapExportKind::Svg {
+                        viewport_only: true,
+                    },
+                );
+            }
+            SphericalCanvasAction::ExportGlobalMapPng => {
+                self.export_global_map(
+                    ctx,
+                    GlobalMapExportKind::Png {
+                        viewport_only: false,
+                    },
+                );
+            }
+            SphericalCanvasAction::ExportViewportMapPng => {
+                self.export_global_map(
+                    ctx,
+                    GlobalMapExportKind::Png {
+                        viewport_only: true,
+                    },
+                );
+            }
+            SphericalCanvasAction::ExportHeightmapBundle => {
+                self.export_global_map(ctx, GlobalMapExportKind::Heightmap16Bit);
+            }
+            other => self.apply_spherical_action(other),
+        }
+    }
+
     fn show_active_canvas_after_actions(
         &mut self,
         ctx: &egui::Context,
         actions: Vec<SphericalCanvasAction>,
     ) {
         for action in actions {
-            match action {
-                SphericalCanvasAction::ExportGlobalMapSvg => self.export_global_map_svg(ctx, false),
-                SphericalCanvasAction::ExportViewportMapSvg => {
-                    self.export_global_map_svg(ctx, true);
-                }
-                other => self.apply_spherical_action(other),
-            }
+            self.dispatch_canvas_action(ctx, action);
         }
         self.sync_composite_overlay_if_needed();
 
@@ -3535,15 +3588,7 @@ impl TemplateApp {
                 let rect = output.response().rect;
                 self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
                 for action in output.into_actions() {
-                    match action {
-                        SphericalCanvasAction::ExportGlobalMapSvg => {
-                            self.export_global_map_svg(ctx, false);
-                        }
-                        SphericalCanvasAction::ExportViewportMapSvg => {
-                            self.export_global_map_svg(ctx, true);
-                        }
-                        other => self.apply_spherical_action(other),
-                    }
+                    self.dispatch_canvas_action(ctx, action);
                 }
                 self.sync_composite_overlay_if_needed();
                 self.schedule_amplified_detail(rect);
@@ -3831,7 +3876,7 @@ impl eframe::App for TemplateApp {
                     if crate::ui::theme::soft_pill(
                         ui,
                         self.show_about_window,
-                        "关于",
+                        crate::ui::i18n::tr("关于", "About"),
                         crate::ui::theme::DomainAccent::Primary,
                     )
                     .clicked()
@@ -3852,7 +3897,7 @@ impl eframe::App for TemplateApp {
                             if crate::ui::theme::segmented_tab(
                                 ui,
                                 is_dark,
-                                "深色",
+                                crate::ui::i18n::tr("深色", "Dark"),
                                 crate::ui::theme::DomainAccent::Primary,
                                 None,
                             )
@@ -3863,7 +3908,7 @@ impl eframe::App for TemplateApp {
                             if crate::ui::theme::segmented_tab(
                                 ui,
                                 !is_dark,
-                                "浅色",
+                                crate::ui::i18n::tr("浅色", "Light"),
                                 crate::ui::theme::DomainAccent::Primary,
                                 None,
                             )
@@ -3872,12 +3917,39 @@ impl eframe::App for TemplateApp {
                                 ctx.set_theme(egui::ThemePreference::Light);
                             }
                         });
+                        let active_lang = crate::ui::i18n::current_language();
+                        crate::ui::theme::segmented_group(ui, |ui| {
+                            if crate::ui::theme::segmented_tab(
+                                ui,
+                                active_lang == crate::ui::i18n::UiLanguage::EnUs,
+                                "EN",
+                                crate::ui::theme::DomainAccent::Primary,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.ui_language = Some(crate::ui::i18n::UiLanguage::EnUs);
+                                crate::ui::i18n::set_language(crate::ui::i18n::UiLanguage::EnUs);
+                            }
+                            if crate::ui::theme::segmented_tab(
+                                ui,
+                                active_lang == crate::ui::i18n::UiLanguage::ZhCn,
+                                "中文",
+                                crate::ui::theme::DomainAccent::Primary,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.ui_language = Some(crate::ui::i18n::UiLanguage::ZhCn);
+                                crate::ui::i18n::set_language(crate::ui::i18n::UiLanguage::ZhCn);
+                            }
+                        });
                         ui.separator();
                         if has_published_world
                             && crate::ui::theme::soft_pill(
                                 ui,
                                 self.spherical_canvas_state.show_hover_panel(),
-                                "检视栏",
+                                crate::ui::i18n::tr("检视栏", "Inspector"),
                                 crate::ui::theme::DomainAccent::Ok,
                             )
                             .clicked()
@@ -3889,7 +3961,7 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::soft_pill(
                             ui,
                             self.show_left_panel,
-                            "参数栏",
+                            crate::ui::i18n::tr("参数栏", "Controls"),
                             crate::ui::theme::DomainAccent::Primary,
                         )
                         .clicked()
@@ -3951,14 +4023,22 @@ impl eframe::App for TemplateApp {
                     egui::warn_if_debug_build(ui);
                     if let Some(cells) = published_cell_count {
                         let mode_text = match self.spherical_canvas_state.view_mode() {
-                            crate::view::SphericalViewMode::Map => "二维投影",
-                            crate::view::SphericalViewMode::Globe => "三维球体",
+                            crate::view::SphericalViewMode::Map => {
+                                crate::ui::i18n::tr("二维投影", "2D Map")
+                            }
+                            crate::view::SphericalViewMode::Globe => {
+                                crate::ui::i18n::tr("三维球体", "3D Globe")
+                            }
                         };
                         ui.label(
-                            egui::RichText::new(format!("{cells} 单元 · {mode_text}"))
-                                .monospace()
-                                .size(11.0)
-                                .color(crate::ui::theme::rgb(p.ink_muted)),
+                            egui::RichText::new(if crate::ui::i18n::is_english() {
+                                format!("{cells} cells · {mode_text}")
+                            } else {
+                                format!("{cells} 单元 · {mode_text}")
+                            })
+                            .monospace()
+                            .size(11.0)
+                            .color(crate::ui::theme::rgb(p.ink_muted)),
                         );
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3987,18 +4067,26 @@ impl eframe::App for TemplateApp {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(match self.active_runtime_graph {
-                                        Some(AppRuntimeGraph::CivAtlas) => {
-                                            crate::ui::field::localization::ATLAS_SUMMARY_LABEL
-                                        }
+                                        Some(AppRuntimeGraph::CivAtlas) => crate::ui::i18n::tr(
+                                            crate::ui::field::localization::ATLAS_SUMMARY_LABEL,
+                                            "Sekai World · Terrain / Climate / Hydrology / Civilization",
+                                        ),
                                         Some(AppRuntimeGraph::SphericalFormation) => {
-                                            FORMATION_SLICE_STATUS_TEXT
+                                            crate::ui::i18n::tr(
+                                                FORMATION_SLICE_STATUS_TEXT,
+                                                "Pipeline: Space → Tectonics → Relief → Circulation → Coupled Landforms",
+                                            )
                                         }
                                         Some(AppRuntimeGraph::SphericalNaturalFoundation) => {
-                                            CURRENT_SLICE_STATUS_TEXT
+                                            crate::ui::i18n::tr(
+                                                CURRENT_SLICE_STATUS_TEXT,
+                                                "Pipeline: Space → Plates → Relief/Geology → Climate → Hydrology",
+                                            )
                                         }
-                                        None => {
-                                            crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL
-                                        }
+                                        None => crate::ui::i18n::tr(
+                                            crate::ui::field::localization::UNPUBLISHED_WORLD_LABEL,
+                                            "No world published yet",
+                                        ),
                                     })
                                     .size(11.0)
                                     .color(crate::ui::theme::rgb(p.ink_secondary)),
@@ -4009,9 +4097,12 @@ impl eframe::App for TemplateApp {
                         if detail_rebuilding {
                             ui.separator();
                             ui.label(
-                                egui::RichText::new("细节重建中…")
-                                    .size(11.0)
-                                    .color(crate::ui::theme::DomainAccent::Primary.color(p)),
+                                egui::RichText::new(crate::ui::i18n::tr(
+                                    "细节重建中…",
+                                    "Refining LOD…",
+                                ))
+                                .size(11.0)
+                                .color(crate::ui::theme::DomainAccent::Primary.color(p)),
                             );
                         }
                     });
@@ -4044,7 +4135,7 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::segmented_tab(
                             ui,
                             self.sidebar_tab == StudioSidebarTab::World,
-                            "世界生成",
+                            crate::ui::i18n::tr("世界生成", "World"),
                             crate::ui::theme::DomainAccent::Primary,
                             None,
                         )
@@ -4055,7 +4146,7 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::segmented_tab(
                             ui,
                             self.sidebar_tab == StudioSidebarTab::Layers,
-                            "图层投影",
+                            crate::ui::i18n::tr("图层投影", "Layers"),
                             crate::ui::theme::DomainAccent::Climate,
                             has_overlays.then_some(crate::ui::theme::DomainAccent::Climate),
                         )
@@ -4066,7 +4157,7 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::segmented_tab(
                             ui,
                             self.sidebar_tab == StudioSidebarTab::Inspect,
-                            "选中站点",
+                            crate::ui::i18n::tr("选中站点", "Site"),
                             crate::ui::theme::DomainAccent::Terrain,
                             has_selection.then_some(crate::ui::theme::DomainAccent::Terrain),
                         )
@@ -4092,7 +4183,7 @@ impl eframe::App for TemplateApp {
                                     crate::ui::theme::section_card(
                                         ui,
                                         Some(crate::ui::theme::DomainAccent::Primary),
-                                        Some("世界参数"),
+                                        Some(crate::ui::i18n::tr("世界参数", "World Parameters")),
                                         |ui| {
                                             if let Some(legacy_label) =
                                                 legacy_pipeline_label(editing.world_pipeline)
@@ -4114,7 +4205,7 @@ impl eframe::App for TemplateApp {
                                                 ui.add_space(4.0);
                                             }
                                             ui.horizontal(|ui| {
-                                                ui.label("根种子");
+                                                ui.label(crate::ui::i18n::tr("根种子", "Seed"));
                                                 let rejected_text = std::cell::RefCell::new(None);
                                                 let parsed_seed = std::cell::Cell::new(None);
                                                 let exact_seed = editing.world_seed;
@@ -4463,7 +4554,10 @@ impl eframe::App for TemplateApp {
                                                 if crate::ui::theme::primary_button(
                                                     ui,
                                                     !rebuild_blocked,
-                                                    "新种子并重建",
+                                                    crate::ui::i18n::tr(
+                                                        "新种子并重建",
+                                                        "Random Seed & Rebuild",
+                                                    ),
                                                 )
                                                 .on_disabled_hover_text(
                                                     PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
@@ -4475,7 +4569,10 @@ impl eframe::App for TemplateApp {
                                                 if crate::ui::theme::secondary_button(
                                                     ui,
                                                     !rebuild_blocked,
-                                                    "按当前参数重建",
+                                                    crate::ui::i18n::tr(
+                                                        "按当前参数重建",
+                                                        "Rebuild World",
+                                                    ),
                                                 )
                                                 .on_disabled_hover_text(
                                                     PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
@@ -4577,7 +4674,10 @@ impl eframe::App for TemplateApp {
                                         crate::ui::theme::section_card(
                                             ui,
                                             Some(crate::ui::theme::DomainAccent::Terrain),
-                                            Some("已发布世界"),
+                                            Some(crate::ui::i18n::tr(
+                                                "已发布世界",
+                                                "Published World",
+                                            )),
                                             |ui| {
                                                 if presentation.document().atlas().is_none() {
                                                     ui.label(
@@ -4622,7 +4722,10 @@ impl eframe::App for TemplateApp {
                                     self.spherical_presentation.read_resource(|current| {
                                         let Some(presentation) = current.as_ref() else {
                                             crate::ui::theme::tinted_card(ui, |ui| {
-                                                ui.label("请先生成或打开一个世界以配置图层与投影。");
+                                                ui.label(crate::ui::i18n::tr(
+                                                    "请先生成或打开一个世界以配置图层与投影。",
+                                                    "Generate or open a world first to configure layers & projections.",
+                                                ));
                                             });
                                             return;
                                         };
@@ -4822,28 +4925,42 @@ impl TemplateApp {
             return;
         }
         use crate::ui::field::localization as text;
+        use crate::ui::i18n::tr;
         let p = crate::ui::theme::palette_for_ctx(ctx);
         let mut open = self.show_about_window;
-        egui::Window::new("关于 Sekai")
+        egui::Window::new(tr("关于 Sekai", "About Sekai"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(420.0)
+            .default_width(450.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     crate::ui::theme::paint_brand_mark(ui);
                     ui.vertical(|ui| {
+                        let git_sha = env!("SEKAI_GIT_SHA");
+                        let short_sha = &git_sha[..git_sha.len().min(7)];
+                        let dirty_tag = if env!("SEKAI_GIT_DIRTY") == "1" {
+                            "-dirty"
+                        } else {
+                            ""
+                        };
                         ui.label(
-                            egui::RichText::new(format!("Sekai v{}", env!("CARGO_PKG_VERSION")))
-                                .strong()
-                                .size(15.0)
-                                .color(crate::ui::theme::rgb(p.ink_primary)),
+                            egui::RichText::new(format!(
+                                "Sekai v{} ({short_sha}{dirty_tag})",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .strong()
+                            .size(15.0)
+                            .color(crate::ui::theme::rgb(p.ink_primary)),
                         );
                         ui.label(
-                            egui::RichText::new("球面幻想世界地图生成器（Rust · egui · wgpu）")
-                                .size(11.5)
-                                .color(crate::ui::theme::rgb(p.ink_secondary)),
+                            egui::RichText::new(tr(
+                                "免费开源球面幻想世界地图生成器（Rust · egui · wgpu）",
+                                "Free, open-source spherical world & atlas generator (Rust · egui · wgpu)",
+                            ))
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_secondary)),
                         );
                     });
                 });
@@ -4852,16 +4969,19 @@ impl TemplateApp {
                 ui.add_space(6.0);
 
                 ui.label(
-                    egui::RichText::new("作品使用与推荐署名")
+                    egui::RichText::new(tr("作品使用与推荐署名", "Generated Works & Optional Credit"))
                         .strong()
                         .size(12.5)
                         .color(crate::ui::theme::rgb(p.ink_primary)),
                 );
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new(text::SEKAI_ABOUT_ATTRIBUTION_BODY)
-                        .size(11.5)
-                        .color(crate::ui::theme::rgb(p.ink_secondary)),
+                    egui::RichText::new(tr(
+                        text::SEKAI_ABOUT_ATTRIBUTION_BODY,
+                        "Maps, city plans, heightmaps, and climate/mineral exports generated with Sekai are free to use in novels, tabletop RPGs, videos, and commercial or indie games without restriction. Optional attribution:",
+                    ))
+                    .size(11.5)
+                    .color(crate::ui::theme::rgb(p.ink_secondary)),
                 );
                 ui.add_space(6.0);
 
@@ -4884,13 +5004,19 @@ impl TemplateApp {
                     });
                 ui.add_space(5.0);
                 ui.horizontal(|ui| {
-                    if crate::ui::theme::primary_button(ui, true, "复制推荐署名").clicked() {
+                    if crate::ui::theme::primary_button(
+                        ui,
+                        true,
+                        tr("复制推荐署名", "Copy Credit Line"),
+                    )
+                    .clicked()
+                    {
                         ctx.copy_text(text::SEKAI_RECOMMENDED_ATTRIBUTION.to_owned());
                         self.about_attribution_copied = true;
                     }
                     if self.about_attribution_copied {
                         ui.label(
-                            egui::RichText::new("已复制到剪贴板")
+                            egui::RichText::new(tr("已复制到剪贴板", "Copied to clipboard"))
                                 .size(11.0)
                                 .color(crate::ui::theme::DomainAccent::Ok.color(p)),
                         );
@@ -4900,8 +5026,17 @@ impl TemplateApp {
                 ui.add_space(8.0);
                 let mut show_badge = self.spherical_canvas_state.show_attribution_badge();
                 if ui
-                    .checkbox(&mut show_badge, text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL)
-                    .on_hover_text(text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT)
+                    .checkbox(
+                        &mut show_badge,
+                        tr(
+                            text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_LABEL,
+                            "Show corner attribution badge (Sekai)",
+                        ),
+                    )
+                    .on_hover_text(tr(
+                        text::SEKAI_ATTRIBUTION_BADGE_TOGGLE_HINT,
+                        "Displays a subtle cartographic credit in the bottom-right corner; toggle off anytime for clean exports.",
+                    ))
                     .changed()
                 {
                     spherical_actions.push(SphericalCanvasAction::SetAttributionBadgeVisible(
@@ -4913,26 +5048,39 @@ impl TemplateApp {
                 ui.separator();
                 ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new("开源协议与上游致谢")
-                        .strong()
-                        .size(12.0)
-                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                    egui::RichText::new(tr(
+                        "开源协议（AGPL-3.0）与第三方致谢",
+                        "Free & Open-Source License (AGPL-3.0) & Attributions",
+                    ))
+                    .strong()
+                    .size(12.0)
+                    .color(crate::ui::theme::rgb(p.ink_primary)),
                 );
                 ui.add_space(2.0);
                 ui.label(
-                    egui::RichText::new(text::SEKAI_ABOUT_LICENSE_BODY)
-                        .size(11.0)
-                        .color(crate::ui::theme::rgb(p.ink_muted)),
+                    egui::RichText::new(tr(
+                        text::SEKAI_ABOUT_LICENSE_BODY,
+                        "Sekai is free, open-source software distributed under GNU AGPL-3.0-only (see bundled SOURCE-OFFER.txt, licenses/LICENSE-AGPL-3.0, and licenses/NOTICE-ATLAS.md).\n\
+                         Third-party attributions: Civ Atlas terrain (guaner-334/civ-atlas, AGPL-3.0), plotbiomes (MIT), Noto Sans SC / Cinzel / EB Garamond / Source Serif 4 (SIL OFL 1.1), and epaint_default_fonts (Ubuntu-Light UFL 1.0, Hack MIT/Bitstream, Noto Emoji OFL 1.1, emoji-icon-font MIT by John Slegers).",
+                    ))
+                    .size(11.0)
+                    .color(crate::ui::theme::rgb(p.ink_muted)),
                 );
                 ui.add_space(6.0);
+                let git_sha = env!("SEKAI_GIT_SHA");
+                let source_url = if git_sha != "unknown" && env!("SEKAI_GIT_DIRTY") != "1" {
+                    format!("{}/tree/{git_sha}", text::SEKAI_REPO_URL)
+                } else {
+                    text::SEKAI_REPO_URL.to_owned()
+                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.hyperlink_to("作品墙", text::SEKAI_SHOWCASE_URL);
+                    ui.hyperlink_to(tr("作品墙", "Showcase"), text::SEKAI_SHOWCASE_URL);
                     ui.label("·");
-                    ui.hyperlink_to("投稿作品", text::SEKAI_SHOWCASE_SUBMIT_URL);
+                    ui.hyperlink_to(tr("投稿作品", "Submit Map"), text::SEKAI_SHOWCASE_SUBMIT_URL);
                     ui.label("·");
-                    ui.hyperlink_to("GitHub 仓库", text::SEKAI_REPO_URL);
+                    ui.hyperlink_to(tr("GitHub 对应源码", "Corresponding Source"), &source_url);
                     ui.label("·");
-                    ui.hyperlink_to("在线体验（WebGPU）", text::SEKAI_PAGES_URL);
+                    ui.hyperlink_to(tr("在线体验（WebGPU）", "WebGPU Demo"), text::SEKAI_PAGES_URL);
                 });
             });
         if !open {
@@ -4953,16 +5101,80 @@ impl TemplateApp {
         self.city_plan_viewer.show_window(ctx);
     }
 
-    fn export_global_map_svg(&mut self, ctx: &egui::Context, viewport_only: bool) {
+    fn export_global_map(&mut self, ctx: &egui::Context, kind: GlobalMapExportKind) {
         use crate::ui::field::localization as text;
+        use crate::ui::i18n::tr;
         use crate::view::{
-            category_color, render_global_map_svg, scalar_color, AreaLabelLayer,
-            CompositeOverlayLayer, GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope,
-            MapScreenTransform, PreparedFieldKind, SphericalProjectionKind,
+            category_color, render_global_heightmap_bundle, render_global_map_png,
+            render_global_map_svg, scalar_color, AreaLabelLayer, CompositeOverlayLayer,
+            GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope, HeightmapExportOptions,
+            HeightmapSourceInput, MapScreenTransform, PreparedFieldKind, SphericalProjectionKind,
             HYPSOMETRIC_DISPLAY_RADIUS_M,
         };
+        use crate::world::natural::SurfaceWaterKind;
 
-        let seed = self.authoring.draft().world_seed;
+        let viewport_only = matches!(
+            kind,
+            GlobalMapExportKind::Svg {
+                viewport_only: true
+            } | GlobalMapExportKind::Png {
+                viewport_only: true
+            }
+        );
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            if matches!(
+                kind,
+                GlobalMapExportKind::Png { .. } | GlobalMapExportKind::Heightmap16Bit
+            ) {
+                self.spherical_canvas_state
+                    .set_global_export_status(Some(
+                        tr(
+                            "高清 PNG 与 16-bit 高度图文件保存请使用原生桌面版，网页版请使用「导出 SVG」",
+                            "PNG and 16-bit heightmap saving is available in the desktop edition; use SVG on web",
+                        )
+                        .to_owned(),
+                    ));
+                return;
+            }
+        }
+
+        // Read published world identity (never draft authoring seed) and check heightmap support
+        // before prompting or doing expensive raster sampling.
+        let published_meta = self.spherical_presentation.read_resource(|current| {
+            let presentation = current.as_ref()?;
+            let doc = presentation.document();
+            let src = doc.presentation_source();
+            let supports_heightmap = doc.supports_heightmap_export();
+            let fp = doc
+                .atlas()
+                .map(|a| *a.snapshot().fingerprint())
+                .unwrap_or_else(|| *src.build_result_hash().as_bytes());
+            Some((src.root_seed().raw(), fp, supports_heightmap))
+        });
+        let Some((seed, world_fp, supports_heightmap)) = published_meta else {
+            self.spherical_canvas_state.set_global_export_status(Some(
+                tr(
+                    "当前尚无已发布世界，无法导出地图",
+                    "No published world yet; cannot export map",
+                )
+                .to_owned(),
+            ));
+            return;
+        };
+        if matches!(kind, GlobalMapExportKind::Heightmap16Bit) && !supports_heightmap {
+            self.spherical_canvas_state
+                .set_global_export_status(Some(
+                    tr(
+                        "当前世界来源未提供权威地形高程与水体分类，不支持 16-bit 高度图导出",
+                        "This world source does not expose authoritative elevation/water data for 16-bit heightmap export",
+                    )
+                    .to_owned(),
+                ));
+            return;
+        }
+
         let state = &self.spherical_canvas_state;
         let projection = state.presentation_view_state().projection();
         let scope =
@@ -4982,6 +5194,20 @@ impl TemplateApp {
                 GlobalMapSvgScope::FullWorld
             };
         let is_viewport = matches!(scope, GlobalMapSvgScope::Viewport { .. });
+
+        // Native: choose destination path & verify companion-file conflicts BEFORE rendering.
+        #[cfg(not(target_arch = "wasm32"))]
+        let native_target =
+            match pick_global_export_target(kind, seed, projection.kind(), is_viewport) {
+                GlobalExportTargetChoice::Selected(target) => target,
+                GlobalExportTargetChoice::Cancelled => return,
+                GlobalExportTargetChoice::Error(msg) => {
+                    self.spherical_canvas_state
+                        .set_global_export_status(Some(msg));
+                    return;
+                }
+            };
+
         let active_layers = state.composite_layers().to_vec();
         let opacity = state.composite_opacity();
         let selected_month = state.selected_month();
@@ -5004,24 +5230,29 @@ impl TemplateApp {
         };
 
         let proj_label = match projection.kind() {
-            SphericalProjectionKind::EqualEarth => "等面积投影 (Equal Earth)",
-            SphericalProjectionKind::Equirectangular => "等距圆柱投影 (Equirectangular)",
+            SphericalProjectionKind::EqualEarth => {
+                tr("等面积投影 (Equal Earth)", "Equal Earth Projection")
+            }
+            SphericalProjectionKind::Equirectangular => tr(
+                "等距圆柱投影 (Equirectangular)",
+                "Equirectangular Projection",
+            ),
         };
         let mut tags: Vec<&str> = Vec::new();
         if is_viewport {
-            tags.push("当前视野区域图");
+            tags.push(tr("当前视野区域图", "Regional View"));
         }
         if active_layers.contains(&CompositeOverlayLayer::Polities) {
-            tags.push("政权疆界");
+            tags.push(tr("政权疆界", "Polities"));
         }
         if active_layers.contains(&CompositeOverlayLayer::Cultures) {
-            tags.push("生态文化圈");
+            tags.push(tr("生态文化圈", "Cultures"));
         }
         if show_resource_trade {
-            tags.push("资源商路");
+            tags.push(tr("资源商路", "Resource Trade"));
         }
         if show_deposits {
-            tags.push("矿藏分布");
+            tags.push(tr("矿藏分布", "Mineral Deposits"));
         }
         let subtitle = if tags.is_empty() {
             proj_label.to_owned()
@@ -5029,8 +5260,52 @@ impl TemplateApp {
             format!("{proj_label} · {}", tags.join(" / "))
         };
 
-        let svg = self.spherical_presentation.read_resource(|current| {
+        let payload = self.spherical_presentation.read_resource(|current| {
             let presentation = current.as_ref()?;
+            let atlas_doc = presentation.document().atlas();
+
+            if matches!(kind, GlobalMapExportKind::Heightmap16Bit) {
+                let formation_doc = presentation.document().formation();
+                let formation_elev = formation_doc.map(|d| {
+                    d.formation_snapshot()
+                        .terrain_fields()
+                        .current_elevation_m()
+                });
+                let formation_water: Option<Vec<SurfaceWaterKind>> = formation_doc.map(|d| {
+                    let sw = d.formation_snapshot().hydrology().surface_water();
+                    (0..sw.len())
+                        .map(|i| sw.get(i).unwrap_or(SurfaceWaterKind::Ocean))
+                        .collect()
+                });
+                let sea_level_m = if atlas_doc.is_some() {
+                    0.0
+                } else {
+                    formation_doc
+                        .map(|d| f64::from(d.formation_snapshot().terrain_fields().sea_level_m()))
+                        .unwrap_or(0.0)
+                };
+                let source = HeightmapSourceInput {
+                    locator: presentation.locator(),
+                    atlas: atlas_doc.map(|a| a.snapshot()),
+                    cell_elevation_m: formation_elev,
+                    cell_water_kind: formation_water.as_deref(),
+                    sea_level_m,
+                };
+                let h_opts = HeightmapExportOptions::equirectangular(
+                    2_048,
+                    projection.central_meridian(),
+                    seed,
+                    world_fp,
+                );
+                return Some(match render_global_heightmap_bundle(&source, &h_opts) {
+                    Ok(bundle) => GlobalExportPayload::Heightmap(bundle),
+                    Err(err) => GlobalExportPayload::Error(format!(
+                        "{}：{err}",
+                        tr("高度图采样失败", "Heightmap sampling failed")
+                    )),
+                });
+            }
+
             let fill = presentation.layers().fill();
             let palette = presentation.layers().fill_palette();
             let fill_colors: Vec<[f32; 4]> = match fill.kind() {
@@ -5079,9 +5354,18 @@ impl TemplateApp {
                 mineral_overlay,
             );
 
-            let atlas_doc = presentation.document().atlas();
             let has_civ = atlas_doc.is_some_and(|a| a.civilization().mode().is_civilization());
+            let raster_width_px = match kind {
+                GlobalMapExportKind::Png {
+                    viewport_only: false,
+                } => 3_072,
+                GlobalMapExportKind::Png {
+                    viewport_only: true,
+                } => 2_400,
+                _ => GlobalMapSvgOptions::default().raster_width_px,
+            };
             let opts = GlobalMapSvgOptions {
+                raster_width_px,
                 projection,
                 scope,
                 seed,
@@ -5120,17 +5404,69 @@ impl TemplateApp {
                 resource_trade: active_trade.as_deref(),
                 attribution_text: text::SEKAI_RECOMMENDED_ATTRIBUTION,
             };
-            Some(render_global_map_svg(&input, &opts))
+
+            match kind {
+                GlobalMapExportKind::Svg { .. } => Some(GlobalExportPayload::Svg(
+                    render_global_map_svg(&input, &opts),
+                )),
+                GlobalMapExportKind::Png { .. } => Some(GlobalExportPayload::Png(
+                    render_global_map_png(&input, &opts),
+                )),
+                GlobalMapExportKind::Heightmap16Bit => unreachable!("handled above"),
+            }
         });
 
-        let status = match svg {
-            Some(content) => {
-                write_global_map_svg(ctx, seed, projection.kind(), is_viewport, &content)
-            }
-            None => "当前尚无已发布世界，无法导出地图".to_owned(),
+        #[cfg(not(target_arch = "wasm32"))]
+        let outcome = match payload {
+            Some(GlobalExportPayload::Error(msg)) => Some((msg, None)),
+            Some(other) => Some(commit_global_export_native(native_target, &other)),
+            None => Some((
+                tr(
+                    "当前尚无已发布世界，无法导出地图",
+                    "No published world yet; cannot export map",
+                )
+                .to_owned(),
+                None,
+            )),
         };
-        self.spherical_canvas_state
-            .set_global_export_status(Some(status));
+
+        #[cfg(target_arch = "wasm32")]
+        let outcome: Option<(String, Option<std::path::PathBuf>)> = match payload {
+            Some(GlobalExportPayload::Svg(content)) => {
+                ctx.copy_text(content);
+                Some((
+                    if is_viewport {
+                        tr(
+                            "已复制当前视野区域 SVG 到剪贴板",
+                            "Copied regional viewport SVG to clipboard",
+                        )
+                        .to_owned()
+                    } else {
+                        tr(
+                            "已复制高清矢量全图 SVG 到剪贴板",
+                            "Copied full-world vector SVG to clipboard",
+                        )
+                        .to_owned()
+                    },
+                    None,
+                ))
+            }
+            Some(GlobalExportPayload::Error(msg)) => Some((msg, None)),
+            _ => None,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ctx;
+
+        if let Some((status, path)) = outcome {
+            self.spherical_canvas_state
+                .set_global_export_status(Some(status));
+            #[cfg(not(target_arch = "wasm32"))]
+            self.spherical_canvas_state.set_global_export_path(path);
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+            }
+        }
     }
 
     fn finish_author_input(
@@ -5555,44 +5891,244 @@ pub enum AppRuntimeError {
     MissingSphericalRenderer,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum GlobalMapExportKind {
+    Svg { viewport_only: bool },
+    Png { viewport_only: bool },
+    Heightmap16Bit,
+}
+
+enum GlobalExportPayload {
+    Svg(String),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Png(crate::view::RasterPngExport),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Heightmap(crate::view::HeightmapExportBundle),
+    Error(String),
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn write_global_map_svg(
-    _ctx: &egui::Context,
-    seed: u64,
-    proj: crate::view::SphericalProjectionKind,
-    is_viewport: bool,
-    svg: &str,
-) -> String {
-    const EXPORT_DIR: &str = "maps";
-    let proj_slug = match proj {
+enum GlobalExportTarget {
+    SingleFile(std::path::PathBuf),
+    HeightmapBundle {
+        heightmap: std::path::PathBuf,
+        watermask: std::path::PathBuf,
+        metadata: std::path::PathBuf,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum GlobalExportTargetChoice {
+    Selected(GlobalExportTarget),
+    Cancelled,
+    Error(String),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn projection_slug(proj: crate::view::SphericalProjectionKind) -> &'static str {
+    match proj {
         crate::view::SphericalProjectionKind::EqualEarth => "equal-earth",
         crate::view::SphericalProjectionKind::Equirectangular => "equirectangular",
-    };
-    let suffix = if is_viewport { "-view" } else { "" };
-    let filename = format!("sekai-seed{seed}-{proj_slug}{suffix}.svg");
-    let path = std::path::Path::new(EXPORT_DIR).join(filename);
-    match std::fs::create_dir_all(EXPORT_DIR).and_then(|()| std::fs::write(&path, svg.as_bytes())) {
-        Ok(()) => format!(
-            "已导出地图：{}",
-            std::path::absolute(&path).unwrap_or(path).display()
-        ),
-        Err(err) => format!("地图导出失败：{err}"),
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn write_global_map_svg(
-    ctx: &egui::Context,
-    _seed: u64,
-    _proj: crate::view::SphericalProjectionKind,
+#[cfg(not(target_arch = "wasm32"))]
+fn pick_global_export_target(
+    kind: GlobalMapExportKind,
+    seed: u64,
+    proj: crate::view::SphericalProjectionKind,
     is_viewport: bool,
-    svg: &str,
-) -> String {
-    ctx.copy_text(svg.to_owned());
-    if is_viewport {
-        "已复制当前视野区域 SVG 到剪贴板".to_owned()
-    } else {
-        "已复制高清矢量全图 SVG 到剪贴板".to_owned()
+) -> GlobalExportTargetChoice {
+    use crate::ui::i18n::{is_english, tr};
+    let suffix = if is_viewport { "-view" } else { "" };
+    match kind {
+        GlobalMapExportKind::Svg { .. } => {
+            let filename = format!("sekai-seed{seed}-{}{suffix}.svg", projection_slug(proj));
+            match native_io::pick_save_export_path(
+                tr("导出矢量地图 SVG", "Export Vector Map SVG"),
+                "maps",
+                &filename,
+                tr("矢量图 SVG (*.svg)", "Vector SVG (*.svg)"),
+                &["svg"],
+            ) {
+                Ok(Some(path)) => {
+                    GlobalExportTargetChoice::Selected(GlobalExportTarget::SingleFile(path))
+                }
+                Ok(None) => GlobalExportTargetChoice::Cancelled,
+                Err(err) => GlobalExportTargetChoice::Error(format!(
+                    "{}：{err}",
+                    tr("无法分配导出路径", "Export path error")
+                )),
+            }
+        }
+        GlobalMapExportKind::Png { .. } => {
+            let filename = format!("sekai-seed{seed}-{}{suffix}.png", projection_slug(proj));
+            match native_io::pick_save_export_path(
+                tr("导出高清地图 PNG", "Export High-Res Map PNG"),
+                "maps",
+                &filename,
+                tr("PNG 图像 (*.png)", "PNG Image (*.png)"),
+                &["png"],
+            ) {
+                Ok(Some(path)) => {
+                    GlobalExportTargetChoice::Selected(GlobalExportTarget::SingleFile(path))
+                }
+                Ok(None) => GlobalExportTargetChoice::Cancelled,
+                Err(err) => GlobalExportTargetChoice::Error(format!(
+                    "{}：{err}",
+                    tr("无法分配导出路径", "Export path error")
+                )),
+            }
+        }
+        GlobalMapExportKind::Heightmap16Bit => {
+            let default_name = format!("sekai-seed{seed}-heightmap-16bit.png");
+            let heightmap = match native_io::pick_save_export_path(
+                tr(
+                    "导出 16-bit 高度图（同步生成水体遮罩与标定 JSON）",
+                    "Export 16-bit Heightmap (+ Water Mask & Calibration JSON)",
+                ),
+                "heightmaps",
+                &default_name,
+                tr("16-bit PNG 高度图 (*.png)", "16-bit PNG Heightmap (*.png)"),
+                &["png"],
+            ) {
+                Ok(Some(path)) => path,
+                Ok(None) => return GlobalExportTargetChoice::Cancelled,
+                Err(err) => {
+                    return GlobalExportTargetChoice::Error(format!(
+                        "{}：{err}",
+                        tr("无法分配导出路径", "Export path error")
+                    ));
+                }
+            };
+            let stem = heightmap
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sekai-heightmap");
+            let base_stem = stem.strip_suffix("-heightmap-16bit").unwrap_or(stem);
+            let parent = heightmap
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let watermask = parent.join(format!("{base_stem}-watermask.png"));
+            let metadata = parent.join(format!("{base_stem}-heightmap-meta.json"));
+
+            // Pre-check companion files before rendering so existing files are never silently overwritten.
+            let mut conflicts = Vec::new();
+            if watermask.exists() {
+                conflicts.push(watermask.display().to_string());
+            }
+            if metadata.exists() {
+                conflicts.push(metadata.display().to_string());
+            }
+            if !conflicts.is_empty() {
+                let prompt = if is_english() {
+                    format!(
+                        "The following companion export file(s) already exist:\n\n{}\n\nOverwrite them together with the heightmap?",
+                        conflicts.join("\n")
+                    )
+                } else {
+                    format!(
+                        "以下伴随导出文件已存在：\n\n{}\n\n是否连同高度图一起覆盖这些文件？",
+                        conflicts.join("\n")
+                    )
+                };
+                if !native_io::confirm_overwrite_dialog(
+                    tr("确认覆盖伴随文件", "Confirm Companion File Overwrite"),
+                    &prompt,
+                ) {
+                    return GlobalExportTargetChoice::Cancelled;
+                }
+            }
+            GlobalExportTargetChoice::Selected(GlobalExportTarget::HeightmapBundle {
+                heightmap,
+                watermask,
+                metadata,
+            })
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn commit_global_export_native(
+    target: GlobalExportTarget,
+    payload: &GlobalExportPayload,
+) -> (String, Option<std::path::PathBuf>) {
+    use crate::ui::i18n::tr;
+    match (target, payload) {
+        (GlobalExportTarget::SingleFile(path), GlobalExportPayload::Svg(svg)) => {
+            match native_io::write_files_staged(&[(path.clone(), svg.as_bytes())]) {
+                Ok(()) => {
+                    let abs = std::path::absolute(&path).unwrap_or(path);
+                    (
+                        format!("{}：{}", tr("已导出 SVG", "Exported SVG"), abs.display()),
+                        Some(abs),
+                    )
+                }
+                Err(err) => (
+                    format!("{}：{err}", tr("地图导出失败", "Map export failed")),
+                    None,
+                ),
+            }
+        }
+        (GlobalExportTarget::SingleFile(path), GlobalExportPayload::Png(export)) => {
+            match native_io::write_files_staged(&[(path.clone(), export.png_bytes.as_slice())]) {
+                Ok(()) => {
+                    let abs = std::path::absolute(&path).unwrap_or(path);
+                    (
+                        format!(
+                            "{} ({}×{})：{}",
+                            tr("已导出 PNG", "Exported PNG"),
+                            export.width_px,
+                            export.height_px,
+                            abs.display()
+                        ),
+                        Some(abs),
+                    )
+                }
+                Err(err) => (
+                    format!("{}：{err}", tr("PNG 导出失败", "PNG export failed")),
+                    None,
+                ),
+            }
+        }
+        (
+            GlobalExportTarget::HeightmapBundle {
+                heightmap,
+                watermask,
+                metadata,
+            },
+            GlobalExportPayload::Heightmap(bundle),
+        ) => {
+            let files = [
+                (heightmap.clone(), bundle.heightmap_png.as_slice()),
+                (watermask, bundle.watermask_png.as_slice()),
+                (metadata, bundle.metadata_json.as_slice()),
+            ];
+            match native_io::write_files_staged(&files) {
+                Ok(()) => {
+                    let abs = std::path::absolute(&heightmap).unwrap_or(heightmap);
+                    (
+                        format!(
+                            "{} ({}×{}, 16-bit + watermask + meta)：{}",
+                            tr("已导出高度图包", "Exported Heightmap Bundle"),
+                            bundle.width_px,
+                            bundle.height_px,
+                            abs.display()
+                        ),
+                        Some(abs),
+                    )
+                }
+                Err(err) => (
+                    format!("{}：{err}", tr("高度图导出失败", "Heightmap export failed")),
+                    None,
+                ),
+            }
+        }
+        (_, GlobalExportPayload::Error(msg)) => (msg.clone(), None),
+        _ => (
+            tr("导出目标与数据不匹配", "Export target mismatch").to_owned(),
+            None,
+        ),
     }
 }
 
@@ -6330,21 +6866,25 @@ mod natural_app_tests {
         // Reuse its production fields to exercise every nested strict decoder in RON.
         let inputs = imported.authoring.draft().clone();
         eframe::set_value(&mut storage, eframe::APP_KEY, &inputs);
-        // Historical flat RON predates atlas_shape and mineral_catalog. Remove both new fields
-        // through the same production serializer instead of declaring a second copy of old schemas.
+        // Historical flat RON predates atlas_shape, mineral_catalog, and human_mode. Remove all
+        // newer fields through the same production serializer instead of duplicating old schemas.
         eframe::set_value(&mut storage, "atlas_shape_fixture", &inputs.atlas_shape);
         eframe::set_value(
             &mut storage,
             "mineral_catalog_fixture",
             &inputs.mineral_catalog,
         );
+        eframe::set_value(&mut storage, "human_mode_fixture", &inputs.human_mode);
         let shape = eframe::Storage::get_string(&storage, "atlas_shape_fixture").unwrap();
         let catalog = eframe::Storage::get_string(&storage, "mineral_catalog_fixture").unwrap();
+        let human_mode = eframe::Storage::get_string(&storage, "human_mode_fixture").unwrap();
         let current = eframe::Storage::get_string(&storage, eframe::APP_KEY).unwrap();
         let without_shape = current.replace(&format!("atlas_shape:{shape},"), "");
         assert_ne!(without_shape, current);
-        let legacy = without_shape.replace(&format!(",mineral_catalog:{catalog}"), "");
-        assert_ne!(legacy, without_shape);
+        let without_catalog = without_shape.replace(&format!(",mineral_catalog:{catalog}"), "");
+        assert_ne!(without_catalog, without_shape);
+        let legacy = without_catalog.replace(&format!(",human_mode:{human_mode}"), "");
+        assert_ne!(legacy, without_catalog);
         eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
         let fully_imported: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!(fully_imported.authoring.draft(), &inputs);

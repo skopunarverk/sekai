@@ -32,3 +32,6 @@ debug.log
 # Standalone `cargo test --manifest-path crates/<pkg>/Cargo.toml` byproduct; the
 # root Cargo.lock is the only dependency resolution that ships.
 /crates/*/Cargo.lock
+
+# Local SteamPipe build manifests populated with private AppID/DepotIDs
+packaging/steam/*.vdf

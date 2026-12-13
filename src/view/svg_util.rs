@@ -80,13 +80,44 @@ pub(super) fn xml_escape(s: &str) -> String {
 /// Encodes an 8-bit RGB raster buffer (`width * height * 3` bytes) as a valid RFC 2083 PNG
 /// using horizontal Sub filtering (PNG filter type 1) and pure-Rust zlib DEFLATE compression.
 pub(super) fn encode_stored_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let row_bytes = (width as usize) * 3;
+    encode_filtered_png(width, height, 8, 2, 3, rgb)
+}
+
+/// Encodes an 8-bit grayscale raster buffer (`width * height` bytes) as a valid RFC 2083 PNG
+/// (used for land/ocean/lake masks and engine-ready single-channel maps).
+pub(super) fn encode_gray8_png(width: u32, height: u32, gray: &[u8]) -> Vec<u8> {
+    encode_filtered_png(width, height, 8, 0, 1, gray)
+}
+
+/// Encodes a 16-bit grayscale raster buffer (`width * height` big-endian `u16` samples) as a
+/// lossless RFC 2083 16-bit grayscale PNG for terrain heightmaps in Blender / Unreal / Unity.
+pub(super) fn encode_gray16_png(width: u32, height: u32, samples: &[u16]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &sample in samples {
+        bytes.extend_from_slice(&sample.to_be_bytes());
+    }
+    encode_filtered_png(width, height, 16, 0, 2, &bytes)
+}
+
+fn encode_filtered_png(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    bytes_per_pixel: usize,
+    pixels: &[u8],
+) -> Vec<u8> {
+    let row_bytes = (width as usize) * bytes_per_pixel;
     let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
     for y in 0..(height as usize) {
-        raw.push(1u8); // Filter type 1: Sub (strongly compresses smooth terrain & map gradients)
-        let row = &rgb[y * row_bytes..(y + 1) * row_bytes];
+        raw.push(1u8); // Filter type 1: Sub (compresses smooth terrain & map gradients)
+        let row = &pixels[y * row_bytes..(y + 1) * row_bytes];
         for i in 0..row_bytes {
-            let left = if i >= 3 { row[i - 3] } else { 0 };
+            let left = if i >= bytes_per_pixel {
+                row[i - bytes_per_pixel]
+            } else {
+                0
+            };
             raw.push(row[i].wrapping_sub(left));
         }
     }
@@ -98,8 +129,8 @@ pub(super) fn encode_stored_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8; // bit depth
-    ihdr[9] = 2; // truecolor RGB
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
     write_png_chunk(&mut png, *b"IHDR", &ihdr);
     write_png_chunk(&mut png, *b"IDAT", &zlib);
     write_png_chunk(&mut png, *b"IEND", &[]);
@@ -174,5 +205,24 @@ mod tests {
         let decoded = image::load_from_memory(&png).expect("valid PNG").to_rgb8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.as_raw().as_slice(), &rgb);
+    }
+
+    #[test]
+    fn gray8_and_gray16_pngs_roundtrip_bit_exact() {
+        let gray8 = [0u8, 128, 255, 42];
+        let png8 = encode_gray8_png(2, 2, &gray8);
+        let decoded8 = image::load_from_memory(&png8)
+            .expect("valid gray8 PNG")
+            .to_luma8();
+        assert_eq!(decoded8.dimensions(), (2, 2));
+        assert_eq!(decoded8.as_raw().as_slice(), &gray8);
+
+        let gray16 = [0u16, 1234, 32768, 65535];
+        let png16 = encode_gray16_png(2, 2, &gray16);
+        let decoded16 = image::load_from_memory(&png16)
+            .expect("valid gray16 PNG")
+            .to_luma16();
+        assert_eq!(decoded16.dimensions(), (2, 2));
+        assert_eq!(decoded16.as_raw().as_slice(), &gray16);
     }
 }

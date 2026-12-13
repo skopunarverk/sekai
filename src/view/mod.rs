@@ -9,6 +9,7 @@ mod human_overlay;
 mod map_labels;
 mod palette;
 mod prepared;
+mod raster_export;
 mod resident;
 mod river_selection;
 mod spherical_camera;
@@ -104,6 +105,12 @@ pub(crate) use palette::{
     WorldLoadingPalette, WORLD_LOADING_PALETTE_DARK, WORLD_LOADING_PALETTE_LIGHT,
 };
 pub use prepared::{DisplayRevision, DisplayRevisionClock};
+pub use raster_export::{
+    render_city_plan_png, render_global_heightmap_bundle, render_global_map_png,
+    HeightmapExportBundle, HeightmapExportError, HeightmapExportOptions, HeightmapMetadata,
+    HeightmapSourceInput, RasterPngExport, WatermaskLegend, WATERMASK_DRY_LAND, WATERMASK_LAKE,
+    WATERMASK_OCEAN,
+};
 pub use resident::ResidentBytesError;
 pub(crate) use river_selection::select_river_reaches;
 pub use spherical_camera::{

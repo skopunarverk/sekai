@@ -313,6 +313,32 @@ impl CompositeOverlayLayer {
         }
     }
 
+    /// Short English label for toolbar pills and the hover inspector.
+    pub const fn short_label_en(self) -> &'static str {
+        match self {
+            Self::Heightmap => "Elevation",
+            Self::Temperature => "Temp",
+            Self::Precipitation => "Rain",
+            Self::Koppen => "Köppen",
+            Self::Biome => "Biomes",
+            Self::SnowIce => "Snow & Ice",
+            Self::Aridity => "Aridity",
+            Self::RelativeHumidity => "Humidity",
+            Self::WaterBalance => "Water Bal.",
+            Self::Runoff => "Runoff",
+            Self::OrographicRain => "Orographic",
+            Self::MonsoonReversal => "Monsoon",
+            Self::PressureHeight => "Pressure",
+            Self::StormTrack => "Storm Track",
+            Self::SstAnomaly => "SST Anom.",
+            Self::SshAnomaly => "SSH",
+            Self::TerrainSlope => "Slope",
+            Self::Polities => "Polities",
+            Self::Cultures => "Cultures",
+            Self::NaturalRegions => "Nat. Regions",
+        }
+    }
+
     /// Whether this layer responds dynamically to the 1–12 month seasonal slider.
     pub const fn is_monthly_dynamic(self) -> bool {
         matches!(

@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
@@ -8,8 +9,51 @@ const LANG_EN_US: u16 = 0x0409;
 const MEMFLAGS_ICON: u16 = 0x1010;
 const MEMFLAGS_GROUP_ICON: u16 = 0x1030;
 
+fn emit_git_build_identity() {
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/index");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-env-changed=SEKAI_BUILD_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=SEKAI_BUILD_GIT_DIRTY");
+    if let Ok(head) = fs::read_to_string(".git/HEAD") {
+        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=.git/{ref_path}");
+        }
+    }
+    let sha = env::var("SEKAI_BUILD_GIT_SHA")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "unknown".to_owned())
+        });
+    let dirty = match env::var("SEKAI_BUILD_GIT_DIRTY").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .is_some_and(|o| !o.stdout.is_empty()),
+    };
+    println!("cargo:rustc-env=SEKAI_GIT_SHA={sha}");
+    println!(
+        "cargo:rustc-env=SEKAI_GIT_DIRTY={}",
+        if dirty { "1" } else { "0" }
+    );
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/favicon.ico");
+    emit_git_build_identity();
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")

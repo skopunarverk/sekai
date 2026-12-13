@@ -12,10 +12,11 @@ use egui::{
 };
 
 use crate::generators::human::{extract_city_boundary_conditions, generate_local_city_plan};
+use crate::ui::i18n::{is_english, tr};
 use crate::ui::theme::{self, DomainAccent};
 use crate::view::{
-    city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb, render_city_plan_svg,
-    CityPlanSvgOptions, CITY_PLAN_PALETTE,
+    city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb, render_city_plan_png,
+    render_city_plan_svg, CityPlanSvgOptions, CITY_PLAN_PALETTE,
 };
 use crate::world::human::{
     CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
@@ -43,6 +44,8 @@ pub(crate) struct CityPlanViewerState {
     show_labels: bool,
     show_legend: bool,
     export_message: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    export_path: Option<std::path::PathBuf>,
     zoom: f32,
     pan_m: Vec2,
     terrain_texture: Option<TextureHandle>,
@@ -66,6 +69,8 @@ impl CityPlanViewerState {
             show_labels: true,
             show_legend: false,
             export_message: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            export_path: None,
             zoom: 1.0,
             pan_m: Vec2::ZERO,
             terrain_texture: None,
@@ -132,6 +137,10 @@ impl CityPlanViewerState {
                 self.plan = Some(plan);
                 self.last_error = None;
                 self.export_message = None;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.export_path = None;
+                }
                 self.zoom = 1.0;
                 self.pan_m = Vec2::ZERO;
                 self.terrain_texture = None;
@@ -169,11 +178,20 @@ impl CityPlanViewerState {
         }
 
         let title = match &self.plan {
-            Some(p) => format!(
-                "局部地形城图 · {}（{}）",
-                p.boundary.name_zh, p.boundary.name_latin
-            ),
-            None => "局部地形城图（M6）".to_owned(),
+            Some(p) => {
+                if is_english() {
+                    format!(
+                        "Local City Plan · {} ({})",
+                        p.boundary.name_latin, p.boundary.name_zh
+                    )
+                } else {
+                    format!(
+                        "局部地形城图 · {}（{}）",
+                        p.boundary.name_zh, p.boundary.name_latin
+                    )
+                }
+            }
+            None => tr("局部地形城图（M6）", "Local City Plan (M6)").to_owned(),
         };
 
         let mut open = self.open;
@@ -196,35 +214,55 @@ impl CityPlanViewerState {
         if let Some(err) = &self.last_error {
             ui.colored_label(
                 theme::rgb(ui_palette.status_error),
-                format!("城图生成失败：{err}"),
+                format!(
+                    "{}：{err}",
+                    tr("城图生成失败", "City plan generation failed")
+                ),
             );
             return;
         }
         let Some(plan) = self.plan.clone() else {
-            ui.label("尚未选择聚落。请在地图上点击任意聚落后再打开局部城图。");
+            ui.label(tr(
+                "尚未选择聚落。请在地图上点击任意聚落后再打开局部城图。",
+                "No settlement selected. Click a settlement on the map before opening a local city plan.",
+            ));
             return;
         };
 
         // 1. Morphology badge, causal tag ribbon & scale honesty notice.
         ui.horizontal_wrapped(|ui| {
-            theme::status_pill(ui, plan.boundary.morphology.label_zh(), DomainAccent::Warn);
+            theme::status_pill(
+                ui,
+                localized_city_morphology(plan.boundary.morphology),
+                DomainAccent::Warn,
+            );
             for &tag in &plan.boundary.tags {
-                theme::status_pill(ui, tag.label_zh(), DomainAccent::Terrain);
+                theme::status_pill(ui, localized_city_feature_tag(tag), DomainAccent::Terrain);
             }
             if let Some(arch) = plan.boundary.culture_archetype {
-                theme::status_pill(ui, arch.label_zh(), DomainAccent::Biome);
+                theme::status_pill(ui, localized_culture_archetype(arch), DomainAccent::Biome);
             }
             if let Some(polity) = &plan.boundary.polity_label {
                 theme::status_pill(ui, polity, DomainAccent::Primary);
             }
             ui.label(
-                egui::RichText::new(format!(
-                    "· {:.1}×{:.1} km · {} 栋建筑 · {:.0} ms",
-                    plan.boundary.window_width_m / 1000.0,
-                    plan.boundary.window_height_m / 1000.0,
-                    plan.buildings.len(),
-                    self.generation_ms
-                ))
+                egui::RichText::new(if is_english() {
+                    format!(
+                        "· {:.1}×{:.1} km · {} buildings · {:.0} ms",
+                        plan.boundary.window_width_m / 1000.0,
+                        plan.boundary.window_height_m / 1000.0,
+                        plan.buildings.len(),
+                        self.generation_ms
+                    )
+                } else {
+                    format!(
+                        "· {:.1}×{:.1} km · {} 栋建筑 · {:.0} ms",
+                        plan.boundary.window_width_m / 1000.0,
+                        plan.boundary.window_height_m / 1000.0,
+                        plan.buildings.len(),
+                        self.generation_ms
+                    )
+                })
                 .size(11.5)
                 .color(theme::rgb(ui_palette.ink_muted)),
             );
@@ -234,20 +272,32 @@ impl CityPlanViewerState {
 
         // 2. Layer toggles & view controls.
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.show_contours, "等高线 & 山影");
-            ui.checkbox(&mut self.show_unbuildable_slope, "坡度禁建区(>20.5°)");
-            ui.checkbox(&mut self.show_tensor_field, "张量引导场");
-            ui.checkbox(&mut self.show_zones, "城区 & 农垦");
-            ui.checkbox(&mut self.show_buildings, "建筑轮廓");
-            ui.checkbox(&mut self.show_building_shading, "建筑光影");
-            ui.checkbox(&mut self.show_labels, "地名标注");
-            ui.checkbox(&mut self.show_legend, "图例");
+            ui.checkbox(
+                &mut self.show_contours,
+                tr("等高线 & 山影", "Contours & Relief"),
+            );
+            ui.checkbox(
+                &mut self.show_unbuildable_slope,
+                tr("坡度禁建区(>20.5°)", "Steep Slope (>20.5°)"),
+            );
+            ui.checkbox(
+                &mut self.show_tensor_field,
+                tr("张量引导场", "Tensor Field"),
+            );
+            ui.checkbox(&mut self.show_zones, tr("城区 & 农垦", "Zones & Farms"));
+            ui.checkbox(&mut self.show_buildings, tr("建筑轮廓", "Buildings"));
+            ui.checkbox(
+                &mut self.show_building_shading,
+                tr("建筑光影", "Building Shadows"),
+            );
+            ui.checkbox(&mut self.show_labels, tr("地名标注", "Labels"));
+            ui.checkbox(&mut self.show_legend, tr("图例", "Legend"));
             ui.separator();
-            if ui.button("重置视图").clicked() {
+            if ui.button(tr("重置视图", "Reset View")).clicked() {
                 self.zoom = 1.0;
                 self.pan_m = Vec2::ZERO;
             }
-            if ui.button("导出 SVG").clicked() {
+            if ui.button(tr("导出 SVG", "Export SVG")).clicked() {
                 let opts = CityPlanSvgOptions {
                     width_px: 1_280,
                     show_contours: self.show_contours,
@@ -257,21 +307,62 @@ impl CityPlanViewerState {
                     show_building_shading: self.show_building_shading,
                     show_labels: self.show_labels,
                 };
-                let svg = render_city_plan_svg(&plan, &opts);
-                self.export_message = Some(write_city_plan_svg(ctx, &plan, &svg));
+                self.record_city_export(export_city_plan_svg(ctx, &plan, &opts));
+            }
+            let png_supported = !cfg!(target_arch = "wasm32");
+            let png_btn = ui
+                .add_enabled(
+                    png_supported,
+                    egui::Button::new(tr("导出 PNG", "Export PNG")),
+                )
+                .on_hover_text(tr(
+                    "导出 1600 px 干净城图 PNG（不含文字标注，可直接用于 Foundry VTT / Roll20）",
+                    "Export a clean 1600 px VTT-ready PNG city map (labels remain in SVG export)",
+                ))
+                .on_disabled_hover_text(tr(
+                    "高清 PNG 文件保存仅限桌面版，网页版请使用「导出 SVG」",
+                    "PNG export is available in the desktop edition; use Export SVG on web",
+                ));
+            if png_btn.clicked() {
+                let opts = CityPlanSvgOptions {
+                    width_px: 1_600,
+                    show_contours: self.show_contours,
+                    show_unbuildable_slope: self.show_unbuildable_slope,
+                    show_zones: self.show_zones,
+                    show_buildings: self.show_buildings,
+                    show_building_shading: self.show_building_shading,
+                    show_labels: self.show_labels,
+                };
+                self.record_city_export(export_city_plan_png(&plan, &opts));
             }
             ui.label(
-                egui::RichText::new("左键拖拽平移 · 滚轮缩放 · 按需局部推演（真值层 T 边界）")
-                    .size(11.0)
-                    .color(theme::rgb(ui_palette.ink_muted)),
+                egui::RichText::new(tr(
+                    "左键拖拽平移 · 滚轮缩放 · 按需局部推演（真值层 T 边界）",
+                    "Drag to pan · Scroll to zoom · On-demand local refinement",
+                ))
+                .size(11.0)
+                .color(theme::rgb(ui_palette.ink_muted)),
             );
         });
-        if let Some(msg) = &self.export_message {
-            ui.label(
-                egui::RichText::new(msg)
-                    .size(11.0)
-                    .color(theme::rgb(ui_palette.status_ok)),
-            );
+        if let Some(msg) = self.export_message.clone() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(msg)
+                        .size(11.0)
+                        .color(theme::rgb(ui_palette.status_ok)),
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(path) = self.export_path.clone() {
+                    if ui.small_button(tr("打开文件夹", "Open Folder")).clicked() {
+                        if let Err(err) = crate::app::native_io::reveal_in_file_manager(&path) {
+                            self.export_message = Some(format!(
+                                "{}：{err}",
+                                tr("无法打开文件夹", "Could not open folder")
+                            ));
+                        }
+                    }
+                }
+            });
         }
 
         ui.add_space(4.0);
@@ -458,37 +549,66 @@ impl CityPlanViewerState {
         let readout = hover_reading
             .map(|r| {
                 let surf = if r.is_unbuildable_slope {
-                    "陡坡禁建区"
+                    tr("陡坡禁建区", "Unbuildable slope")
                 } else {
-                    r.surface.label_zh()
+                    localized_city_surface(r.surface)
                 };
+                let zone_label = localized_city_zone_label(r.zone_label_zh);
                 let place_text = match &r.place_name_zh {
                     Some(name) if name != r.zone_label_zh => {
-                        format!("{name}（{}）", r.zone_label_zh)
+                        if is_english() {
+                            format!("{name} ({zone_label})")
+                        } else {
+                            format!("{name}（{zone_label}）")
+                        }
                     }
-                    _ => r.zone_label_zh.to_owned(),
+                    _ => zone_label.to_owned(),
                 };
-                format!(
-                    "坐标 ({:.0} m, {:.0} m) ｜ 高程 {:.1} m ｜ 坡度 {:.1}° ｜ {} ｜ {}",
-                    r.position.x_m.clamp(0.0, world_w),
-                    r.position.y_m.clamp(0.0, world_h),
-                    r.elevation_m,
-                    r.slope_deg,
-                    surf,
-                    place_text
-                )
+                if is_english() {
+                    format!(
+                        "Pos ({:.0} m, {:.0} m) | Elev {:.1} m | Slope {:.1}° | {} | {}",
+                        r.position.x_m.clamp(0.0, world_w),
+                        r.position.y_m.clamp(0.0, world_h),
+                        r.elevation_m,
+                        r.slope_deg,
+                        surf,
+                        place_text
+                    )
+                } else {
+                    format!(
+                        "坐标 ({:.0} m, {:.0} m) ｜ 高程 {:.1} m ｜ 坡度 {:.1}° ｜ {} ｜ {}",
+                        r.position.x_m.clamp(0.0, world_w),
+                        r.position.y_m.clamp(0.0, world_h),
+                        r.elevation_m,
+                        r.slope_deg,
+                        surf,
+                        place_text
+                    )
+                }
             })
             .unwrap_or_else(|| {
-                format!(
-                    "悬停查看局部高程 / 坡度 / 水体 / 城区读数 · 基准海拔 {:.0} m · 入境干道 {} 条 · 桥梁 {} 座 · 码头 {} 处",
-                    plan.boundary.base_elevation_m,
-                    plan.roads
-                        .iter()
-                        .filter(|r| r.kind == CityRoadKind::MajorArterial)
-                        .count(),
-                    plan.bridges.len(),
-                    plan.piers.len()
-                )
+                let arterial_count = plan
+                    .roads
+                    .iter()
+                    .filter(|r| r.kind == CityRoadKind::MajorArterial)
+                    .count();
+                if is_english() {
+                    format!(
+                        "Hover to inspect elevation / slope / water / district · Base elev {:.0} m · {} arterial roads · {} bridges · {} piers",
+                        plan.boundary.base_elevation_m,
+                        arterial_count,
+                        plan.bridges.len(),
+                        plan.piers.len()
+                    )
+                } else {
+                    format!(
+                        "悬停查看局部高程 / 坡度 / 水体 / 城区读数 · 基准海拔 {:.0} m · 入境干道 {} 条 · 桥梁 {} 座 · 码头 {} 处",
+                        plan.boundary.base_elevation_m,
+                        arterial_count,
+                        plan.bridges.len(),
+                        plan.piers.len()
+                    )
+                }
             });
         ui.label(
             egui::RichText::new(readout)
@@ -1412,13 +1532,13 @@ fn paint_labels_and_hud(
         let subtitle_str = match &plan.boundary.polity_label {
             Some(polity) => format!(
                 "{} · {} · {:.0} m",
-                plan.boundary.morphology.label_zh(),
+                localized_city_morphology(plan.boundary.morphology),
                 polity,
                 plan.boundary.base_elevation_m
             ),
             None => format!(
                 "{} · {:.0} m",
-                plan.boundary.morphology.label_zh(),
+                localized_city_morphology(plan.boundary.morphology),
                 plan.boundary.base_elevation_m
             ),
         };
@@ -1718,7 +1838,7 @@ fn paint_labels_and_hud(
                 &mut placed,
                 pos2(p.x + 18.0, p.y + 18.0),
                 &[(0.0, 0.0), (0.0, -20.0), (22.0, 0.0), (-22.0, 0.0)],
-                "港区码头",
+                tr("港区码头", "Harbor Pier"),
             );
         }
 
@@ -1826,19 +1946,19 @@ fn paint_labels_and_hud(
 fn paint_city_plan_legend(painter: &egui::Painter, rect: Rect) -> Rect {
     let pal = &CITY_PLAN_PALETTE;
     let items: [([u8; 3], &str); 10] = [
-        (pal.wall_outer, "石筑城墙 / 望塔"),
-        (pal.quay_outer, "滨水驳岸"),
-        (pal.landmark_stone, "要塞 / 堡垒"),
-        (pal.landmark_gold, "圣殿 / 集市堂"),
-        (pal.roof_merchant, "商肆 / 街区"),
-        (pal.roof_patriciate, "贵族宅邸"),
-        (pal.roof_admin, "官署 / 兵营"),
-        (pal.roof_dock, "港区货栈"),
-        (pal.park_fill, "园林 / 丘陵林团"),
-        (pal.river_water, "河道 / 海湾"),
+        (pal.wall_outer, tr("石筑城墙 / 望塔", "Walls & Towers")),
+        (pal.quay_outer, tr("滨水驳岸", "Waterfront Quays")),
+        (pal.landmark_stone, tr("要塞 / 堡垒", "Citadel / Keep")),
+        (pal.landmark_gold, tr("圣殿 / 集市堂", "Temple / Market")),
+        (pal.roof_merchant, tr("商肆 / 街区", "Merchant Quarter")),
+        (pal.roof_patriciate, tr("贵族宅邸", "Patriciate")),
+        (pal.roof_admin, tr("官署 / 兵营", "Civic / Barracks")),
+        (pal.roof_dock, tr("港区货栈", "Dockside Warehouses")),
+        (pal.park_fill, tr("园林 / 丘陵林团", "Parks & Woods")),
+        (pal.river_water, tr("河道 / 海湾", "River / Bay")),
     ];
     let row_h = 15.5_f32;
-    let w = 136.0_f32;
+    let w = if is_english() { 154.0_f32 } else { 136.0_f32 };
     let h = 24.0 + items.len() as f32 * row_h + 6.0;
     let lr = Rect::from_min_size(pos2(rect.right() - w - 12.0, rect.top() + 12.0), vec2(w, h));
     painter.rect(
@@ -1851,7 +1971,7 @@ fn paint_city_plan_legend(painter: &egui::Painter, rect: Rect) -> Rect {
     painter.text(
         pos2(lr.left() + 10.0, lr.top() + 12.0),
         Align2::LEFT_CENTER,
-        "城图图例",
+        tr("城图图例", "City Plan Legend"),
         FontId::proportional(11.5),
         rgb(pal.badge_ink),
     );
@@ -1876,9 +1996,24 @@ fn paint_city_plan_legend(painter: &egui::Painter, rect: Rect) -> Rect {
     lr
 }
 
+impl CityPlanViewerState {
+    fn record_city_export(&mut self, outcome: Option<(String, Option<std::path::PathBuf>)>) {
+        if let Some((msg, path)) = outcome {
+            self.export_message = Some(msg);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.export_path = path;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn write_city_plan_svg(_ctx: &egui::Context, plan: &LocalCityPlan, svg: &str) -> String {
-    const EXPORT_DIR: &str = "city-plans";
+fn city_plan_file_slug(plan: &LocalCityPlan) -> String {
     let slug: String = plan
         .boundary
         .name_latin
@@ -1891,25 +2026,120 @@ fn write_city_plan_svg(_ctx: &egui::Context, plan: &LocalCityPlan, svg: &str) ->
             }
         })
         .collect();
-    let filename = format!(
-        "city-plan-{}-s{}.svg",
+    format!(
+        "city-plan-{}-s{}",
         slug.trim_matches('-'),
         plan.boundary.settlement_id.raw()
-    );
-    let path = std::path::Path::new(EXPORT_DIR).join(filename);
-    match std::fs::create_dir_all(EXPORT_DIR).and_then(|()| std::fs::write(&path, svg.as_bytes())) {
-        Ok(()) => format!(
-            "已导出 SVG：{}",
-            std::path::absolute(&path).unwrap_or(path).display()
-        ),
-        Err(err) => format!("SVG 导出失败：{err}"),
-    }
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_city_plan_svg(
+    _ctx: &egui::Context,
+    plan: &LocalCityPlan,
+    opts: &CityPlanSvgOptions,
+) -> Option<(String, Option<std::path::PathBuf>)> {
+    let default_name = format!("{}.svg", city_plan_file_slug(plan));
+    let path = match crate::app::native_io::pick_save_export_path(
+        tr("导出城图矢量 SVG", "Export City Plan SVG"),
+        "city-plans",
+        &default_name,
+        tr("矢量图 SVG (*.svg)", "Vector SVG (*.svg)"),
+        &["svg"],
+    ) {
+        Ok(Some(path)) => path,
+        Ok(None) => return None,
+        Err(err) => {
+            return Some((
+                format!("{}：{err}", tr("无法分配导出路径", "Export path error")),
+                None,
+            ));
+        }
+    };
+    let svg = render_city_plan_svg(plan, opts);
+    Some(
+        match crate::app::native_io::write_files_staged(&[(path.clone(), svg.as_bytes())]) {
+            Ok(()) => {
+                let abs = std::path::absolute(&path).unwrap_or(path);
+                (
+                    format!("{}：{}", tr("已导出 SVG", "Exported SVG"), abs.display()),
+                    Some(abs),
+                )
+            }
+            Err(err) => (
+                format!("{}：{err}", tr("SVG 导出失败", "SVG export failed")),
+                None,
+            ),
+        },
+    )
 }
 
 #[cfg(target_arch = "wasm32")]
-fn write_city_plan_svg(ctx: &egui::Context, _plan: &LocalCityPlan, svg: &str) -> String {
-    ctx.copy_text(svg.to_owned());
-    "已复制 SVG 矢量城图到剪贴板".to_owned()
+fn export_city_plan_svg(
+    ctx: &egui::Context,
+    plan: &LocalCityPlan,
+    opts: &CityPlanSvgOptions,
+) -> Option<(String, Option<std::path::PathBuf>)> {
+    let svg = render_city_plan_svg(plan, opts);
+    ctx.copy_text(svg);
+    Some((
+        tr(
+            "已复制 SVG 矢量城图到剪贴板",
+            "Copied city-plan SVG to clipboard",
+        )
+        .to_owned(),
+        None,
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_city_plan_png(
+    plan: &LocalCityPlan,
+    opts: &CityPlanSvgOptions,
+) -> Option<(String, Option<std::path::PathBuf>)> {
+    let default_name = format!("{}.png", city_plan_file_slug(plan));
+    let path = match crate::app::native_io::pick_save_export_path(
+        tr("导出高清城图 PNG", "Export High-Res City Plan PNG"),
+        "city-plans",
+        &default_name,
+        tr("PNG 图像 (*.png)", "PNG Image (*.png)"),
+        &["png"],
+    ) {
+        Ok(Some(path)) => path,
+        Ok(None) => return None,
+        Err(err) => {
+            return Some((
+                format!("{}：{err}", tr("无法分配导出路径", "Export path error")),
+                None,
+            ));
+        }
+    };
+    let png = render_city_plan_png(plan, opts);
+    Some(
+        match crate::app::native_io::write_files_staged(&[(path.clone(), png.png_bytes.as_slice())])
+        {
+            Ok(()) => {
+                let abs = std::path::absolute(&path).unwrap_or(path);
+                (
+                    format!("{}：{}", tr("已导出 PNG", "Exported PNG"), abs.display()),
+                    Some(abs),
+                )
+            }
+            Err(err) => (
+                format!("{}：{err}", tr("PNG 导出失败", "PNG export failed")),
+                None,
+            ),
+        },
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn export_city_plan_png(
+    _plan: &LocalCityPlan,
+    _opts: &CityPlanSvgOptions,
+) -> Option<(String, Option<std::path::PathBuf>)> {
+    let _ = render_city_plan_png;
+    None
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1925,4 +2155,138 @@ fn web_or_std_now_ms() -> f64 {
     web_sys::window()
         .and_then(|w| w.performance())
         .map_or(0.0, |perf| perf.now())
+}
+
+fn localized_city_morphology(m: crate::world::human::CityMorphology) -> &'static str {
+    use crate::world::human::CityMorphology;
+    if !is_english() {
+        return m.label_zh();
+    }
+    match m {
+        CityMorphology::PlannedGrid => "Planned Grid",
+        CityMorphology::WaterfrontSpine => "Waterfront Port",
+        CityMorphology::PassRibbon => "Pass Fortress",
+        CityMorphology::OrganicMarket => "Organic Market",
+        CityMorphology::NomadicCamp => "Nomadic Camp",
+    }
+}
+
+fn localized_city_feature_tag(tag: crate::world::human::CityFeatureTag) -> &'static str {
+    use crate::world::human::CityFeatureTag;
+    if !is_english() {
+        return tag.label_zh();
+    }
+    match tag {
+        CityFeatureTag::Capital => "Capital",
+        CityFeatureTag::Citadel => "Citadel",
+        CityFeatureTag::Walled => "Walled",
+        CityFeatureTag::Plaza => "Plaza",
+        CityFeatureTag::SeaPort => "Sea Port",
+        CityFeatureTag::RiverPort => "River Port",
+        CityFeatureTag::NaturalHarbor => "Natural Harbor",
+        CityFeatureTag::PassFortress => "Pass Fortress",
+        CityFeatureTag::BorderBastion => "Border Bastion",
+        CityFeatureTag::Temple => "Temple",
+        CityFeatureTag::Shantytown => "Suburbs",
+        CityFeatureTag::NomadicCamp => "Nomadic Camp",
+    }
+}
+
+fn localized_city_surface(s: CitySurfaceKind) -> &'static str {
+    if !is_english() {
+        return s.label_zh();
+    }
+    match s {
+        CitySurfaceKind::DryLand => "Buildable Land",
+        CitySurfaceKind::Ocean => "Ocean / Bay",
+        CitySurfaceKind::River => "River",
+        CitySurfaceKind::Lake => "Lake",
+    }
+}
+
+fn localized_culture_archetype(a: crate::world::human::CultureArchetype) -> &'static str {
+    use crate::world::human::CultureArchetype;
+    if !is_english() {
+        return a.label_zh();
+    }
+    match a {
+        CultureArchetype::Agrarian => "Agrarian",
+        CultureArchetype::Nomadic => "Nomadic",
+        CultureArchetype::Highland => "Highland",
+        CultureArchetype::Riverine => "Riverine",
+        CultureArchetype::Lacustrine => "Lacustrine",
+        CultureArchetype::Maritime => "Maritime",
+        CultureArchetype::Woodland => "Woodland",
+    }
+}
+
+fn localized_city_zone_label(zone_zh: &str) -> &str {
+    localized_city_zone_label_for_lang(zone_zh, is_english())
+}
+
+fn localized_city_zone_label_for_lang(zone_zh: &str, english: bool) -> &str {
+    if !english {
+        return zone_zh;
+    }
+    match zone_zh {
+        // Authoritative `CityBuildingZone::label_zh()` values:
+        "商肆街区" => "Merchant Quarter",
+        "工坊街区" => "Craftsmen Quarter",
+        "贵族宅邸区" => "Patriciate Ward",
+        "官署公堂区" => "Civic Administration",
+        "兵营防区" => "Garrison Quarter",
+        "外城民坊" => "Outer Commons",
+        "港区货栈" => "Dockside Warehouses",
+        "城外外郭" => "Extramural Suburbs",
+        "近郊农庄" => "Suburban Farmstead",
+        "游牧营帐圈" => "Nomadic Camp Ring",
+        // Authoritative `LocalCityPlan::sample_point()` landmark & area labels:
+        "要塞高地" => "Citadel Heights",
+        "圣殿区" => "Temple Precinct",
+        "中心集市" => "Central Market Plaza",
+        "城门关口" => "City Gatehouse",
+        "城内园林" => "Urban Park",
+        "陡坡禁建区" => "Unbuildable Slope",
+        "城墙内城区" => "Walled Inner City",
+        "核心聚落区" => "Core Settlement",
+        "城外外郭／郊区" => "Suburbs & Outskirts",
+        "近郊农垦带" => "Suburban Farmland",
+        "山丘／林地" => "Hills & Woodland",
+        // Authoritative `CitySurfaceKind::label_zh()` values:
+        "可建陆地" => "Buildable Land",
+        "海洋港湾" => "Ocean / Bay",
+        "河道水体" => "River",
+        "湖泊水体" => "Lake",
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use super::localized_city_zone_label_for_lang;
+    use crate::world::human::CityBuildingZone;
+
+    #[test]
+    fn city_zone_english_mapping_matches_production_building_and_landmark_labels() {
+        assert_eq!(
+            localized_city_zone_label_for_lang(CityBuildingZone::Merchant.label_zh(), true),
+            "Merchant Quarter"
+        );
+        assert_eq!(
+            localized_city_zone_label_for_lang(CityBuildingZone::Craftsmen.label_zh(), true),
+            "Craftsmen Quarter"
+        );
+        assert_eq!(
+            localized_city_zone_label_for_lang("要塞高地", true),
+            "Citadel Heights"
+        );
+        assert_eq!(
+            localized_city_zone_label_for_lang("城门关口", true),
+            "City Gatehouse"
+        );
+        assert_eq!(
+            localized_city_zone_label_for_lang(CityBuildingZone::Merchant.label_zh(), false),
+            "商肆街区"
+        );
+    }
 }

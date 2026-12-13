@@ -15,10 +15,11 @@ pub fn show_field_inspector(
     state: &FieldDisplayState,
     diagnostics: &[CellDiagnosticRef<'_>],
 ) {
-    ui.heading("字段检查");
+    use crate::ui::i18n::tr;
+    ui.heading(tr("字段检查", "Field Inspector"));
     let inspected = state.inspected_field().or_else(|| state.selected_field());
     let Some(entry) = inspected.and_then(|id| catalog.get(id)) else {
-        ui.label("当前没有可检查字段");
+        ui.label(tr("当前没有可检查字段", "No inspectable field available"));
         return;
     };
     let schema = entry.schema();
@@ -30,13 +31,26 @@ pub fn show_field_inspector(
         schema.id.version()
     ));
     ui.label(field_status_text(entry));
-    ui.label(format!("域: {}", localized_domain(schema.domain)));
-    ui.label(format!("类型: {}", localized_value_type(schema.value_type)));
+    ui.label(format!(
+        "{}: {}",
+        tr("域", "Domain"),
+        localized_domain(schema.domain)
+    ));
+    ui.label(format!(
+        "{}: {}",
+        tr("类型", "Type"),
+        localized_value_type(schema.value_type)
+    ));
     if !schema.unit.symbol().is_empty() {
-        ui.label(format!("单位: {}", schema.unit.symbol()));
+        ui.label(format!("{}: {}", tr("单位", "Unit"), schema.unit.symbol()));
     }
     if let Some(range) = schema.valid_range {
-        ui.label(format!("字段定义范围: {} – {}", range.min(), range.max()));
+        ui.label(format!(
+            "{}: {} – {}",
+            tr("字段定义范围", "Valid Range"),
+            range.min(),
+            range.max()
+        ));
     }
 
     let Some(view) = entry.view() else {
@@ -51,7 +65,10 @@ pub fn show_field_inspector(
                 .unwrap_or_else(|| palette_for_hint(schema.display.palette()));
             if let Ok(range) = resolve_display_range(view, state.range_mode()) {
                 let (min, max) = range.bounds();
-                ui.label(format!("当前显示范围: {min} – {max}"));
+                ui.label(format!(
+                    "{}: {min} – {max}",
+                    tr("当前显示范围", "Display Range")
+                ));
                 draw_scalar_legend(ui, built_in_palette(palette));
             }
         }
@@ -68,14 +85,21 @@ pub fn show_field_inspector(
                 });
             }
             if total > 256 {
-                ui.label(format!("共 {total} 项，仅显示前 256 项"));
+                ui.label(if crate::ui::i18n::is_english() {
+                    format!("{total} items total, showing first 256")
+                } else {
+                    format!("共 {total} 项，仅显示前 256 项")
+                });
             }
         }
         _ => {}
     }
 
     let Some(cell) = state.selected_cell() else {
-        ui.label("点击地图单元格以检查值");
+        ui.label(tr(
+            "点击地图单元格以检查值",
+            "Click a map cell to inspect values",
+        ));
         return;
     };
     ui.separator();
@@ -86,12 +110,19 @@ pub fn show_field_inspector(
         } else {
             format!(" {}", value.unit)
         };
-        ui.label(format!("值: {}{unit}", value.text));
+        ui.label(format!("{}: {}{unit}", tr("值", "Value"), value.text));
         if let Some(label) = value.category_label_key {
-            ui.label(format!("分类: {}", localized_field_key(&label)));
+            ui.label(format!(
+                "{}: {}",
+                tr("分类", "Category"),
+                localized_field_key(&label)
+            ));
         }
     } else {
-        ui.label("该字段在此单元格没有值");
+        ui.label(tr(
+            "该字段在此单元格没有值",
+            "This field has no value at this cell",
+        ));
     }
 
     let mut matching: Vec<_> = diagnostics

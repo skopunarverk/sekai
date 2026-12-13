@@ -1,5 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 
+#[cfg(not(test))]
+use super::native_io::{pick_open_project_path, pick_save_project_path, NativeDialogOutcome};
 use super::{
     authoring::SaveStamp,
     project_file::{
@@ -12,6 +14,7 @@ use super::{
     },
     AuthorInputs, PendingOpenBuild, TemplateApp,
 };
+use crate::ui::i18n::tr;
 
 /// Native project commands; input history stays in the authoring session.
 #[derive(Debug, Clone)]
@@ -144,7 +147,13 @@ impl TemplateApp {
             ProjectAction::CancelBuild => self.cancel_world_build(),
             ProjectAction::RetryBuild => {
                 if self.input_edit.is_some() {
-                    self.project_ui.status = Some("请先提交或取消参数文本，再重建".into());
+                    self.project_ui.status = Some(
+                        tr(
+                            "请先提交或取消参数文本，再重建",
+                            "Commit or cancel pending text edits before rebuilding",
+                        )
+                        .into(),
+                    );
                 } else {
                     self.pending_open_build = None;
                     self.request_spherical_world_build();
@@ -152,14 +161,20 @@ impl TemplateApp {
             }
             ProjectAction::Save => {
                 if self.input_edit.is_some() {
-                    self.project_ui.status = Some("请先提交或取消参数文本，再保存".into());
+                    self.project_ui.status = Some(
+                        tr(
+                            "请先提交或取消参数文本，再保存",
+                            "Commit or cancel pending text edits before saving",
+                        )
+                        .into(),
+                    );
                     self.project_ui.after_save = None;
                     return;
                 }
                 if let Some(path) = self.project_ui.path.clone() {
                     self.start_project_save(path, None, ctx);
                 } else {
-                    self.show_project_path_dialog(PathDialog::SaveAs);
+                    self.request_save_as_dialog(ctx);
                 }
             }
             ProjectAction::SaveAs(path) => self.start_project_save(path, None, ctx),
@@ -191,7 +206,13 @@ impl TemplateApp {
                 self.project_ui.extensions.clear();
                 self.project_ui.upgraded_from = None;
                 self.project_ui.protected_source = None;
-                self.project_ui.status = Some("新项目尚未保存；点击重建生成地图".into());
+                self.project_ui.status = Some(
+                    tr(
+                        "新项目尚未保存；点击重建生成地图",
+                        "New recipe unsaved; click Rebuild to generate the world",
+                    )
+                    .into(),
+                );
                 self.project_ui.after_save = None;
             }
             ProjectAction::Open(path) => {
@@ -236,14 +257,21 @@ impl TemplateApp {
         ctx: &egui::Context,
     ) {
         if self.input_edit.is_some() {
-            self.project_ui.status = Some("请先提交或取消参数文本，再保存".into());
+            self.project_ui.status = Some(
+                tr(
+                    "请先提交或取消参数文本，再保存",
+                    "Commit or cancel pending text edits before saving",
+                )
+                .into(),
+            );
             self.project_ui.after_save = None;
             return;
         }
         let mut file = match ProjectFile::new(self.authoring.draft().clone()) {
             Ok(file) => file,
             Err(error) => {
-                self.project_ui.status = Some(format!("保存失败：{error}"));
+                self.project_ui.status =
+                    Some(format!("{}：{error}", tr("保存失败", "Save failed")));
                 self.project_ui.after_save = None;
                 return;
             }
@@ -278,12 +306,24 @@ impl TemplateApp {
         ctx: &egui::Context,
     ) {
         if self.project_ui.io.is_some() {
-            self.project_ui.status = Some("文件操作尚未结束，请稍候重试".into());
+            self.project_ui.status = Some(
+                tr(
+                    "文件操作尚未结束，请稍候重试",
+                    "A file operation is already running; please try again shortly",
+                )
+                .into(),
+            );
             self.project_ui.after_save = None;
             return;
         }
         if !path.is_absolute() {
-            self.project_ui.status = Some("请输入完整的绝对文件路径".into());
+            self.project_ui.status = Some(
+                tr(
+                    "请输入完整的绝对文件路径",
+                    "Please choose or enter an absolute file path",
+                )
+                .into(),
+            );
             self.project_ui.after_save = None;
             return;
         }
@@ -300,9 +340,9 @@ impl TemplateApp {
         let (sender, receiver) = mpsc::channel();
         self.project_ui.status = Some(
             match task {
-                IoTask::Read => "正在读取项目…",
-                IoTask::Save(..) => "正在保存配方…",
-                IoTask::InspectOverwrite => "正在检查磁盘版本…",
+                IoTask::Read => tr("正在读取项目…", "Opening recipe…"),
+                IoTask::Save(..) => tr("正在保存配方…", "Saving recipe…"),
+                IoTask::InspectOverwrite => tr("正在检查磁盘版本…", "Inspecting file on disk…"),
             }
             .into(),
         );
@@ -335,7 +375,10 @@ impl TemplateApp {
                         Err(ProjectIoError::Write {
                             source: std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
-                                "升级副本必须保存到其他路径，原项目保留",
+                                tr(
+                                    "升级副本必须保存到其他路径，原项目保留",
+                                    "Upgraded copies must be saved to a new path; original file is preserved",
+                                ),
                             ),
                             recovery_paths: vec![],
                         })
@@ -381,7 +424,13 @@ impl TemplateApp {
                 if let Some(timing) = &pending.timing {
                     timing.emit("failed");
                 }
-                self.project_ui.status = Some("文件操作失败：线程意外终止".into());
+                self.project_ui.status = Some(
+                    tr(
+                        "文件操作失败：线程意外终止",
+                        "File operation failed: worker thread exited unexpectedly",
+                    )
+                    .into(),
+                );
                 self.project_ui.io = None;
                 self.project_ui.after_save = None;
                 ctx.request_repaint();
@@ -400,7 +449,13 @@ impl TemplateApp {
                 }
                 self.project_ui.io = None;
                 self.project_ui.after_save = None;
-                self.project_ui.status = Some("文件操作失败：线程没有返回结果".into());
+                self.project_ui.status = Some(
+                    tr(
+                        "文件操作失败：线程没有返回结果",
+                        "File operation failed: worker thread returned no result",
+                    )
+                    .into(),
+                );
                 ctx.request_repaint();
                 return;
             }
@@ -453,7 +508,13 @@ impl TemplateApp {
                 }
             }
             Ok(ProjectIoOutcome::Inspected(disk_stamp)) => {
-                self.project_ui.status = Some("磁盘版本已检查，请确认覆盖".into());
+                self.project_ui.status = Some(
+                    tr(
+                        "磁盘版本已检查，请确认覆盖",
+                        "File on disk inspected; please confirm overwrite",
+                    )
+                    .into(),
+                );
                 self.set_project_confirmation(ConfirmationKind::Overwrite {
                     path: pending.path,
                     disk_stamp,
@@ -470,9 +531,20 @@ impl TemplateApp {
                 self.project_ui.disk_stamp = Some(receipt.disk_stamp);
                 self.project_ui.status = Some(match receipt.backup {
                     Some(path) => {
-                        format!("配方已保存；旧配方备份：{}。重开需重新生成", path.display())
+                        if crate::ui::i18n::is_english() {
+                            format!(
+                                "Recipe saved; previous backup: {}. World rebuilds on reopen",
+                                path.display()
+                            )
+                        } else {
+                            format!("配方已保存；旧配方备份：{}。重开需重新生成", path.display())
+                        }
                     }
-                    None => "配方已保存；重开需重新生成".into(),
+                    None => tr(
+                        "配方已保存；重开需重新生成",
+                        "Recipe saved; world rebuilds on reopen",
+                    )
+                    .into(),
                 });
                 if let Some((epoch, action)) = self.project_ui.after_save.take() {
                     if epoch == self.authoring.capture_save().epoch {
@@ -482,9 +554,9 @@ impl TemplateApp {
             }
             Err(error) => {
                 let operation = if pending.save_stamp.is_some() {
-                    "保存失败"
+                    tr("保存失败", "Save failed")
                 } else {
-                    "打开或检查失败"
+                    tr("打开或检查失败", "Open or inspect failed")
                 };
                 let paths = error
                     .recovery_paths()
@@ -495,6 +567,11 @@ impl TemplateApp {
                     "{operation}：{error}{}",
                     if paths.is_empty() {
                         String::new()
+                    } else if crate::ui::i18n::is_english() {
+                        format!(
+                            "; readable locations on return (full recovery unverified): {}",
+                            paths.join(", ")
+                        )
                     } else {
                         format!(
                             "；返回时可读的文件位置（未确认完整恢复）：{}",
@@ -526,7 +603,8 @@ impl TemplateApp {
         let current = match current_generator_identity(&loaded.file.inputs) {
             Ok(current) => current,
             Err(error) => {
-                self.project_ui.status = Some(format!("打开失败：{error}"));
+                self.project_ui.status =
+                    Some(format!("{}：{error}", tr("打开失败", "Open failed")));
                 return;
             }
         };
@@ -555,7 +633,8 @@ impl TemplateApp {
         let (canvas, reduce_motion) = match loaded.file.view.clone().try_into_state() {
             Ok(view) => view,
             Err(error) => {
-                self.project_ui.status = Some(format!("打开失败：{error}"));
+                self.project_ui.status =
+                    Some(format!("{}：{error}", tr("打开失败", "Open failed")));
                 return;
             }
         };
@@ -563,7 +642,7 @@ impl TemplateApp {
         // the new project's one-shot request while its old worker is still exiting.
         self.cancel_world_build();
         if let Err(error) = self.authoring.reset_project(loaded.file.inputs, !upgraded) {
-            self.project_ui.status = Some(format!("打开失败：{error}"));
+            self.project_ui.status = Some(format!("{}：{error}", tr("打开失败", "Open failed")));
             return;
         }
         self.clear_project_publication();
@@ -577,11 +656,20 @@ impl TemplateApp {
         self.project_ui.after_save = None;
         self.project_ui.status = Some(
             if upgraded {
-                "已用当前生成器升级为副本；原文件保留，请另存为"
+                tr(
+                    "已用当前生成器升级为副本；原文件保留，请另存为",
+                    "Upgraded to a new copy using the current generator; original preserved—use Save As",
+                )
             } else if platform {
-                "项目已打开，配方已恢复；已确认跨平台重建，不保证逐位恢复"
+                tr(
+                    "项目已打开，配方已恢复；已确认跨平台重建，不保证逐位恢复",
+                    "Project opened; cross-platform rebuild confirmed (bit-exactness not guaranteed)",
+                )
             } else {
-                "项目已打开，保存的配方已恢复"
+                tr(
+                    "项目已打开，保存的配方已恢复",
+                    "Project opened; saved recipe restored",
+                )
             }
             .into(),
         );
@@ -610,7 +698,13 @@ impl TemplateApp {
                 }
                 kind => self.set_project_confirmation(kind),
             }
-            self.project_ui.status = Some("确认期间参数已变化，请重新确认项目操作".into());
+            self.project_ui.status = Some(
+                tr(
+                    "确认期间参数已变化，请重新确认项目操作",
+                    "Parameters changed while confirming; please confirm the project action again",
+                )
+                .into(),
+            );
             return;
         }
         match (pending.kind, choice) {
@@ -648,7 +742,8 @@ impl TemplateApp {
             }
             _ => {
                 self.project_ui.after_save = None;
-                self.project_ui.status = Some("项目操作已取消".into());
+                self.project_ui.status =
+                    Some(tr("项目操作已取消", "Project action cancelled").into());
             }
         }
     }
@@ -672,46 +767,117 @@ impl TemplateApp {
         self.project_ui.path_dialog = Some(kind);
     }
 
+    fn request_open_dialog(&mut self, actions: &mut Vec<ProjectAction>) {
+        #[cfg(not(test))]
+        {
+            let initial_dir = self
+                .project_ui
+                .path
+                .as_deref()
+                .and_then(|path| path.parent());
+            match pick_open_project_path(initial_dir) {
+                NativeDialogOutcome::Picked(path) => {
+                    actions.push(ProjectAction::Open(path));
+                }
+                NativeDialogOutcome::Cancelled => {}
+                NativeDialogOutcome::Unavailable => {
+                    self.show_project_path_dialog(PathDialog::Open);
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = actions;
+            self.show_project_path_dialog(PathDialog::Open);
+        }
+    }
+
+    fn request_save_as_dialog(&mut self, ctx: &egui::Context) {
+        #[cfg(not(test))]
+        {
+            let initial_dir = self
+                .project_ui
+                .path
+                .as_deref()
+                .and_then(|path| path.parent());
+            let default_name = self
+                .project_ui
+                .path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    format!("sekai-seed{}.sekai.json", self.authoring.draft().world_seed)
+                });
+            match pick_save_project_path(initial_dir, &default_name) {
+                NativeDialogOutcome::Picked(path) => {
+                    self.start_project_save(path, None, ctx);
+                }
+                NativeDialogOutcome::Cancelled => {
+                    self.project_ui.after_save = None;
+                }
+                NativeDialogOutcome::Unavailable => {
+                    self.show_project_path_dialog(PathDialog::SaveAs);
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let _ = ctx;
+            self.show_project_path_dialog(PathDialog::SaveAs);
+        }
+    }
+
     /// Collects menu actions for dispatch after this frame commits authoring input.
     pub(super) fn show_project_menus(
         &mut self,
         ui: &mut egui::Ui,
         actions: &mut Vec<ProjectAction>,
     ) {
-        ui.menu_button("文件", |ui| {
-            if ui.button("新建").clicked() {
+        ui.menu_button(tr("文件", "File"), |ui| {
+            if ui.button(tr("新建", "New")).clicked() {
                 actions.push(ProjectAction::New);
                 ui.close_menu();
             }
-            if ui.button("打开…").clicked() {
-                self.show_project_path_dialog(PathDialog::Open);
+            if ui.button(tr("打开…", "Open…")).clicked() {
                 ui.close_menu();
+                self.request_open_dialog(actions);
             }
-            if ui.button("保存").clicked() {
+            if ui.button(tr("保存", "Save")).clicked() {
                 actions.push(ProjectAction::Save);
                 ui.close_menu();
             }
-            if ui.button("另存为…").clicked() {
-                self.show_project_path_dialog(PathDialog::SaveAs);
+            if ui.button(tr("另存为…", "Save As…")).clicked() {
                 ui.close_menu();
+                self.request_save_as_dialog(ui.ctx());
             }
             ui.separator();
-            if ui.button("退出").clicked() {
+            if ui.button(tr("退出", "Quit")).clicked() {
                 actions.push(ProjectAction::Exit);
                 ui.close_menu();
             }
         });
-        ui.menu_button("编辑", |ui| {
-            if ui.button("撤销  Ctrl+Z").clicked() {
+        ui.menu_button(tr("编辑", "Edit"), |ui| {
+            if ui.button(tr("撤销  Ctrl+Z", "Undo  Ctrl+Z")).clicked() {
                 actions.push(ProjectAction::Undo);
                 ui.close_menu();
             }
-            if ui.button("重做  Ctrl+Shift+Z / Ctrl+Y").clicked() {
+            if ui
+                .button(tr(
+                    "重做  Ctrl+Shift+Z / Ctrl+Y",
+                    "Redo  Ctrl+Shift+Z / Ctrl+Y",
+                ))
+                .clicked()
+            {
                 actions.push(ProjectAction::Redo);
                 ui.close_menu();
             }
             ui.separator();
-            ui.checkbox(&mut self.reduce_loading_motion, "减少加载位移动效");
+            ui.checkbox(
+                &mut self.reduce_loading_motion,
+                tr("减少加载位移动效", "Reduce loading motion"),
+            );
         });
     }
 
@@ -746,8 +912,8 @@ impl TemplateApp {
     ) {
         if let Some(kind) = self.project_ui.path_dialog {
             let title = match kind {
-                PathDialog::Open => "打开项目",
-                PathDialog::SaveAs => "配方另存为",
+                PathDialog::Open => tr("打开项目", "Open Recipe"),
+                PathDialog::SaveAs => tr("配方另存为", "Save Recipe As"),
             };
             let mut open = true;
             let mut accepted = None;
@@ -758,8 +924,11 @@ impl TemplateApp {
                 .show(ctx, |ui| {
                     let p = crate::ui::theme::palette(ui);
                     ui.label(
-                        egui::RichText::new("粘贴完整的绝对文件路径（支持中文与空格）")
-                            .color(crate::ui::theme::rgb(p.ink_secondary)),
+                        egui::RichText::new(tr(
+                            "粘贴完整的绝对文件路径（支持中文与空格）",
+                            "Paste a full absolute file path",
+                        ))
+                        .color(crate::ui::theme::rgb(p.ink_secondary)),
                     );
                     ui.add_space(4.0);
                     ui.add(
@@ -767,9 +936,13 @@ impl TemplateApp {
                             .desired_width(430.0),
                     );
                     ui.label(
-                        egui::RichText::new(format!("目标：{}", self.project_ui.path_text))
-                            .size(11.5)
-                            .color(crate::ui::theme::rgb(p.ink_muted)),
+                        egui::RichText::new(format!(
+                            "{}：{}",
+                            tr("目标", "Target"),
+                            self.project_ui.path_text
+                        ))
+                        .size(11.5)
+                        .color(crate::ui::theme::rgb(p.ink_muted)),
                     );
                     ui.add_space(6.0);
                     let path = self.project_ui.entered_path();
@@ -778,15 +951,17 @@ impl TemplateApp {
                             ui,
                             path.is_some(),
                             match kind {
-                                PathDialog::Open => "打开",
-                                PathDialog::SaveAs => "保存",
+                                PathDialog::Open => tr("打开", "Open"),
+                                PathDialog::SaveAs => tr("保存", "Save"),
                             },
                         )
                         .clicked()
                         {
                             accepted = path;
                         }
-                        if crate::ui::theme::secondary_button(ui, true, "取消").clicked() {
+                        if crate::ui::theme::secondary_button(ui, true, tr("取消", "Cancel"))
+                            .clicked()
+                        {
                             self.project_ui.path_dialog = None;
                             self.project_ui.after_save = None;
                         }
@@ -815,19 +990,22 @@ impl TemplateApp {
         if let Some(pending) = &self.project_ui.confirmation {
             let mut choice = None;
             let mut open = true;
-            egui::Window::new("确认项目操作")
+            egui::Window::new(tr("确认项目操作", "Confirm Project Action"))
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut open)
                 .show(ctx, |ui| {
                     match &pending.kind {
                         ConfirmationKind::Unsaved(_) => {
-                            ui.label("当前配方或参数文本尚未保存。");
+                            ui.label(tr(
+                                "当前配方或参数文本尚未保存。",
+                                "Current recipe or pending edits are unsaved.",
+                            ));
                             ui.horizontal(|ui| {
-                                if ui.button("保存").clicked() {
+                                if ui.button(tr("保存", "Save")).clicked() {
                                     choice = Some(ConfirmationChoice::Save);
                                 }
-                                if ui.button("放弃").clicked() {
+                                if ui.button(tr("放弃", "Discard")).clicked() {
                                     choice = Some(ConfirmationChoice::Discard);
                                 }
                             });
@@ -837,41 +1015,63 @@ impl TemplateApp {
                             compatibility,
                             ..
                         } => {
-                            ui.label(format!("项目：{}", path.display()));
+                            ui.label(format!("{}：{}", tr("项目", "Project"), path.display()));
                             match compatibility {
                                 Compatibility::UpgradeRequired(differences) => {
-                                    ui.label(
+                                    ui.label(tr(
                                         "原生成器或依赖不兼容，无法按原版重建。原文件将保留。",
-                                    );
+                                        "Generator or dependency versions differ; original file will be preserved.",
+                                    ));
                                     for difference in differences {
                                         ui.label(format!(
-                                            "差异：{}",
+                                            "{}：{}",
+                                            tr("差异", "Difference"),
                                             compatibility_label(difference)
                                         ));
                                     }
-                                    if ui.button("用当前生成器升级为副本").clicked() {
+                                    if ui
+                                        .button(tr(
+                                            "用当前生成器升级为副本",
+                                            "Upgrade as a New Copy",
+                                        ))
+                                        .clicked()
+                                    {
                                         choice = Some(ConfirmationChoice::Continue);
                                     }
                                 }
                                 _ => {
-                                    ui.label(
+                                    ui.label(tr(
                                         "此项目的浮点平台与当前平台不同，重新生成不保证逐位恢复。",
-                                    );
-                                    if ui.button("确认跨平台重新生成").clicked() {
+                                        "Floating-point platform differs; rebuild may not be bit-identical.",
+                                    ));
+                                    if ui
+                                        .button(tr(
+                                            "确认跨平台重新生成",
+                                            "Rebuild on This Platform",
+                                        ))
+                                        .clicked()
+                                    {
                                         choice = Some(ConfirmationChoice::Continue);
                                     }
                                 }
                             }
                         }
                         ConfirmationKind::Overwrite { path, .. } => {
-                            ui.label(format!("确认覆盖当前磁盘配方：{}", path.display()));
-                            ui.label("保存时会再次检查磁盘版本并保留旧配方备份。");
-                            if ui.button("确认覆盖").clicked() {
+                            ui.label(format!(
+                                "{}：{}",
+                                tr("确认覆盖当前磁盘配方", "Confirm overwriting recipe on disk"),
+                                path.display()
+                            ));
+                            ui.label(tr(
+                                "保存时会再次检查磁盘版本并保留旧配方备份。",
+                                "The disk version will be re-checked and a backup of the previous file kept.",
+                            ));
+                            if ui.button(tr("确认覆盖", "Overwrite")).clicked() {
                                 choice = Some(ConfirmationChoice::Continue);
                             }
                         }
                     }
-                    if ui.button("取消").clicked() {
+                    if ui.button(tr("取消", "Cancel")).clicked() {
                         choice = Some(ConfirmationChoice::Cancel);
                     }
                 });
@@ -901,8 +1101,8 @@ impl TemplateApp {
                 self.project_ui
                     .path
                     .as_ref()
-                    .map(|path| format!("项目：{}", path.display()))
-                    .unwrap_or_else(|| "未命名项目".into()),
+                    .map(|path| format!("{}：{}", tr("项目", "Recipe"), path.display()))
+                    .unwrap_or_else(|| tr("未命名项目", "Untitled Recipe").into()),
             )
             .strong()
             .size(11.5)
@@ -910,14 +1110,23 @@ impl TemplateApp {
         );
         let (save_text, save_accent) = if self.input_edit.is_some() {
             (
-                "参数文本尚未提交；配方尚未保存",
+                tr(
+                    "参数文本尚未提交；配方尚未保存",
+                    "Pending text edits uncommitted; recipe unsaved",
+                ),
                 crate::ui::theme::DomainAccent::Warn,
             )
         } else if self.authoring.is_dirty() {
-            ("配方尚未保存", crate::ui::theme::DomainAccent::Warn)
+            (
+                tr("配方尚未保存", "Recipe unsaved"),
+                crate::ui::theme::DomainAccent::Warn,
+            )
         } else {
             (
-                "配方已保存；世界结果不保存在项目中",
+                tr(
+                    "配方已保存；世界结果不保存在项目中",
+                    "Recipe saved (world rebuilds from recipe on reopen)",
+                ),
                 crate::ui::theme::DomainAccent::Ok,
             )
         };
@@ -937,11 +1146,20 @@ impl TemplateApp {
                 || token.recipe_id != build_stamp.terrain_recipe_id
             {
                 (
-                    "参数已修改，地图仍为上次有效结果",
+                    tr(
+                        "参数已修改，地图仍为上次有效结果",
+                        "Parameters changed; map shows last published world",
+                    ),
                     crate::ui::theme::DomainAccent::Warn,
                 )
             } else {
-                ("地图对应当前已提交配方", crate::ui::theme::DomainAccent::Ok)
+                (
+                    tr(
+                        "地图对应当前已提交配方",
+                        "Map matches the current committed recipe",
+                    ),
+                    crate::ui::theme::DomainAccent::Ok,
+                )
             };
             ui.horizontal(|ui| {
                 crate::ui::theme::paint_dot(ui, map_accent.color(p), 2.5);
@@ -953,7 +1171,10 @@ impl TemplateApp {
             });
         }
         if self.pending_open_build.is_some() && self.world_build.is_some() {
-            ui.label("项目已打开，正在等待旧构建退出后生成");
+            ui.label(tr(
+                "项目已打开，正在等待旧构建退出后生成",
+                "Project opened; waiting for previous build to finish",
+            ));
         } else if self.project_ui.path.is_some()
             && self.world_build.as_ref().is_some_and(|build| {
                 build.token.epoch == self.authoring.capture_save().epoch
@@ -961,7 +1182,10 @@ impl TemplateApp {
                     && !build.cancellation.is_cancelled()
             })
         {
-            ui.label("项目已打开，正在按已提交的配方生成");
+            ui.label(tr(
+                "项目已打开，正在按已提交的配方生成",
+                "Project opened; generating from committed recipe",
+            ));
         }
         if let Some(status) = &self.project_ui.status {
             ui.label(
@@ -973,13 +1197,22 @@ impl TemplateApp {
         if let Some(path) = self.project_ui.conflict_path.clone() {
             ui.colored_label(
                 crate::ui::theme::rgb(p.status_warn),
-                "磁盘文件已存在或已被修改；可以另存为，或检查后明确覆盖。",
+                tr(
+                    "磁盘文件已存在或已被修改；可以另存为，或检查后明确覆盖。",
+                    "File exists or changed on disk; Save As or inspect to overwrite.",
+                ),
             );
             ui.horizontal_wrapped(|ui| {
-                if crate::ui::theme::secondary_button(ui, true, "另存为…").clicked() {
-                    self.show_project_path_dialog(PathDialog::SaveAs);
+                if crate::ui::theme::secondary_button(ui, true, tr("另存为…", "Save As…")).clicked()
+                {
+                    self.request_save_as_dialog(ctx);
                 }
-                if crate::ui::theme::secondary_button(ui, true, "检查磁盘版本以确认覆盖").clicked()
+                if crate::ui::theme::secondary_button(
+                    ui,
+                    true,
+                    tr("检查磁盘版本以确认覆盖", "Inspect Disk File to Overwrite"),
+                )
+                .clicked()
                 {
                     self.start_project_io(path, None, IoTask::InspectOverwrite, ctx);
                 }
@@ -1013,14 +1246,16 @@ fn same_existing_path(source: &std::path::Path, target: &std::path::Path) -> boo
     }
 }
 
-fn compatibility_label(component: &str) -> &str {
+fn compatibility_label(component: &str) -> &'static str {
     match component {
-        "pipeline" => "生成管线",
-        "product recipe version" => "生成规则版本",
-        "stage namespace/id/version" => "生成阶段版本",
-        "profile resolution plan" => "质量档位与分辨率方案",
-        "fixed model/rule/dependency content" => "模型、规则或依赖内容",
-        _ => "生成身份",
+        "pipeline" => tr("生成管线", "Generation pipeline"),
+        "product recipe version" => tr("生成规则版本", "Product recipe version"),
+        "stage namespace/id/version" => tr("生成阶段版本", "Stage version"),
+        "profile resolution plan" => tr("质量档位与分辨率方案", "Quality & resolution plan"),
+        "fixed model/rule/dependency content" => {
+            tr("模型、规则或依赖内容", "Model, rule, or dependency content")
+        }
+        _ => tr("生成身份", "Generator identity"),
     }
 }
 

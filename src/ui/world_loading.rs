@@ -104,9 +104,18 @@ const AMBIENT_TOTAL_ALPHA_LIGHT: f32 = 0.09;
 const AMBIENT_TOTAL_ALPHA_DARK: f32 = 0.13;
 
 const EYEBROW: &str = "WORLD FORMATION ENGINE";
-const ACTIVE_TITLE: &str = "世界正在成形";
-const CANCELLING_TITLE: &str = "正在取消构建";
-const PROCESS_COPY: &str = "构筑地表 · 求解海陆 · 发布新世界";
+fn active_title() -> &'static str {
+    crate::ui::i18n::tr("世界正在成形", "Shaping Your World")
+}
+fn cancelling_title() -> &'static str {
+    crate::ui::i18n::tr("正在取消构建", "Cancelling Build")
+}
+fn process_copy() -> &'static str {
+    crate::ui::i18n::tr(
+        "构筑地表 · 求解海陆 · 发布新世界",
+        "Sculpting terrain · Solving climate & hydrology · Publishing atlas",
+    )
+}
 
 #[derive(Debug, Clone, Copy)]
 struct LoadingPiece {
@@ -353,9 +362,9 @@ pub(crate) fn show_world_loading(
 
     status_ui.label(
         RichText::new(if cancelling {
-            CANCELLING_TITLE
+            cancelling_title()
         } else {
-            ACTIVE_TITLE
+            active_title()
         })
         .size(title_size)
         .strong()
@@ -370,7 +379,7 @@ pub(crate) fn show_world_loading(
     status_ui.add_space(PROCESS_TOP_GAP_POINTS);
 
     status_ui.label(
-        RichText::new(PROCESS_COPY)
+        RichText::new(process_copy())
             .size(PROCESS_FONT_SIZE)
             .color(opaque(palette.muted)),
     );
@@ -1243,10 +1252,10 @@ mod tests {
             for shape in &output.shapes {
                 collect_rendered_content(&shape.shape, &mut texts, &mut filled_paths);
             }
-            assert!(texts.iter().any(|text| text == ACTIVE_TITLE));
+            assert!(texts.iter().any(|text| text == active_title()));
             assert!(texts.iter().any(|text| text == EYEBROW));
             assert!(texts.iter().any(|text| text.contains("00:01")));
-            assert!(texts.iter().any(|text| text == PROCESS_COPY));
+            assert!(texts.iter().any(|text| text == process_copy()));
             assert!(filled_paths > WORLD_LOADING_PIECE_COUNT);
         }
     }

@@ -1,0 +1,15 @@
+// SteamPipe macOS (Apple Silicon) depot template for Sekai.
+// Copy to `depot_build_macos.vdf` and replace DepotID before running steamcmd.
+
+"DepotBuild"
+{
+    "DepotID" "REPLACE_WITH_MACOS_DEPOT_ID"
+    "ContentRoot" "../../dist/steam/content/macos"
+
+    "FileMapping"
+    {
+        "LocalPath" "*"
+        "DepotPath" "."
+        "recursive" "1"
+    }
+}

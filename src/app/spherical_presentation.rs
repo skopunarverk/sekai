@@ -134,6 +134,13 @@ impl SphericalWorldFieldDocument {
         }
     }
 
+    /// Returns whether this published document provides authoritative physical elevation,
+    /// sea-level datum, and water classification for 16-bit heightmap export (SSOT shared
+    /// by both the Export menu and the export command handler).
+    pub fn supports_heightmap_export(&self) -> bool {
+        self.atlas().is_some() || self.formation().is_some()
+    }
+
     /// Borrows the published 12-month circulation snapshot when available.
     pub fn climate_snapshot(&self) -> Option<&crate::world::natural::GlobalCirculationSnapshot> {
         match self {

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use crate::ui::i18n::{is_english, tr};
 use crate::view::PaletteId;
 use crate::world::fields::{EntityKind, FieldDomain, FieldSchema, FieldValueType, StableIdKind};
 
@@ -47,7 +48,11 @@ pub(crate) const ATLAS_DISPLAY_LOD_HINT: &str =
     "放大时高程与海湖岸线继续细分。风沿用来源格平均风值，植被带沿用来源格的干陆类别。格内阵风和植被变化未解析。";
 
 pub(crate) fn atlas_source_version(package: &str, revision: &str) -> String {
-    format!("上游 {package} · {revision}")
+    if is_english() {
+        format!("Upstream {package} · {revision}")
+    } else {
+        format!("上游 {package} · {revision}")
+    }
 }
 pub(crate) fn atlas_source_scales(
     scale: u8,
@@ -56,23 +61,43 @@ pub(crate) fn atlas_source_scales(
     climate_m: f64,
 ) -> String {
     let source_km = source_m / 1_000.0;
-    match climate {
-        Some(face_resolution) => {
-            let climate_km = climate_m / 1_000.0;
-            format!("固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · C2 每面 {face_resolution} × {face_resolution}，平均格距约 {climate_km:.0} km")
+    if is_english() {
+        match climate {
+            Some(face_resolution) => {
+                let climate_km = climate_m / 1_000.0;
+                format!("Fixed terrain S{scale} · Source ~{source_km:.0} km · C2 {face_resolution}×{face_resolution}/face (~{climate_km:.0} km)")
+            }
+            None => format!(
+                "Fixed terrain S{scale} · Source ~{source_km:.0} km · Fast diagnostic climate"
+            ),
         }
-        None => {
-            format!(
-                "固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · 快速诊断气候（来源格直算）"
-            )
+    } else {
+        match climate {
+            Some(face_resolution) => {
+                let climate_km = climate_m / 1_000.0;
+                format!("固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · C2 每面 {face_resolution} × {face_resolution}，平均格距约 {climate_km:.0} km")
+            }
+            None => {
+                format!(
+                    "固定地形 S{scale} · 来源平均格距约 {source_km:.0} km · 快速诊断气候（来源格直算）"
+                )
+            }
         }
     }
 }
 pub(crate) fn atlas_source_water(rivers: usize, lakes: usize, inventory: f64) -> String {
-    format!("当前河段 {rivers}；来源湖泊 {lakes}；水库存 {inventory:.6e} m³")
+    if is_english() {
+        format!("Rivers {rivers} · Lakes {lakes} · Water inventory {inventory:.6e} m³")
+    } else {
+        format!("当前河段 {rivers}；来源湖泊 {lakes}；水库存 {inventory:.6e} m³")
+    }
 }
 pub(crate) fn atlas_current_flow_range(min: f64, max: f64) -> String {
-    format!("已发布河段年均流量范围：{min:.3}–{max:.3} m³/s")
+    if is_english() {
+        format!("Published river mean discharge: {min:.3}–{max:.3} m³/s")
+    } else {
+        format!("已发布河段年均流量范围：{min:.3}–{max:.3} m³/s")
+    }
 }
 pub(crate) fn atlas_climate_quality_label(
     profile: crate::world::natural::NaturalQualityProfile,
@@ -81,6 +106,35 @@ pub(crate) fn atlas_climate_quality_label(
     use crate::world::natural::atlas_terrain::atlas_coast_profile;
     use crate::world::natural::NaturalQualityProfile;
     let coast = atlas_coast_profile(profile);
+    if is_english() {
+        let (label, coast_label) = match profile {
+            NaturalQualityProfile::Draft => (
+                "Draft",
+                format!(
+                    "{}×/{}×",
+                    coast.min_leaf_native_multiple, coast.clearance_subdivisions
+                ),
+            ),
+            NaturalQualityProfile::Standard => (
+                "Standard",
+                format!(
+                    "{}×/{}×",
+                    coast.min_leaf_native_multiple, coast.clearance_subdivisions
+                ),
+            ),
+            NaturalQualityProfile::High => (
+                "High",
+                format!(
+                    "{}×/{}×",
+                    coast.min_leaf_native_multiple, coast.clearance_subdivisions
+                ),
+            ),
+        };
+        return match face_resolution {
+            Some(resolution) => format!("{label} · C2-{resolution} ({coast_label})"),
+            None => format!("{label} · Fast ({coast_label})"),
+        };
+    }
     let (label, coast_label) = match profile {
         NaturalQualityProfile::Draft => (
             "草稿",
@@ -180,12 +234,20 @@ pub(crate) const INITIALIZED_WATER_DEPTH_LABEL: &str = "显示水深（当前点
 
 /// Inspector row label of the elevation the display derives at level `level`.
 pub(crate) fn derived_elevation_label(level: u8) -> String {
-    format!("高程（派生 L{level}）")
+    if is_english() {
+        format!("Elevation (Derived L{level})")
+    } else {
+        format!("高程（派生 L{level}）")
+    }
 }
 
 /// Inspector row label of the water class the display derives at `level`.
 pub(crate) fn derived_water_label(level: u8) -> String {
-    format!("水体（派生 L{level}）")
+    if is_english() {
+        format!("Water (Derived L{level})")
+    } else {
+        format!("水体（派生 L{level}）")
+    }
 }
 
 pub(crate) const SITE_CLIMATOLOGY_HEADING: &str = "站点气候";
@@ -233,43 +295,63 @@ pub(crate) const SITE_ENERGY_MONTH_COLUMNS: [&str; 7] = [
 ];
 
 /// Product label of an exported site-climatology capability.
-pub(crate) const fn site_capability_label(
-    id: crate::world::natural::SiteCapabilityId,
-) -> &'static str {
+pub(crate) fn site_capability_label(id: crate::world::natural::SiteCapabilityId) -> &'static str {
     use crate::world::natural::SiteCapabilityId as Id;
     match id {
-        Id::SteeringWind => "引导风（上层风）",
-        Id::VerticalWindShear => "垂直风切变",
-        Id::EadyGrowthRate => "Eady 增长率",
-        Id::RelativeHumidity => "相对湿度",
-        Id::WetDayStatistics => "湿日统计",
-        Id::ConvectivePrecipitationShare => "对流降水占比",
-        Id::DiurnalTemperatureRange => "气温日较差",
-        Id::WindVariability => "风速分布与风向稳定度",
-        Id::CloudCover => "云量",
-        Id::TropicalCycloneClimatology => "热带气旋气候学",
-        Id::CoastalOcean => "沿海海表温度与洋流",
+        Id::SteeringWind => tr("引导风（上层风）", "Steering Wind (Upper)"),
+        Id::VerticalWindShear => tr("垂直风切变", "Vertical Wind Shear"),
+        Id::EadyGrowthRate => tr("Eady 增长率", "Eady Growth Rate"),
+        Id::RelativeHumidity => tr("相对湿度", "Relative Humidity"),
+        Id::WetDayStatistics => tr("湿日统计", "Wet-Day Statistics"),
+        Id::ConvectivePrecipitationShare => tr("对流降水占比", "Convective Precipitation Share"),
+        Id::DiurnalTemperatureRange => tr("气温日较差", "Diurnal Temperature Range"),
+        Id::WindVariability => tr("风速分布与风向稳定度", "Wind Variability & Steadiness"),
+        Id::CloudCover => tr("云量", "Cloud Cover"),
+        Id::TropicalCycloneClimatology => tr("热带气旋气候学", "Tropical Cyclone Climatology"),
+        Id::CoastalOcean => tr("沿海海表温度与洋流", "Coastal SST & Ocean Currents"),
     }
 }
 
 /// Product explanation of why a site-climatology capability is not available.
-pub(crate) const fn site_capability_reason_label(
+pub(crate) fn site_capability_reason_label(
     reason: crate::world::natural::SiteCapabilityReason,
 ) -> &'static str {
     use crate::world::natural::SiteCapabilityReason as Reason;
     match reason {
-        Reason::NoUpperLayer => "P4 为单层布局，没有上层",
-        Reason::NoVerifiedWetDayRelationship => "由月降水推湿日频率的关系尚无可核对的出处",
-        Reason::NoPrecipitationTypeDiagnostic => "P4 不区分对流与大尺度降水",
-        Reason::NoDiurnalCycle => "P4 只发布月均值，没有日变化",
-        Reason::NoTransientStatistics => "P4 只发布月均矢量，没有瞬变方差",
-        Reason::CloudsNotImplemented => "云与地表能量（P6）尚未实现",
-        Reason::P4CapabilityUnavailable => "P4 能力清单标为不可得",
-        Reason::NoOceanInFootprint => "足迹内无海洋格",
+        Reason::NoUpperLayer => tr(
+            "P4 为单层布局，没有上层",
+            "Single-layer model; no upper layer",
+        ),
+        Reason::NoVerifiedWetDayRelationship => tr(
+            "由月降水推湿日频率的关系尚无可核对的出处",
+            "No verified monthly-to-wet-day relationship",
+        ),
+        Reason::NoPrecipitationTypeDiagnostic => tr(
+            "P4 不区分对流与大尺度降水",
+            "Model does not split convective vs. large-scale rain",
+        ),
+        Reason::NoDiurnalCycle => tr(
+            "P4 只发布月均值，没有日变化",
+            "Monthly means only; no diurnal cycle",
+        ),
+        Reason::NoTransientStatistics => tr(
+            "P4 只发布月均矢量，没有瞬变方差",
+            "Monthly mean vectors only; no transient variance",
+        ),
+        Reason::CloudsNotImplemented => {
+            tr("云与地表能量（P6）尚未实现", "Cloud cover not implemented")
+        }
+        Reason::P4CapabilityUnavailable => {
+            tr("P4 能力清单标为不可得", "Marked unavailable by model")
+        }
+        Reason::NoOceanInFootprint => tr("足迹内无海洋格", "No ocean cells in footprint"),
     }
 }
 
 pub(crate) fn localized_field_key(key: &str) -> Cow<'_, str> {
+    if is_english() {
+        return localized_field_key_en(key);
+    }
     if let Some(tail) = key.strip_prefix(HUMAN_FIELD_PREFIX) {
         let label = match tail {
             "habitability" => "地理宜居度",
@@ -430,10 +512,161 @@ pub(crate) fn localized_field_label(schema: &FieldSchema) -> String {
     }
 }
 
+fn localized_field_key_en(key: &str) -> Cow<'_, str> {
+    if let Some(tail) = key.strip_prefix(HUMAN_FIELD_PREFIX) {
+        let label = match tail {
+            "habitability" => "Habitability",
+            "land_route_cost" => "Overland Travel Cost (eq. km)",
+            _ => return Cow::Borrowed(key),
+        };
+        return Cow::Borrowed(label);
+    }
+    let Some(tail) = key.strip_prefix(NATURAL_FIELD_PREFIX) else {
+        return Cow::Borrowed(key);
+    };
+    let label = match tail {
+        "annual_local_runoff_mm" => "Annual Local Runoff",
+        "bedrock_kind" => "Bedrock Type",
+        "circulation_annual_evaporation_mm" => "Annual Evaporation",
+        "circulation_annual_orographic_precipitation_mm" => "Orographic Precipitation",
+        "circulation_annual_precipitation_mm" => "Annual Precipitation",
+        "circulation_aridity_index" => "Aridity Index (P/PET)",
+        "circulation_budyko_runoff_mm" => "Land Runoff Depth (Budyko)",
+        "circulation_eady_storm_activity_per_day" => "Storm Track Activity (Eady)",
+        "circulation_january_air_temperature_c" => "January Air Temperature",
+        "circulation_january_ocean_current_m_s" => "January Surface Ocean Current",
+        "circulation_january_precipitation_mm" => "January Precipitation (eq./yr)",
+        "circulation_january_pressure_height_m" => "January Pressure / Height Anomaly",
+        "circulation_january_wind_m_s" => "January Surface Wind",
+        "circulation_july_air_temperature_c" => "July Air Temperature",
+        "circulation_july_ocean_current_m_s" => "July Surface Ocean Current",
+        "circulation_july_precipitation_mm" => "July Precipitation (eq./yr)",
+        "circulation_july_pressure_height_m" => "July Pressure / Height Anomaly",
+        "circulation_july_wind_m_s" => "July Surface Wind",
+        "circulation_koppen_climate" => "Köppen-Geiger Climate (Peel 2007)",
+        "circulation_koppen_climate.ocean" => "Ocean",
+        "circulation_koppen_climate.af" => "Af Tropical Rainforest",
+        "circulation_koppen_climate.am" => "Am Tropical Monsoon",
+        "circulation_koppen_climate.aw" => "Aw Tropical Savanna",
+        "circulation_koppen_climate.bwh" => "BWh Hot Desert",
+        "circulation_koppen_climate.bwk" => "BWk Cold Desert",
+        "circulation_koppen_climate.bs" => "BS Semi-Arid Steppe",
+        "circulation_koppen_climate.cs" => "Cs Mediterranean",
+        "circulation_koppen_climate.cw" => "Cw Subtropical Monsoon",
+        "circulation_koppen_climate.cf" => "Cf Temperate Humid / Oceanic",
+        "circulation_koppen_climate.ds" => "Ds Dry-Summer Continental",
+        "circulation_koppen_climate.dw" => "Dw Monsoon Continental",
+        "circulation_koppen_climate.df" => "Df Subarctic / Humid Continental",
+        "circulation_koppen_climate.et" => "ET Polar Tundra",
+        "circulation_koppen_climate.ef" => "EF Ice Cap",
+        "circulation_mean_absorbed_shortwave_w_m2" => "Mean Absorbed Shortwave (ASR)",
+        "circulation_mean_air_temperature_c" => "Mean Annual Air Temperature",
+        "circulation_mean_outgoing_longwave_w_m2" => "Mean Outgoing Longwave (OLR)",
+        "circulation_mean_relative_humidity_pct" => "Mean Relative Humidity (%)",
+        "circulation_monsoon_reversal_m_s" => "Monsoon Wind Reversal (Jul−Jan)",
+        "circulation_prevailing_wind_m_s" => "Prevailing Surface Wind",
+        "circulation_sea_surface_height_anomaly_m" => "Sea Surface Height Anomaly (SSH)",
+        "circulation_sst_zonal_anomaly_c" => "Warm / Cold Currents (SST Anomaly)",
+        "circulation_surface_albedo" => "Surface Albedo (Snow & Ice)",
+        "circulation_surface_ocean_current_m_s" => "Surface Ocean Current",
+        "circulation_temperature_seasonality_c" => "Temperature Seasonality (Continentality)",
+        "circulation_upper_wind_m_s" => "Upper Jet / Steering Wind",
+        "circulation_water_balance_mm" => "Water Balance (P − E)",
+        "surface_terrain_slope_deg" => "Terrain Slope",
+        "coastal_deposition_m" => "Coastal Deposition",
+        "coastal_deposition_rate_m_per_year" => "Coastal Deposition Rate",
+        "coastal_erosion_m" => "Coastal Erosion",
+        "coastal_erosion_rate_m_per_year" => "Coastal Erosion Rate",
+        "fluvial_erosion_rate_m_per_year" => "Fluvial Erosion Rate",
+        "hillslope_deposition_m" => "Hillslope Deposition",
+        "hillslope_deposition_rate_m_per_year" => "Hillslope Deposition Rate",
+        "hillslope_erosion_m" => "Hillslope Erosion",
+        "hillslope_erosion_rate_m_per_year" => "Hillslope Erosion Rate",
+        "isostatic_response_m" => "Isostatic Response",
+        "isostatic_response_rate_m_per_year" => "Isostatic Response Rate",
+        "primary_elevation_m" => "Primary Relief Elevation",
+        "routed_sediment_deposition_m" => "Fluvial Sediment Deposition",
+        "routed_sediment_deposition_rate_m_per_year" => "Fluvial Deposition Rate",
+        "tectonic_displacement_m" => "Tectonic Displacement",
+        "tectonic_displacement_rate_m_per_year" => "Tectonic Displacement Rate",
+        "boundary_kind" => "Plate Boundary Type",
+        "boundary_strength" => "Plate Boundary Strength",
+        "crust_base_elevation_m" => "Crust Base Elevation",
+        "crust_kind" => "Crust Type",
+        "crust_thickness_km" => "Crust Thickness",
+        "ocean_age_myr" => "Oceanic Crust Age",
+        "drainage_area_km2" => "Drainage Basin Area",
+        "elevation_m" => "Tectonic Elevation",
+        "erosion_resistance" => "Erosion Resistance",
+        "fluvial_erosion_depth_m" => "Fluvial Erosion Depth",
+        "fracture_intensity" => "Fracture Intensity",
+        "geothermal_potential" => "Geothermal Potential",
+        "lake_depth_m" => "Lake Depth",
+        "land_ocean" => "Land / Ocean",
+        "latitude_degrees" => "Latitude",
+        "mantle_heat_flow_mw_m2" => "Mantle Heat Flow",
+        "maritime_influence" => "Maritime Influence",
+        "mean_annual_discharge_m3_s" => "Mean Annual Discharge",
+        "metallic_mineral_potential" => "Metallic Mineral Potential",
+        "plate_id" => "Tectonic Plate ID",
+        "plate_velocity" => "Plate Velocity",
+        "preliminary_annual_precipitation_mm" => "Preliminary Annual Precipitation",
+        "preliminary_mean_air_temperature_c" => "Preliminary Mean Temperature",
+        "preliminary_prevailing_wind_m_s" => "Preliminary Prevailing Wind",
+        "preliminary_temperature_seasonality_c" => "Preliminary Seasonality",
+        "regional_offset_m" => "Regional Relief Offset",
+        "relative_permeability" => "Relative Permeability",
+        "sediment_deposition_thickness_m" => "Sediment Thickness",
+        "sedimentary_basin_potential" => "Sedimentary Basin Potential",
+        "strahler_stream_order" => "Strahler Stream Order",
+        "surface_elevation_m" => "Surface Elevation",
+        "potential_biome" => "Potential Natural Biome",
+        "potential_biome.tundra" => "Tundra",
+        "potential_biome.boreal_forest" => "Boreal Forest (Taiga)",
+        "potential_biome.temperate_grassland_desert" => "Temperate Grassland / Desert",
+        "potential_biome.woodland_shrubland" => "Woodland / Shrubland",
+        "potential_biome.temperate_seasonal_forest" => "Temperate Seasonal Forest",
+        "potential_biome.temperate_rain_forest" => "Temperate Rainforest",
+        "potential_biome.tropical_rain_forest" => "Tropical Rainforest",
+        "potential_biome.tropical_seasonal_forest_savanna" => "Tropical Forest / Savanna",
+        "potential_biome.subtropical_desert" => "Subtropical Desert",
+        "surface_water_kind" => "Surface Water Class",
+        "tectonic_offset_m" => "Tectonic Relief Offset",
+        "volcanic_influence" => "Volcanic Influence",
+        "volcanic_offset_m" => "Volcanic Relief Offset",
+        "crust_kind.oceanic" => "Oceanic Crust",
+        "crust_kind.continental" => "Continental Crust",
+        "boundary_kind.none" => "No Boundary",
+        "boundary_kind.weak" => "Weak Boundary",
+        "boundary_kind.continental_collision" => "Continental Collision",
+        "boundary_kind.subduction" => "Subduction",
+        "boundary_kind.continental_rift" => "Continental Rift",
+        "boundary_kind.oceanic_ridge" => "Oceanic Ridge",
+        "boundary_kind.transform" => "Transform Boundary",
+        "land_ocean.ocean" => "Ocean",
+        "land_ocean.land" => "Land",
+        "bedrock_kind.oceanic_mafic" => "Oceanic Mafic",
+        "bedrock_kind.continental_crystalline" => "Continental Crystalline",
+        "bedrock_kind.sedimentary" => "Sedimentary",
+        "bedrock_kind.metamorphic" => "Metamorphic",
+        "bedrock_kind.volcanic" => "Volcanic",
+        "surface_water_kind.dry_land" => "Dry Land",
+        "surface_water_kind.ocean" => "Ocean",
+        "surface_water_kind.lake" => "Lake",
+        "strahler_stream_order.none" => "No Channel",
+        _ => return dynamic_or_fallback(key, tail),
+    };
+    Cow::Borrowed(label)
+}
+
 fn dynamic_or_fallback<'a>(key: &'a str, tail: &str) -> Cow<'a, str> {
     if let Some(number) = tail.strip_prefix("plate_id.plate-") {
         if exact_ascii_digits(number, 2) {
-            return Cow::Owned(format!("板块 {number}"));
+            return Cow::Owned(if is_english() {
+                format!("Plate {number}")
+            } else {
+                format!("板块 {number}")
+            });
         }
     }
     if let Some(number) = tail.strip_prefix("strahler_stream_order.order-") {
@@ -441,7 +674,11 @@ fn dynamic_or_fallback<'a>(key: &'a str, tail: &str) -> Cow<'a, str> {
             let order = number
                 .parse::<u16>()
                 .expect("three ASCII digits always fit in u16");
-            return Cow::Owned(format!("{order} 级河流"));
+            return Cow::Owned(if is_english() {
+                format!("Order-{order} River")
+            } else {
+                format!("{order} 级河流")
+            });
         }
     }
     Cow::Borrowed(key)
@@ -451,46 +688,46 @@ fn exact_ascii_digits(value: &str, expected_len: usize) -> bool {
     value.len() == expected_len && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub(super) const fn localized_domain(domain: FieldDomain) -> &'static str {
+pub(super) fn localized_domain(domain: FieldDomain) -> &'static str {
     match domain {
-        FieldDomain::Global => "全局",
-        FieldDomain::Cells => "单元格",
-        FieldDomain::Edges => "边",
-        FieldDomain::Entities(EntityKind::Species) => "物种实体",
-        FieldDomain::Entities(EntityKind::Culture) => "文化实体",
-        FieldDomain::Entities(EntityKind::Settlement) => "聚落实体",
-        FieldDomain::Entities(EntityKind::Polity) => "政体实体",
+        FieldDomain::Global => tr("全局", "Global"),
+        FieldDomain::Cells => tr("单元格", "Cells"),
+        FieldDomain::Edges => tr("边", "Edges"),
+        FieldDomain::Entities(EntityKind::Species) => tr("物种实体", "Species"),
+        FieldDomain::Entities(EntityKind::Culture) => tr("文化实体", "Cultures"),
+        FieldDomain::Entities(EntityKind::Settlement) => tr("聚落实体", "Settlements"),
+        FieldDomain::Entities(EntityKind::Polity) => tr("政体实体", "Polities"),
     }
 }
 
-pub(super) const fn localized_value_type(value_type: FieldValueType) -> &'static str {
+pub(super) fn localized_value_type(value_type: FieldValueType) -> &'static str {
     match value_type {
-        FieldValueType::ScalarF32 => "标量",
-        FieldValueType::CategoryU32 => "分类",
-        FieldValueType::Boolean => "布尔值",
-        FieldValueType::Vector2F32 => "二维向量",
-        FieldValueType::StableIdU32(StableIdKind::Cell) => "单元格标识",
-        FieldValueType::StableIdU32(StableIdKind::Edge) => "边标识",
-        FieldValueType::StableIdU32(StableIdKind::Species) => "物种标识",
-        FieldValueType::StableIdU32(StableIdKind::Culture) => "文化标识",
-        FieldValueType::StableIdU32(StableIdKind::Settlement) => "聚落标识",
-        FieldValueType::StableIdU32(StableIdKind::Polity) => "政体标识",
+        FieldValueType::ScalarF32 => tr("标量", "Scalar"),
+        FieldValueType::CategoryU32 => tr("分类", "Category"),
+        FieldValueType::Boolean => tr("布尔值", "Boolean"),
+        FieldValueType::Vector2F32 => tr("二维向量", "2D Vector"),
+        FieldValueType::StableIdU32(StableIdKind::Cell) => tr("单元格标识", "Cell ID"),
+        FieldValueType::StableIdU32(StableIdKind::Edge) => tr("边标识", "Edge ID"),
+        FieldValueType::StableIdU32(StableIdKind::Species) => tr("物种标识", "Species ID"),
+        FieldValueType::StableIdU32(StableIdKind::Culture) => tr("文化标识", "Culture ID"),
+        FieldValueType::StableIdU32(StableIdKind::Settlement) => tr("聚落标识", "Settlement ID"),
+        FieldValueType::StableIdU32(StableIdKind::Polity) => tr("政体标识", "Polity ID"),
     }
 }
 
-pub(super) const fn localized_palette(palette: PaletteId) -> &'static str {
+pub(super) fn localized_palette(palette: PaletteId) -> &'static str {
     match palette {
-        PaletteId::Sequential => "顺序",
-        PaletteId::Diverging => "发散",
-        PaletteId::Temperature => "气温色带",
-        PaletteId::Precipitation => "降水色带",
-        PaletteId::Anomaly => "暖寒异常",
-        PaletteId::VectorFlow => "流场矢量",
-        PaletteId::Categorical => "分类",
-        PaletteId::Hypsometric => "等高地形",
-        PaletteId::LandOcean => "海陆",
-        PaletteId::Biome => "植被带",
-        PaletteId::Koppen => "柯本气候",
+        PaletteId::Sequential => tr("顺序", "Sequential"),
+        PaletteId::Diverging => tr("发散", "Diverging"),
+        PaletteId::Temperature => tr("气温色带", "Temperature"),
+        PaletteId::Precipitation => tr("降水色带", "Precipitation"),
+        PaletteId::Anomaly => tr("暖寒异常", "Anomaly"),
+        PaletteId::VectorFlow => tr("流场矢量", "Vector Flow"),
+        PaletteId::Categorical => tr("分类", "Categorical"),
+        PaletteId::Hypsometric => tr("等高地形", "Hypsometric"),
+        PaletteId::LandOcean => tr("海陆", "Land / Ocean"),
+        PaletteId::Biome => tr("植被带", "Biome"),
+        PaletteId::Koppen => tr("柯本气候", "Köppen"),
     }
 }
 
@@ -507,17 +744,35 @@ pub(crate) const ATLAS_DISPLAY_TEMPERATURE_LABEL: &str = "局地年均气温（�
 pub(crate) const ATLAS_PARENT_TEMPERATURE_LABEL: &str = "来源真值格年均气温";
 
 pub(crate) fn atlas_display_field_label(label: &str) -> String {
-    format!("局地{label}（当前显示层）")
+    if is_english() {
+        format!("Local {label} (Display LOD)")
+    } else {
+        format!("局地{label}（当前显示层）")
+    }
 }
 
 pub(crate) fn atlas_parent_field_label(label: &str) -> String {
-    format!("来源真值格{label}")
+    if is_english() {
+        format!("Source Cell {label}")
+    } else {
+        format!("来源真值格{label}")
+    }
 }
 pub(crate) const DERIVED_MASK_EXCLUDED_LABEL: &str = "当前底图遮罩";
 pub(crate) const DERIVED_MASK_EXCLUDED_VALUE: &str =
     "该精细叶片为水面／陆地异质区，当前底图不覆盖此处";
 
 pub(crate) fn biome_basis(source: u32, temp: f32, rain: f64, extrapolated: bool) -> String {
+    if is_english() {
+        let relation = if extrapolated {
+            "outside diagram polygons (assigned to nearest zone)"
+        } else {
+            "inside or on the boundary of this zone"
+        };
+        return format!(
+            "Source cell {source}: mean temp {temp:.1} °C, annual rain {rain:.1} mm — {relation} on Whittaker–Ricklefs."
+        );
+    }
     let relation = if extrapolated {
         "落在图外，按最近分区推定"
     } else {
@@ -526,78 +781,79 @@ pub(crate) fn biome_basis(source: u32, temp: f32, rain: f64, extrapolated: bool)
     format!("来源格 {source} 的年均温 {temp:.1} °C，年降水 {rain:.1} mm。这组温雨值在 Whittaker–Ricklefs 图上{relation}。")
 }
 
-pub(crate) const fn localized_mineral_category(
+pub(crate) fn localized_mineral_category(
     category: crate::world::natural::MineralCategory,
 ) -> &'static str {
     use crate::world::natural::MineralCategory;
     match category {
-        MineralCategory::Metal => "金属",
-        MineralCategory::Precious => "贵金属与宝石",
-        MineralCategory::Energy => "能源",
-        MineralCategory::Industrial => "化工与盐类",
-        MineralCategory::Fantasy => "奇幻矿藏",
+        MineralCategory::Metal => tr("金属", "Metals"),
+        MineralCategory::Precious => tr("贵金属与宝石", "Precious & Gems"),
+        MineralCategory::Energy => tr("能源", "Energy"),
+        MineralCategory::Industrial => tr("化工与盐类", "Industrial & Salts"),
+        MineralCategory::Fantasy => tr("奇幻矿藏", "Fantasy Ores"),
     }
 }
 
-pub(crate) const fn localized_mineral_domain(
+pub(crate) fn localized_mineral_domain(
     domain: crate::world::natural::MineralDomain,
 ) -> &'static str {
     use crate::world::natural::MineralDomain;
     match domain {
-        MineralDomain::LandOnly => "仅陆地",
-        MineralDomain::LandAndShelf => "陆地与浅海陆架",
-        MineralDomain::OceanOnly => "仅海洋",
-        MineralDomain::All => "陆海全域",
+        MineralDomain::LandOnly => tr("仅陆地", "Land Only"),
+        MineralDomain::LandAndShelf => tr("陆地与浅海陆架", "Land & Shelf"),
+        MineralDomain::OceanOnly => tr("仅海洋", "Ocean Only"),
+        MineralDomain::All => tr("陆海全域", "Global (Land & Ocean)"),
     }
 }
 
-pub(crate) const fn localized_mineral_pattern(
+pub(crate) fn localized_mineral_pattern(
     pattern: crate::world::natural::MineralPattern,
 ) -> &'static str {
     use crate::world::natural::MineralPattern;
     match pattern {
-        MineralPattern::Belt => "成矿带尺度",
-        MineralPattern::Basin => "盆地省尺度",
-        MineralPattern::Cluster => "矿区集群尺度",
+        MineralPattern::Belt => tr("成矿带尺度", "Metallogenic Belt"),
+        MineralPattern::Basin => tr("盆地省尺度", "Basin Province"),
+        MineralPattern::Cluster => tr("矿区集群尺度", "District Cluster"),
     }
 }
 
-pub(crate) const fn localized_mineral_grade(
-    grade: crate::world::natural::MineralGrade,
-) -> &'static str {
+pub(crate) fn localized_mineral_grade(grade: crate::world::natural::MineralGrade) -> &'static str {
     use crate::world::natural::MineralGrade;
     match grade {
-        MineralGrade::Poor => "贫矿",
-        MineralGrade::Moderate => "中等",
-        MineralGrade::Rich => "富矿",
-        MineralGrade::Bonanza => "特富矿",
+        MineralGrade::Poor => tr("贫矿", "Poor"),
+        MineralGrade::Moderate => tr("中等", "Moderate"),
+        MineralGrade::Rich => tr("富矿", "Rich"),
+        MineralGrade::Bonanza => tr("特富矿", "Bonanza"),
     }
 }
 
-pub(crate) const fn localized_mineral_genesis(
+pub(crate) fn localized_mineral_genesis(
     genesis: crate::world::natural::MineralGenesis,
 ) -> &'static str {
     use crate::world::natural::MineralGenesis;
     match genesis {
-        MineralGenesis::SubductionArc => "俯冲火山弧（上盘）",
-        MineralGenesis::CollisionOrogen => "碰撞造山带",
-        MineralGenesis::ContinentalRift => "大陆裂谷",
-        MineralGenesis::OceanicRidge => "洋中脊热液（VMS）",
-        MineralGenesis::VolcanicHotspot => "火山热点",
-        MineralGenesis::CratonShield => "古老克拉通地盾",
-        MineralGenesis::SedimentaryBasin => "沉积盆地（陆架/前陆）",
-        MineralGenesis::RiverPlacer => "河道冲积砂矿",
-        MineralGenesis::Meteoritic => "陨击异常（作者先验）",
+        MineralGenesis::SubductionArc => tr("俯冲火山弧（上盘）", "Subduction Volcanic Arc"),
+        MineralGenesis::CollisionOrogen => tr("碰撞造山带", "Collision Orogen"),
+        MineralGenesis::ContinentalRift => tr("大陆裂谷", "Continental Rift"),
+        MineralGenesis::OceanicRidge => tr("洋中脊热液（VMS）", "Oceanic Ridge Hydrothermal (VMS)"),
+        MineralGenesis::VolcanicHotspot => tr("火山热点", "Volcanic Hotspot"),
+        MineralGenesis::CratonShield => tr("古老克拉通地盾", "Ancient Craton Shield"),
+        MineralGenesis::SedimentaryBasin => tr(
+            "沉积盆地（陆架/前陆）",
+            "Sedimentary Basin (Shelf/Foreland)",
+        ),
+        MineralGenesis::RiverPlacer => tr("河道冲积砂矿", "Alluvial River Placer"),
+        MineralGenesis::Meteoritic => tr("陨击异常（作者先验）", "Meteoritic Anomaly"),
     }
 }
 
-pub(crate) const fn localized_mineral_preset(
+pub(crate) fn localized_mineral_preset(
     preset: crate::world::natural::MineralPreset,
 ) -> &'static str {
     use crate::world::natural::MineralPreset;
     match preset {
-        MineralPreset::RealisticEarth => "写实地球（8 种）",
-        MineralPreset::FantasyWorld => "幻想世界（13 种）",
+        MineralPreset::RealisticEarth => tr("写实地球（8 种）", "Realistic Earth (8 types)"),
+        MineralPreset::FantasyWorld => tr("幻想世界（13 种）", "Fantasy World (13 types)"),
     }
 }
 
@@ -630,18 +886,48 @@ pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
     "使用 Sekai 生成的地图与数据可自由用于小说、跑团、设定集与独立游戏。如果你愿意在作品或画面角落标注下方推荐署名，欢迎通过「投稿作品」提交截图与世界简介，我们会收录展示至 Sekai 作品墙！";
 /// About-window license and upstream attribution summary (strictly aligned with AGPL-3.0-only & NOTICE-ATLAS.md).
 pub(crate) const SEKAI_ABOUT_LICENSE_BODY: &str =
-    "Sekai 软件源码按 AGPL-3.0-only 开源（不附加额外强制署名条款），其中地形初态模块 crates/civ-atlas-terrain 移植自 guaner-334/civ-atlas，完整上游致谢与许可声明见仓库 LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md。";
+    "Sekai 是免费开源软件，遵循 GNU AGPL-3.0-only 发布（对应完整源码及构建说明见随包 SOURCE-OFFER.txt、licenses/LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md）。\n\
+     上游与第三方致谢：Civ Atlas 地形初态（guaner-334/civ-atlas，AGPL-3.0）、plotbiomes（MIT）、Noto Sans SC / Cinzel / EB Garamond / Source Serif 4（SIL OFL 1.1），以及 epaint_default_fonts 内嵌字体（Ubuntu-Light UFL 1.0、Hack MIT/Bitstream、Noto Emoji OFL 1.1、emoji-icon-font MIT / John Slegers）。";
 
-pub(crate) const fn localized_mineral_category_short(
+pub(crate) fn localized_mineral_category_short(
     cat: crate::world::natural::MineralCategory,
 ) -> &'static str {
     use crate::world::natural::MineralCategory;
     match cat {
-        MineralCategory::Metal => "金属",
-        MineralCategory::Precious => "贵重",
-        MineralCategory::Energy => "能源",
-        MineralCategory::Industrial => "化工",
-        MineralCategory::Fantasy => "奇幻",
+        MineralCategory::Metal => tr("金属", "Metal"),
+        MineralCategory::Precious => tr("贵重", "Gems"),
+        MineralCategory::Energy => tr("能源", "Energy"),
+        MineralCategory::Industrial => tr("化工", "Chem"),
+        MineralCategory::Fantasy => tr("奇幻", "Fantasy"),
+    }
+}
+
+/// Returns the localized display name for a mineral species.
+///
+/// Only translates unmodified built-in preset names by stable species ID when English UI is active,
+/// always preserving player-customized names verbatim.
+pub(crate) fn localized_mineral_display_name(spec: &crate::world::natural::MineralSpec) -> &str {
+    if spec.name.trim().is_empty() {
+        return spec.id.as_str();
+    }
+    if !crate::ui::i18n::is_english() {
+        return spec.name.as_str();
+    }
+    match (spec.id.as_str(), spec.name.as_str()) {
+        ("iron", "铁矿") => "Iron Ore",
+        ("copper", "铜矿") => "Copper Ore",
+        ("gold", "金矿") => "Gold Ore",
+        ("coal", "煤矿") => "Coal",
+        ("oil", "油气") => "Oil & Gas",
+        ("salt", "岩盐") => "Rock Salt",
+        ("gems", "宝石") => "Gemstones",
+        ("sulfur", "硫磺") => "Sulfur",
+        ("mithril", "秘银") => "Mithril",
+        ("aether_crystal", "以太晶石") => "Aether Crystal",
+        ("dragonbone_amber", "龙骨琥珀") => "Dragonbone Amber",
+        ("frost_marrow", "寒霜髓") => "Frost Marrow",
+        ("star_iron", "星铁") => "Star Iron",
+        _ => spec.name.as_str(),
     }
 }
 
