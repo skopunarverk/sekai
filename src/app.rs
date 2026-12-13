@@ -1377,9 +1377,14 @@ impl TemplateApp {
             Self::default()
         };
 
-        let initial_lang = app
-            .ui_language
-            .unwrap_or_else(crate::ui::i18n::detect_system_language);
+        let initial_lang = app.ui_language.unwrap_or_else(|| {
+            if cfg!(test) {
+                // Keep unit/integration tests deterministic regardless of the host CI locale.
+                crate::ui::i18n::UiLanguage::ZhCn
+            } else {
+                crate::ui::i18n::detect_system_language()
+            }
+        });
         app.ui_language = Some(initial_lang);
         crate::ui::i18n::set_language(initial_lang);
 

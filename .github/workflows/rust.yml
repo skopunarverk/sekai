@@ -203,28 +203,22 @@ jobs:
       - name: Package self-contained AGPL nightly archives & checksums
         run: bash packaging/steam/package-release-archives.sh artifacts release-assets "${GITHUB_SHA}" "${GITHUB_SHA}"
 
-      - name: Delete old nightly tag
-        run: |
-          git tag -d nightly || true
-          git push origin :refs/tags/nightly || true
+      - name: Replace nightly release with clean self-contained archives
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Delete any prior nightly release and tag so stale bare executables never linger.
+          gh release delete nightly --yes --cleanup-tag || true
+          git push origin :refs/tags/nightly || true
+          gh release create nightly release-assets/* \
+            --prerelease \
+            --target "${GITHUB_SHA}" \
+            --title "Nightly Build" \
+            --notes "Automated nightly build from the latest commit on main branch.
+          Each platform archive bundles the binary, \`SOURCE-OFFER.txt\`, and the complete \`licenses/\` tree.
 
-      - name: Upload all archives to nightly release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: release-assets/*
-          file_glob: true
-          tag: nightly
-          release_name: Nightly Build
-          body: |
-            Automated nightly build from the latest commit on main branch.
-            Each platform archive bundles the binary, `SOURCE-OFFER.txt`, and the complete `licenses/` tree.
-
-            **Commit:** ${{ github.sha }}
-          prerelease: true
-          overwrite: true
+          **Commit:** ${GITHUB_SHA}"
 
   release:
     name: Formal Release

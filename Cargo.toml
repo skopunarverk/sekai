@@ -1,7 +1,7 @@
 [package]
 name = "sekai"
 default-run = "sekai"
-version = "0.3.0"
+version = "0.3.1"
 authors = ["Sekai Contributors <dyzdyz010@gmail.com>"]
 description = "Free, open-source spherical fantasy world & atlas generator built with Rust, egui, and wgpu."
 homepage = "https://skopunarverk.github.io/sekai/"

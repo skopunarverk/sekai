@@ -15,7 +15,7 @@
 "AppBuild"
 {
     "AppID" "REPLACE_WITH_APP_ID"
-    "Desc" "Sekai v0.3.0 - Free & Open-Source Release (AGPL-3.0)"
+    "Desc" "Sekai v0.3.1 - Free & Open-Source Release (AGPL-3.0)"
     "BuildOutput" "../../dist/steam/output"
     "ContentRoot" "../../dist/steam/content"
     "Preview" "1"
