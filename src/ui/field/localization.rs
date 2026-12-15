@@ -12,9 +12,9 @@ pub(crate) const FORMATION_SOURCE_LABEL: &str = "Sekai 形成链（旧配方）"
 pub(crate) const FOUNDATION_SOURCE_LABEL: &str = "Sekai 自然基础（旧配方）";
 pub(crate) const ATLAS_SUMMARY_LABEL: &str = "Sekai 当前世界 · 地形 / 气候 / 水文 / 人文";
 pub(crate) const ATLAS_AUTHOR_HINT: &str =
-    "作者初态参数（修改后需重建）；温度和雨量仅用于私有地形初始化。";
+    "作者初态与气候偏置参数（修改后需重建）；温度偏移与降水倍率同步作用于地形初态和发布气候。";
 pub(crate) const ATLAS_QUALITY_LABEL: &str = "生成质量档位";
-pub(crate) const ATLAS_AUTHOR_DETAILS_LABEL: &str = "地形形状（作者初态）";
+pub(crate) const ATLAS_AUTHOR_DETAILS_LABEL: &str = "高级与求解设置";
 pub(crate) const ATLAS_SOURCE_DETAILS_LABEL: &str = "来源、尺度与已解析范围";
 pub(crate) const ATLAS_MONTHLY_RUNOFF_LABEL: &str = "全球逐月汇流（m³/s）";
 pub(crate) const ATLAS_BUDGET_MONTH_LABEL: &str = "月份";
@@ -32,11 +32,11 @@ pub(crate) const ATLAS_INTEGER_LABELS: [&str; 3] = ["来源请求格数", "板�
 pub(crate) const ATLAS_SHAPE_LABELS: [&str; 8] = [
     "初态陆地比例",
     "造山强度",
-    "初态温度偏移 °C",
-    "初态雨量倍率",
+    "全球温度偏移 °C",
+    "全球降水倍率",
     "大陆聚集",
     "破碎度",
-    "硬度",
+    "地壳刚度",
     "南北偏向",
 ];
 pub(crate) const ATLAS_SCOPE_HINT: &str =
@@ -99,6 +99,19 @@ pub(crate) fn atlas_current_flow_range(min: f64, max: f64) -> String {
         format!("已发布河段年均流量范围：{min:.3}–{max:.3} m³/s")
     }
 }
+/// Concise creator-facing quality tier label for the World Parameters selector.
+/// Detailed coast-check and C2 climate specs remain in the tooltip and diagnostics foldout.
+pub(crate) fn atlas_quality_tier_short_label(
+    profile: crate::world::natural::NaturalQualityProfile,
+) -> &'static str {
+    use crate::world::natural::NaturalQualityProfile;
+    match profile {
+        NaturalQualityProfile::Draft => tr("草稿 · 极速生成", "Draft · Fast"),
+        NaturalQualityProfile::Standard => tr("标准 · 精细海岸", "Standard · Fine Coast"),
+        NaturalQualityProfile::High => tr("高精 · 完整环流", "High · Full Climate"),
+    }
+}
+
 pub(crate) fn atlas_climate_quality_label(
     profile: crate::world::natural::NaturalQualityProfile,
     face_resolution: Option<u16>,

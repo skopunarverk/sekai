@@ -2165,7 +2165,7 @@ mod tests {
         let candidate = app.build_atlas_candidate_sync().unwrap();
         let published =
             PublishedSphericalPresentation::try_new_without_gpu_for_test(candidate).unwrap();
-        let SphericalWorldFieldDocument::CivAtlas(doc) = published.document() else {
+        let SphericalWorldFieldDocument::SekaiAtlas(doc) = published.document() else {
             panic!("expected Atlas");
         };
         let context = AmplifiedDetailContext {

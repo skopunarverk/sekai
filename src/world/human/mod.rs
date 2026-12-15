@@ -9,6 +9,7 @@ mod habitat;
 mod resource_trade;
 mod routes;
 mod toponymy;
+pub(crate) mod wonders;
 
 pub use city_plan::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,

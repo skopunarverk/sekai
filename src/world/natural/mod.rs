@@ -1,8 +1,12 @@
 //! Contracts for the current-slice natural world.
 
+pub(crate) mod atlas_micro_detail;
 pub(crate) mod atlas_terrain;
 pub(crate) mod biome;
 mod circulation;
+pub use atlas_micro_detail::{
+    AtlasMicroDetail, AtlasRefinedSurfaceSample, LAMBDA_LAKE_START_M, LAMBDA_START_M,
+};
 pub use atlas_terrain::{
     AtlasCellFields, AtlasLake, AtlasRiverSegment, AtlasRunoffBudget, AtlasSurfaceSample,
     AtlasTectonicFields, AtlasTerrainSnapshot, AtlasTerrainValidationError,
@@ -11,6 +15,15 @@ pub use atlas_terrain::{
     ATLAS_TERRAIN_MODEL_VERSION, CONTINENTAL_SHELF_MAX_DEPTH_M,
 };
 pub(crate) use biome::{classify_koppen_peel_2007, classify_potential_vegetation, koppen_key};
+pub use civ_atlas_terrain::{
+    BrushFalloff, ImportedMaskMode, ImportedTerrainMask, LandmassStyle, TerrainAuthorEdits,
+    TerrainBrushOp, TerrainBrushStroke, TerrainEditStage, BRUSH_RADIUS_RAD_RANGE,
+    BRUSH_STRENGTH_RANGE, FLATTEN_TARGET_ELEVATION_M_RANGE, IMPORTED_MASK_HEIGHT_RANGE,
+    IMPORTED_MASK_HEIGHT_SCALE_M_RANGE, IMPORTED_MASK_LON_OFFSET_DEG_RANGE,
+    IMPORTED_MASK_THRESHOLD_RANGE, IMPORTED_MASK_WIDTH_RANGE, MAX_AUTHORED_LAND_FRACTION,
+    MAX_IMPORTED_MASK_B64_BYTES, MAX_POINTS_PER_STROKE, MAX_TERRAIN_EDIT_STROKES,
+    MAX_TOTAL_STROKE_POINTS, MIN_AUTHORED_LAND_FRACTION,
+};
 mod climate;
 mod climate_spec;
 mod evolved_tectonics;
@@ -30,6 +43,7 @@ mod hydrology;
 mod hypsometry;
 mod mantle;
 mod minerals;
+pub(crate) use minerals::is_valid_mineral_id;
 mod primary_relief;
 mod profile;
 mod quality;

@@ -70,6 +70,22 @@ pub(crate) fn pick_open_project_path(initial_dir: Option<&Path>) -> NativeDialog
     native_open_file(title, dir.as_deref(), filter_label, &["sekai.json", "json"])
 }
 
+/// Opens a native file picker for PNG/JPEG terrain contour masks and grayscale heightmaps.
+#[cfg_attr(test, allow(dead_code))]
+#[must_use]
+pub(crate) fn pick_open_terrain_image_path() -> NativeDialogOutcome {
+    let dir = existing_dir_or_create(None, "maps");
+    let title = tr(
+        "导入地形轮廓图 / 灰度高度图",
+        "Import Terrain Contour / Heightmap",
+    );
+    let filter_label = tr(
+        "图像文件 (*.png, *.jpg, *.jpeg)",
+        "Image Files (*.png, *.jpg, *.jpeg)",
+    );
+    native_open_file(title, dir.as_deref(), filter_label, &["png", "jpg", "jpeg"])
+}
+
 /// Opens a native save dialog for `.sekai.json` project recipe files.
 ///
 /// Leaves default OS extension unset so bare filenames always receive `.sekai.json` consistently

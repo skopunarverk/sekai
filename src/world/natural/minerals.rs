@@ -473,7 +473,8 @@ impl MineralSpecError {
     }
 }
 
-fn is_valid_mineral_id(id: &str) -> bool {
+/// Shared stable ID syntax for catalog entries and authored resource selectors.
+pub(crate) fn is_valid_mineral_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_MINERAL_ID_LEN
         && id

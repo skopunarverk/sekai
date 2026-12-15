@@ -25,6 +25,9 @@ pub const MAX_CONTINENTAL_CRUST_PERMILLE: u16 = (MAX_CONTINENTAL_CRUST_FRACTION 
 /// Errors returned while constructing typed rule and author constraints.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConstraintError {
+    /// A typed Atlas contribution violates its data contract.
+    #[error("invalid wonder definition: {0}")]
+    InvalidWonder(&'static str),
     /// A soft or hint weight lies outside the V1 bound.
     #[error(
         "constraint weight {found} is outside {MIN_CONSTRAINT_WEIGHT}..={MAX_CONSTRAINT_WEIGHT}"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Civ Atlas src/gen/world.ts, without editor state or history playback.
 use crate::{
+    edits::{apply_post_erosion_edits, apply_pre_erosion_edits, TerrainAuthorEdits},
     erosion::{accumulate, erode, Drainage, DrainageRouter, ErosionInput},
     geometry::SphereGeometry,
     initial_climate::{ClimateInput, InitialClimate, InitialClimateModel},
@@ -53,10 +54,11 @@ impl Terrain {
     /// Integers use fixed-width little endian encoding, independent of host usize.
     /// Returns the destination writer's I/O error without publishing partial data.
     pub fn write_identity(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
-        out.write_all(b"civ-atlas.author-content.v3\0")?;
+        out.write_all(b"civ-atlas.author-content.v4\0")?;
         out.write_all(crate::UPSTREAM_REVISION.as_bytes())?;
         out.write_all(&crate::UPSTREAM_GENERATOR_VERSION.to_le_bytes())?;
         out.write_all(&self.params.seed.to_le_bytes())?;
+        out.write_all(&[self.params.landmass_style.wire_tag()])?;
         for n in [
             self.params.cells,
             self.params.plates,
@@ -232,7 +234,32 @@ pub fn generate_terrain(
     params: &TerrainParams,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Terrain, TerrainError> {
+    generate_terrain_with_edits(params, &TerrainAuthorEdits::default(), cancel)
+}
+
+/// Generate a complete terrain from author controls plus resolution-independent terrain edits.
+///
+/// When `edits` is empty, output is bit-for-bit identical to [`generate_terrain`].
+///
+/// # Arguments
+/// * `params` - Controls in the source UI's supported domain.
+/// * `edits` - Validated spherical brush edits injected at PreErosion and/or PostErosion stages.
+/// * `cancel` - Returns true when the caller no longer needs this generation.
+///
+/// # Returns
+/// An atomically complete, finite coarse terrain with ocean/lake classification.
+///
+/// # Errors
+/// Returns an invalid-parameter error before mesh allocation, `AuthoredLandFractionOutOfBounds`
+/// when edits push land cover outside the supported physical domain, `Cancelled` during work,
+/// or `InvalidMesh` when sampling cannot produce a valid sphere triangulation.
+pub fn generate_terrain_with_edits(
+    params: &TerrainParams,
+    edits: &TerrainAuthorEdits,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Terrain, TerrainError> {
     params.validate()?;
+    edits.validate()?;
     check_cancel(cancel)?;
     let mesh = build_mesh(
         MAP_W,
@@ -241,17 +268,21 @@ pub fn generate_terrain(
         &mut Mulberry32::new(sub_seed(params.seed, "mesh")),
         cancel,
     )?;
-    generate_on_mesh(params, mesh, cancel)
+    generate_on_mesh(params, edits, mesh, cancel)
 }
 fn generate_on_mesh(
     params: &TerrainParams,
+    edits: &TerrainAuthorEdits,
     mesh: Mesh,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Terrain, TerrainError> {
     let n = mesh.n;
     let geo = SphereGeometry::new(&mesh);
     check_cancel(cancel)?;
-    let tect = build_tectonics(&mesh, &geo, params, cancel)?;
+    let mut tect = build_tectonics(&mesh, &geo, params, cancel)?;
+    if edits.has_pre_erosion_edits() {
+        apply_pre_erosion_edits(&mesh, &mut tect, edits, cancel)?;
+    }
     let mut h = vec![0.0_f32; n];
     let hn = geo.fbm(sub_seed(params.seed, "h0"), 4, 0.5);
     for (i, height) in h.iter_mut().enumerate() {
@@ -317,9 +348,11 @@ fn generate_on_mesh(
         },
         cancel,
     )?;
-    let router = DrainageRouter::new(&mesh, &geo, &tect.land);
     let mut flow = Drainage::new(n);
-    router.route(&h, 1e-5, &mut flow, cancel)?;
+    {
+        let pre_router = DrainageRouter::new(&mesh, &geo, &tect.land);
+        pre_router.route(&h, 1e-5, &mut flow, cancel)?;
+    }
     let scale = meter_scale(&h, &tect.land, peak);
     let mut base = tect.plateau.clone();
     for &i in flow.order.iter().rev() {
@@ -334,7 +367,7 @@ fn generate_on_mesh(
         }
     }
     let mut elevation = to_meters(&h, &tect, peak, &base);
-    let high_land = carve_depressions(
+    let mut high_land = carve_depressions(
         &mesh,
         &geo,
         DepressionInput {
@@ -344,6 +377,16 @@ fn generate_on_mesh(
         &mut elevation,
         cancel,
     )?;
+    if edits.has_post_erosion_edits() {
+        let _land_changed =
+            apply_post_erosion_edits(&mesh, &mut tect.land, &mut elevation, edits, cancel)?;
+        high_land = elevation
+            .iter()
+            .enumerate()
+            .filter(|&(c, &e)| tect.land[c] != 0 && e > 60.0)
+            .count();
+    }
+    let router = DrainageRouter::new(&mesh, &geo, &tect.land);
     let (water, water_level) = lakes(
         &mesh,
         &router,
@@ -835,7 +878,8 @@ mod tests {
             &|| false,
         )
         .expect("mesh");
-        let terrain = generate_on_mesh(&params, mesh, &|| false).expect("terrain");
+        let terrain = generate_on_mesh(&params, &TerrainAuthorEdits::default(), mesh, &|| false)
+            .expect("terrain");
         assert!(terrain.elevation.iter().all(|v| v.is_finite()));
         if !crate::geometry_reference::trig_matches() {
             eprintln!("host trig differs; skip exact terrain fixture");
@@ -922,6 +966,7 @@ mod tests {
                 rugged: 1.6,
                 hardness: 0.6,
                 north: 0.75,
+                landmass_style: crate::LandmassStyle::Continental,
             },
         };
         let mesh = build_mesh(
@@ -932,7 +977,8 @@ mod tests {
             &|| false,
         )
         .expect("mesh");
-        let terrain = generate_on_mesh(&params, mesh, &|| false).expect("authored terrain");
+        let terrain = generate_on_mesh(&params, &TerrainAuthorEdits::default(), mesh, &|| false)
+            .expect("authored terrain");
         terrain.validate_output(&|| false).expect("finite terrain");
         let lake = terrain
             .water_classification()
@@ -1096,16 +1142,195 @@ mod tests {
             .expect("mesh")
         };
         let calls = Cell::new(0);
-        let cancelled = generate_on_mesh(&params, mesh(), &|| {
+        let cancelled = generate_on_mesh(&params, &TerrainAuthorEdits::default(), mesh(), &|| {
             calls.set(calls.get() + 1);
             calls.get() >= 12
         });
         assert!(matches!(cancelled, Err(TerrainError::Cancelled)));
         assert_eq!(calls.get(), 12);
-        let a = generate_on_mesh(&params, mesh(), &|| false).expect("first");
-        let b = generate_on_mesh(&params, mesh(), &|| false).expect("second");
+        let a = generate_on_mesh(&params, &TerrainAuthorEdits::default(), mesh(), &|| false)
+            .expect("first");
+        let b = generate_on_mesh(&params, &TerrainAuthorEdits::default(), mesh(), &|| false)
+            .expect("second");
         assert_eq!(a.elevation, b.elevation);
         assert_eq!(a.water, b.water);
         assert_eq!(a.water_level, b.water_level);
+    }
+
+    #[test]
+    fn dual_injection_strokes_reshape_terrain_deterministically_and_enforce_bounds() {
+        use crate::edits::{BrushFalloff, TerrainBrushOp, TerrainBrushStroke, TerrainEditStage};
+        let params = TerrainParams {
+            seed: 42,
+            shape: crate::TerrainShape {
+                cells: 256,
+                ..Default::default()
+            },
+        };
+        let make_mesh = || {
+            build_mesh(
+                MAP_W,
+                MAP_H,
+                sphere_spacing(MAP_W, params.cells),
+                &mut Mulberry32::new(sub_seed(params.seed, "mesh")),
+                &|| false,
+            )
+            .expect("mesh")
+        };
+        let base = generate_on_mesh(
+            &params,
+            &TerrainAuthorEdits::default(),
+            make_mesh(),
+            &|| false,
+        )
+        .expect("base");
+        // Pick an ocean site and a land site to exercise both PreErosion and PostErosion edits.
+        let ocean_site = base
+            .water_classification()
+            .iter()
+            .position(|&w| w == 1)
+            .expect("base has ocean");
+        let land_site = base
+            .water_classification()
+            .iter()
+            .position(|&w| w == 0)
+            .expect("base has land");
+        let dir_of = |i: usize| {
+            [
+                base.site_xyz()[3 * i],
+                base.site_xyz()[3 * i + 1],
+                base.site_xyz()[3 * i + 2],
+            ]
+        };
+
+        // Injection Point A: raise an island in ocean and uplift a ridge on land.
+        let pre_edits = TerrainAuthorEdits {
+            imported_mask: None,
+            strokes: vec![
+                TerrainBrushStroke {
+                    op: TerrainBrushOp::RaiseLand,
+                    stage: TerrainEditStage::PreErosion,
+                    path: vec![dir_of(ocean_site)],
+                    radius_rad: 0.25,
+                    strength: 0.9,
+                    target_elevation_m: None,
+                    falloff: BrushFalloff::WendlandC2,
+                },
+                TerrainBrushStroke {
+                    op: TerrainBrushOp::MountainRidge,
+                    stage: TerrainEditStage::PreErosion,
+                    path: vec![dir_of(land_site)],
+                    radius_rad: 0.25,
+                    strength: 0.9,
+                    target_elevation_m: None,
+                    falloff: BrushFalloff::WendlandC2,
+                },
+            ],
+        };
+        let sculpted_a =
+            generate_on_mesh(&params, &pre_edits, make_mesh(), &|| false).expect("pre-erosion");
+        let sculpted_a2 =
+            generate_on_mesh(&params, &pre_edits, make_mesh(), &|| false).expect("pre-erosion 2");
+        assert_eq!(sculpted_a.elevation, sculpted_a2.elevation);
+        assert_eq!(sculpted_a.water, sculpted_a2.water);
+        assert_eq!(
+            sculpted_a.water[ocean_site], 0,
+            "PreErosion RaiseLand should lift ocean site above sea level"
+        );
+        assert!(
+            sculpted_a.elevation[ocean_site] > 0.0,
+            "lifted ocean site must have positive elevation"
+        );
+
+        // Injection Point B: flatten a plateau and smooth relief without disturbing antipodal cells.
+        let post_edits = TerrainAuthorEdits {
+            imported_mask: None,
+            strokes: vec![
+                TerrainBrushStroke {
+                    op: TerrainBrushOp::FlattenPlateau,
+                    stage: TerrainEditStage::PostErosion,
+                    path: vec![dir_of(land_site)],
+                    radius_rad: 0.22,
+                    strength: 1.0,
+                    target_elevation_m: Some(1_850.0),
+                    falloff: BrushFalloff::WendlandC2,
+                },
+                TerrainBrushStroke {
+                    op: TerrainBrushOp::SmoothRelief,
+                    stage: TerrainEditStage::PostErosion,
+                    path: vec![dir_of(land_site)],
+                    radius_rad: 0.25,
+                    strength: 0.7,
+                    target_elevation_m: None,
+                    falloff: BrushFalloff::WendlandC2,
+                },
+            ],
+        };
+        let sculpted_b =
+            generate_on_mesh(&params, &post_edits, make_mesh(), &|| false).expect("post-erosion");
+        assert!(
+            (sculpted_b.elevation[land_site] - base.elevation[land_site]).abs() > 1.0,
+            "PostErosion edits must alter targeted land elevation"
+        );
+        // Far antipodal land cells remain untouched by PostErosion strokes.
+        let land_dir = dir_of(land_site);
+        if let Some(far_land) = (0..base.mesh.n).find(|&i| {
+            base.water[i] == 0
+                && sculpted_b.water[i] == 0
+                && (base.site_xyz()[3 * i] * land_dir[0]
+                    + base.site_xyz()[3 * i + 1] * land_dir[1]
+                    + base.site_xyz()[3 * i + 2] * land_dir[2])
+                    < -0.5
+        }) {
+            assert_eq!(
+                sculpted_b.elevation[far_land], base.elevation[far_land],
+                "PostErosion brush must preserve distant eroded mountain chains"
+            );
+        }
+    }
+
+    #[test]
+    fn archipelago_landmass_style_builds_deterministically_and_changes_identity() {
+        let make_mesh = || {
+            build_mesh(
+                2048.0,
+                1024.0,
+                sphere_spacing(2048.0, 2048),
+                &mut Mulberry32::new(sub_seed(42, "mesh")),
+                &|| false,
+            )
+            .expect("mesh")
+        };
+        let cont_params = TerrainParams {
+            seed: 42,
+            shape: crate::TerrainShape {
+                cells: 2048,
+                plates: 36,
+                land_fraction: 0.24,
+                rugged: 1.85,
+                landmass_style: crate::LandmassStyle::Continental,
+                ..Default::default()
+            },
+        };
+        let mut arch_params = cont_params.clone();
+        arch_params.shape.landmass_style = crate::LandmassStyle::Archipelago;
+
+        let edits = TerrainAuthorEdits::default();
+        let cont = generate_on_mesh(&cont_params, &edits, make_mesh(), &|| false)
+            .expect("continental builds");
+        let arch_a = generate_on_mesh(&arch_params, &edits, make_mesh(), &|| false)
+            .expect("archipelago builds");
+        let arch_b = generate_on_mesh(&arch_params, &edits, make_mesh(), &|| false)
+            .expect("archipelago deterministic");
+
+        assert_eq!(arch_a.elevation, arch_b.elevation);
+        assert_eq!(arch_a.water, arch_b.water);
+        assert_ne!(cont.water, arch_a.water);
+
+        let mut id_cont = Vec::new();
+        let mut id_arch = Vec::new();
+        cont.write_identity(&mut id_cont).expect("cont id");
+        arch_a.write_identity(&mut id_arch).expect("arch id");
+        assert_ne!(id_cont, id_arch);
     }
 }

@@ -14,13 +14,18 @@ pub const PRODUCT_DEFAULT_WORLD_SEED: RootSeed = RootSeed::new(42);
 /// (`a14a344`, `9e87d39`, `0f6c834`, `2090696`, `51a9b36`, among others) without
 /// bumping any identity read here, so epoch-1 recipes would otherwise compare as
 /// `Exact` against a generator that no longer rebuilds their world.
-pub(super) const PRODUCT_RECIPE_GENERATOR_VERSION: u32 = 2;
+///
+/// Epoch 3 introduces V6 embedded world_rules and data-driven Atlas wonder resolution.
+/// Epoch 4 wires authored Atlas `temperature` / `rainfall` priors into published `ClimateSpec`
+/// and introduces V7 `LandmassStyle::Archipelago` tectonic fragmentation.
+pub(super) const PRODUCT_RECIPE_GENERATOR_VERSION: u32 = 4;
 
 /// Which authoritative generation chain the spherical canvas builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorldPipeline {
-    /// Pinned Civ Atlas initial terrain with current Sekai climate and hydrology.
-    CivAtlas,
+    /// Sekai Atlas world pipeline (initial terrain bed with Sekai climate, hydrology, and human geography).
+    #[serde(alias = "CivAtlas")]
+    SekaiAtlas,
     /// The formation product chain (P2v5→P5), preserved for existing recipes.
     Formation,
     /// The spherical natural-foundation chain.
@@ -34,14 +39,14 @@ pub enum WorldPipeline {
 impl Default for WorldPipeline {
     fn default() -> Self {
         // Unit tests author tiny (162-cell) worlds that only the foundation
-        // chain accepts; newly authored interactive worlds start on Civ Atlas.
+        // chain accepts; newly authored interactive worlds start on SekaiAtlas.
         #[cfg(test)]
         {
             Self::LegacyFoundation
         }
         #[cfg(not(test))]
         {
-            Self::CivAtlas
+            Self::SekaiAtlas
         }
     }
 }
@@ -56,8 +61,8 @@ pub enum PersistedWorldOrigin {
 /// The graph family selected for runtime initialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRuntimeGraph {
-    /// Civ Atlas terrain and current C2/hydrology graph.
-    CivAtlas,
+    /// Sekai Atlas terrain, climate, hydrology, and human-geography graph.
+    SekaiAtlas,
     /// The spherical natural foundation graph.
     SphericalNaturalFoundation,
     /// The formation-product graph (P2v5→P5).

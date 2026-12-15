@@ -17,14 +17,13 @@ use super::{
 use crate::world::spatial::{dot, SphericalSurfaceSnapshot, SurfaceRef, UnitVector3};
 
 /// Identity version for fixed-bed water classes, material prior, tectonics, and current runoff.
-/// Version 11 exposes overriding-plate `subduction_arc_influence` (strictly `SIDE_ARC`) and
-/// fine-quadrature `shelf_ocean_fraction` (`0 <= depth <= CONTINENTAL_SHELF_MAX_DEPTH_M`)
-/// without altering the fixed fine bed, water classes, or quadrature rule.
-pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 11;
+/// Version 13 adds `LandmassStyle::Archipelago` (scattered non-merging microcontinents and
+/// back-arc island chains; default `Continental` bed remains bit-identical to v12).
+pub const ATLAS_TERRAIN_MODEL_VERSION: u32 = 13;
 /// Atomic Atlas product epoch.
-/// Version 23 pairs terrain model v11 (exposed overriding subduction arc & fine shelf fraction)
-/// with accelerated `DiagnosticSeasonalV1` (`diagnostic_seasonal_model_fingerprint` v5).
-pub const ATLAS_CURRENT_VERSION: u32 = 23;
+/// Version 25 pairs terrain model v13 (`LandmassStyle`) with authored `temperature` / `rainfall`
+/// wired into `ClimateSpec` and arid-cap scaling (`moisture_scale.min(1.0)`) in `DiagnosticSeasonalV1`.
+pub const ATLAS_CURRENT_VERSION: u32 = 25;
 /// Maximum positive marine water depth (m) classified as continental shelf
 /// (global mean continental shelf-break depth ~200 m; Harris et al. 2014,
 /// *Marine Geology* 352, 4–24; Robb 2020 §7).
@@ -693,7 +692,7 @@ impl AtlasTerrainSnapshot {
         &self.tectonics
     }
     /// Build the source-site water classes for source-scale fields and regional sampling.
-    pub(crate) fn source_water_field(&self) -> SurfaceWaterField {
+    pub fn source_water_field(&self) -> SurfaceWaterField {
         self.site_water.source_field()
     }
     /// Actual current Sekai C2 output.
@@ -1030,7 +1029,7 @@ pub(crate) fn terrain_identity(
 }
 
 /// Nearest-site owner, starting from the already located source triangle.
-fn source_owner(
+pub(crate) fn source_owner(
     fine: &FineTerrain,
     surface: &SphericalSurfaceSnapshot,
     sites: [usize; 3],

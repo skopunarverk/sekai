@@ -64,6 +64,26 @@ pub fn tectonic_controls_capability_id() -> CapabilityId {
     .expect("the engine-owned tectonic controls capability ID is valid")
 }
 
+/// Stable ID of the Atlas content contribution.
+pub fn wonder_definitions_capability_id() -> CapabilityId {
+    CapabilityId::new(
+        "sekai.core.atlas",
+        "wonder-definitions",
+        CAPABILITY_SCHEMA_V1,
+    )
+    .expect("engine-owned Atlas capability ID is valid")
+}
+
+/// Shared contract for the core and Atlas-only registries.
+pub(super) fn wonder_definitions_capability_descriptor() -> CapabilityDescriptor {
+    CapabilityDescriptor::new(
+        wonder_definitions_capability_id(),
+        CapabilityCardinality::Merge,
+        RulePackKind::Ordinary,
+        true,
+    )
+}
+
 /// The permission class assigned to one data-only rule pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum RulePackKind {
@@ -279,6 +299,8 @@ pub enum CapabilityContribution {
     HydroErosionModel(HydroErosionModel),
     /// Adds one typed tectonic control constraint.
     TectonicConstraint(RuleTectonicConstraint),
+    /// Defines an Atlas wonder without changing any physical stage.
+    WonderDefinition(super::WonderDefinition),
 }
 
 impl CapabilityContribution {
@@ -290,6 +312,7 @@ impl CapabilityContribution {
             Self::ClimateModel(_) => climate_model_capability_id(),
             Self::HydroErosionModel(_) => hydro_erosion_model_capability_id(),
             Self::TectonicConstraint(_) => tectonic_controls_capability_id(),
+            Self::WonderDefinition(_) => wonder_definitions_capability_id(),
         }
     }
 
@@ -301,6 +324,7 @@ impl CapabilityContribution {
             | Self::ClimateModel(_)
             | Self::HydroErosionModel(_) => None,
             Self::TectonicConstraint(constraint) => Some(constraint.item_id()),
+            Self::WonderDefinition(def) => Some(def.item_id()),
         }
     }
 
@@ -312,6 +336,7 @@ impl CapabilityContribution {
             | Self::ClimateModel(_)
             | Self::HydroErosionModel(_) => Ok(()),
             Self::TectonicConstraint(constraint) => constraint.validate(),
+            Self::WonderDefinition(def) => def.validate(),
         }
     }
 }

@@ -413,24 +413,46 @@ pub(crate) fn paint_brand_mark(ui: &mut Ui) {
 }
 
 /// Renders a rounded semantic status pill with a leading colored dot.
-pub(crate) fn status_pill(ui: &mut Ui, text: &str, accent: DomainAccent) {
+///
+/// Measures and allocates its exact compact rect instead of calling
+/// `ui.with_layout(Layout::left_to_right(Align::Center))`, which expands to the
+/// enclosing container's full height inside vertical panels and scroll areas.
+pub(crate) fn status_pill(ui: &mut Ui, text: &str, accent: DomainAccent) -> Response {
     let p = palette(ui);
     let dark = ui.visuals().dark_mode;
     let fill = accent.soft_fill(p, dark);
     let border = accent.soft_border(p, dark);
     let fg = accent.color(p);
-    Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                paint_dot(ui, fg, 2.5);
-                ui.label(RichText::new(text).size(10.5).strong().color(fg));
-            });
-        });
+    let pad_x = 6.0;
+    let pad_y = 2.5;
+    let dot_r = 2.5;
+    let dot_gap = 4.5;
+    let font = FontId::proportional(10.5);
+    let max_text_w = (ui.available_width() - pad_x * 2.0 - dot_r * 2.0 - dot_gap).max(40.0);
+    let galley = ui.painter().layout(text.to_owned(), font, fg, max_text_w);
+    let desired = vec2(
+        galley.size().x + pad_x * 2.0 + dot_r * 2.0 + dot_gap,
+        (galley.size().y + pad_y * 2.0).max(18.0),
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(5), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        let dot_center = pos2(rect.min.x + pad_x + dot_r, rect.center().y);
+        painter.circle_filled(dot_center, dot_r, fg);
+        let text_pos = pos2(
+            rect.min.x + pad_x + dot_r * 2.0 + dot_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+    }
+    response
 }
 
 /// Vibrant filled primary CTA button (keeps standard egui Button semantics for AccessKit).
@@ -661,4 +683,47 @@ pub(crate) fn segmented_group<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)
             .inner
         })
         .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_pill_stays_compact_in_vertical_side_panel() {
+        let ctx = egui::Context::default();
+        install_studio_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0))),
+            ..Default::default()
+        };
+        let mut pill_rect = Rect::NOTHING;
+        let _ = ctx.run(raw, |ctx| {
+            let p = palette_for_ctx(ctx);
+            egui::SidePanel::left("pill_test_panel")
+                .frame(side_panel_frame(p))
+                .default_width(284.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            section_card(ui, Some(DomainAccent::Warn), Some("实体检查"), |ui| {
+                                pill_rect = status_pill(ui, "聚落 #63", DomainAccent::Warn).rect;
+                            });
+                        });
+                });
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+
+        assert!(
+            pill_rect.height() >= 16.0 && pill_rect.height() <= 26.0,
+            "status_pill must stay compact single-line in a vertical panel, got height {}",
+            pill_rect.height()
+        );
+        assert!(
+            pill_rect.width() <= 240.0,
+            "status_pill width unexpectedly stretched: {}",
+            pill_rect.width()
+        );
+    }
 }

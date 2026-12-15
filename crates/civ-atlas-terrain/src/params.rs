@@ -12,6 +12,38 @@ pub struct TerrainParams {
     pub shape: TerrainShape,
 }
 
+/// Macroscopic tectonic land-plate assembly prior (author initial condition).
+///
+/// `Continental` reproduces the pinned Civ Atlas craton + microcontinent + island-arc
+/// assembly verbatim. `Archipelago` suppresses multi-plate craton merging in favor of
+/// mutually separated microcontinents, back-arc island chains, and oceanic hotspot arcs
+/// (analogous to Maritime Southeast Asia / SW Pacific back-arc tectonics; Hall 2002;
+/// Stern 2004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LandmassStyle {
+    /// Standard multi-plate continents, microcontinents, and volcanic arcs (default).
+    #[default]
+    Continental,
+    /// Fragmented microcontinents and back-arc island chains without giant cratonic slabs.
+    Archipelago,
+}
+
+impl LandmassStyle {
+    /// Returns `true` for the default [`Self::Continental`] variant (used for compact recipes).
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn is_default(&self) -> bool {
+        matches!(self, Self::Continental)
+    }
+
+    /// Stable wire tag used in canonical recipe and identity byte encodings.
+    pub const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Continental => 0,
+            Self::Archipelago => 1,
+        }
+    }
+}
+
 /// Seed-independent controls from the pinned upstream parameter contract.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,9 +56,9 @@ pub struct TerrainShape {
     pub plates: usize,
     /// Orogeny intensity, an author prior.
     pub mountains: f64,
-    /// Private initialization temperature offset in degrees Celsius.
+    /// Global / initialization temperature offset in degrees Celsius.
     pub temperature: f64,
-    /// Private initialization precipitation multiplier.
+    /// Global / initialization precipitation-moisture multiplier.
     pub rainfall: f64,
     /// Main continent count; zero selects the upstream seeded choice.
     pub continents: usize,
@@ -34,10 +66,14 @@ pub struct TerrainShape {
     pub gather: f64,
     /// Coast and plate fragmentation multiplier.
     pub rugged: f64,
-    /// Plate hardness multiplier.
+    /// Tectonic crustal rigidity multiplier (`soft = 1 / hardness`: lower values deform
+    /// into taller plateaus and wider mountain belts; higher values stay flatter/rigid).
     pub hardness: f64,
     /// Hemisphere bias, south negative and north positive.
     pub north: f64,
+    /// Macroscopic land-plate assembly style (`Continental` default or `Archipelago`).
+    #[serde(default, skip_serializing_if = "LandmassStyle::is_default")]
+    pub landmass_style: LandmassStyle,
 }
 
 impl Default for TerrainParams {
@@ -77,6 +113,7 @@ impl Default for TerrainShape {
             rugged: 1.0,
             hardness: 1.0,
             north: 0.0,
+            landmass_style: LandmassStyle::Continental,
         }
     }
 }

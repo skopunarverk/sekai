@@ -155,6 +155,7 @@ impl HydroErosionRuleResolver {
                     CapabilityContribution::TectonicModel(_)
                     | CapabilityContribution::GeologicModel(_)
                     | CapabilityContribution::ClimateModel(_)
+                    | CapabilityContribution::WonderDefinition(_)
                     | CapabilityContribution::TectonicConstraint(_) => {}
                 }
             }

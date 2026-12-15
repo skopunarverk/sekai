@@ -621,10 +621,12 @@ impl SphericalFrameUniform {
         coastline: bool,
         isolines: bool,
         annual_frost: bool,
+        smooth_relief: bool,
     ) -> Self {
         self.atlas_lines = u32::from(isolines)
             | (u32::from(isolines && annual_frost) << 1)
-            | (u32::from(coastline) << 2);
+            | (u32::from(coastline) << 2)
+            | (u32::from(smooth_relief) << 3);
         self
     }
 }

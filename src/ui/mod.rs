@@ -1,6 +1,9 @@
 pub(crate) mod city_plan;
 pub mod field;
 pub mod i18n;
+pub(crate) mod place_search;
 pub mod spherical;
+pub(crate) mod terrain_sculpt;
 pub(crate) mod theme;
+pub(crate) mod wonders;
 pub(crate) mod world_loading;

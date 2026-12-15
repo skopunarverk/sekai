@@ -239,6 +239,61 @@ pub(super) fn pick_continents(
         let j = (rng.next_f64() * (i + 1) as f64).floor() as usize;
         order.swap(i, j);
     }
+    if p.landmass_style == crate::LandmassStyle::Archipelago {
+        let continental = vec![0_u8; count];
+        let mut micro = vec![0_u8; count];
+        let micro_goal = target * 0.45;
+        let mut micro_area = 0.0;
+        for pass in [0, 1] {
+            for &k in &order {
+                if micro_area >= micro_goal {
+                    break;
+                }
+                if micro[k] != 0
+                    || s.polar(k)
+                    || f64::from(area[k]) > avg * 1.15
+                    || f64::from(area[k]) < avg * 0.12
+                {
+                    continue;
+                }
+                if pass == 0 && (s.near_cont(k, &micro) || s.hemi(k) < 0.4) {
+                    continue;
+                }
+                if pass == 1 && s.near_cont(k, &micro) {
+                    continue;
+                }
+                micro[k] = 1;
+                micro_area += f64::from(area[k]);
+            }
+        }
+        if micro_area == 0.0 && !order.is_empty() {
+            micro[order[0]] = 1;
+        }
+        let mut archipelago = vec![0_u8; count];
+        let arch_frac = (0.48 + 0.18 * (p.rugged - 1.0).clamp(0.0, 1.0)).clamp(0.35, 0.72);
+        let n_arch = ((count as f64) * arch_frac).round().max(1.0) as usize;
+        let mut got = 0usize;
+        for pass in [0, 1] {
+            for &k in &order {
+                if got >= n_arch {
+                    break;
+                }
+                if micro[k] != 0 || archipelago[k] != 0 || s.polar(k) {
+                    continue;
+                }
+                if pass == 0 && s.hemi(k) < 0.35 {
+                    continue;
+                }
+                archipelago[k] = 1;
+                got += 1;
+            }
+        }
+        return Ok(Continents {
+            continental,
+            micro,
+            archipelago,
+        });
+    }
     for c in 0..c_count {
         let mut best = None;
         let mut best_score = f64::NEG_INFINITY;

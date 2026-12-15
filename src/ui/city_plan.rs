@@ -43,6 +43,7 @@ pub(crate) struct CityPlanViewerState {
     show_building_shading: bool,
     show_labels: bool,
     show_legend: bool,
+    show_dossier: bool,
     export_message: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     export_path: Option<std::path::PathBuf>,
@@ -68,6 +69,7 @@ impl CityPlanViewerState {
             show_building_shading: false,
             show_labels: true,
             show_legend: false,
+            show_dossier: true,
             export_message: None,
             #[cfg(not(target_arch = "wasm32"))]
             export_path: None,
@@ -78,15 +80,18 @@ impl CityPlanViewerState {
         }
     }
 
-    /// Returns `true` when the city-plan window is currently showing `settlement_id`
-    /// for the active world fingerprint.
-    pub(crate) fn is_showing(&self, world_fp: &[u8; 32], settlement_id: SettlementId) -> bool {
+    /// Returns the currently displayed settlement ID when the city-plan window is open
+    /// for `world_fp` and the current generator version.
+    pub(crate) fn active_settlement(&self, world_fp: &[u8; 32]) -> Option<SettlementId> {
         self.open
-            && self.plan.as_ref().is_some_and(|p| {
-                p.boundary.world_fingerprint == *world_fp
-                    && p.boundary.settlement_id == settlement_id
-                    && p.generator_version == CITY_PLAN_GENERATOR_VERSION
+            .then(|| {
+                self.plan.as_ref().and_then(|p| {
+                    (p.boundary.world_fingerprint == *world_fp
+                        && p.generator_version == CITY_PLAN_GENERATOR_VERSION)
+                        .then_some(p.boundary.settlement_id)
+                })
             })
+            .flatten()
     }
 
     /// Opens the interactive city-plan window for `settlement_id`, reusing the cached
@@ -191,7 +196,7 @@ impl CityPlanViewerState {
                     )
                 }
             }
-            None => tr("局部地形城图（M6）", "Local City Plan (M6)").to_owned(),
+            None => tr("局部城图", "Local City Plan").to_owned(),
         };
 
         let mut open = self.open;
@@ -200,7 +205,7 @@ impl CityPlanViewerState {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(920.0, 680.0))
+            .default_size(vec2(1020.0, 680.0))
             .min_size(vec2(640.0, 480.0))
             .show(ctx, |ui| {
                 self.show_window_contents(ctx, ui);
@@ -292,6 +297,7 @@ impl CityPlanViewerState {
             );
             ui.checkbox(&mut self.show_labels, tr("地名标注", "Labels"));
             ui.checkbox(&mut self.show_legend, tr("图例", "Legend"));
+            ui.checkbox(&mut self.show_dossier, tr("城市档案", "Dossier"));
             ui.separator();
             if ui.button(tr("重置视图", "Reset View")).clicked() {
                 self.zoom = 1.0;
@@ -388,6 +394,44 @@ impl CityPlanViewerState {
             self.terrain_texture_key = Some(tex_key);
         }
 
+        // 3b. Optional right-hand City Dossier & causal derivation notes.
+        let mut ward_preview = None;
+        let mut focus = None;
+        let arterial_count = plan
+            .roads
+            .iter()
+            .filter(|r| r.kind == CityRoadKind::MajorArterial)
+            .count();
+        if self.show_dossier && ui.available_width() >= 660.0 {
+            egui::SidePanel::right("sekai_city_plan_dossier_panel")
+                .resizable(true)
+                .default_width(248.0)
+                .min_width(210.0)
+                .max_width(340.0)
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                    left: 8,
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                }))
+                .show_inside(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                    egui::ScrollArea::vertical()
+                        .id_salt("sekai_city_plan_dossier_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some((index, response)) =
+                                show_city_dossier_panel(ui, &plan, ui_palette, arterial_count)
+                            {
+                                ward_preview = Some(index);
+                                if response.clicked() {
+                                    focus = Some(plan.districts[index].anchor);
+                                }
+                            }
+                        });
+                });
+        }
+
         // 4. Interactive pan/zoom canvas.
         let avail = ui.available_size();
         let canvas_h = (avail.y - 34.0).max(320.0);
@@ -396,6 +440,9 @@ impl CityPlanViewerState {
 
         let world_w = plan.boundary.window_width_m;
         let world_h = plan.boundary.window_height_m;
+        if let Some(anchor) = focus {
+            self.pan_m = vec2(anchor.x_m - world_w * 0.5, anchor.y_m - world_h * 0.5);
+        }
         let fit_scale = (rect.width() / world_w).min(rect.height() / world_h);
         let mut scale = fit_scale * self.zoom;
 
@@ -495,7 +542,9 @@ impl CityPlanViewerState {
         paint_roads_and_bridges(&painter, &plan, scale, &world_to_screen);
         paint_harbor_piers(&painter, &plan, scale, &world_to_screen);
         paint_parks(&painter, &plan, scale, &world_to_screen);
-        if let Some(di) = hover_reading.as_ref().and_then(|r| r.district_index) {
+        if let Some(di) =
+            ward_preview.or_else(|| hover_reading.as_ref().and_then(|r| r.district_index))
+        {
             paint_hovered_district(&painter, &plan, di, &world_to_screen);
         }
         paint_plaza(
@@ -587,11 +636,6 @@ impl CityPlanViewerState {
                 }
             })
             .unwrap_or_else(|| {
-                let arterial_count = plan
-                    .roads
-                    .iter()
-                    .filter(|r| r.kind == CityRoadKind::MajorArterial)
-                    .count();
                 if is_english() {
                     format!(
                         "Hover to inspect elevation / slope / water / district · Base elev {:.0} m · {} arterial roads · {} bridges · {} piers",
@@ -617,6 +661,282 @@ impl CityPlanViewerState {
                 .color(theme::rgb(ui_palette.ink_secondary)),
         );
     }
+}
+
+fn show_city_dossier_panel(
+    ui: &mut Ui,
+    plan: &LocalCityPlan,
+    ui_palette: &crate::view::UiThemePalette,
+    arterial_count: usize,
+) -> Option<(usize, egui::Response)> {
+    let mut preview = None;
+    let b = &plan.boundary;
+    let en = is_english();
+    let muted = theme::rgb(ui_palette.ink_secondary);
+
+    // 1. Morphology & site terrain derivation.
+    theme::section_card(
+        ui,
+        Some(DomainAccent::Warn),
+        Some(tr("城市形态与选址推导", "Morphology & Site Basis")),
+        |ui| {
+            let morph_reason = match b.morphology {
+                crate::world::human::CityMorphology::PlannedGrid => tr(
+                    "依农耕政权或国都礼制规划，沿主干轴线与城墙形成规整坊市。",
+                    "Rectilinear axial plan driven by agrarian/capital civic order.",
+                ),
+                crate::world::human::CityMorphology::WaterfrontSpine => tr(
+                    "顺海岸或河岸展开滨水带状街区，垂岸码头巷道直通港湾。",
+                    "Waterfront-aligned tiers with dockside lanes serving the harbor.",
+                ),
+                crate::world::human::CityMorphology::PassRibbon => tr(
+                    "受双侧山地坡度约束，沿山脉关隘谷地呈带状要塞延展。",
+                    "Elongated valley fortress constrained by steep pass slopes.",
+                ),
+                crate::world::human::CityMorphology::OrganicMarket => tr(
+                    "以商道交汇集市为核心，顺应起伏地形自然生长出有机街巷。",
+                    "Organic ward streets radiating from the arterial market plaza.",
+                ),
+                crate::world::human::CityMorphology::NomadicCamp => tr(
+                    "游牧文化不筑石墙，帐幕沿草场平缓地势呈环状营盘排布。",
+                    "Unwalled pastoral camp rings adapted to open steppe terrain.",
+                ),
+            };
+            ui.label(egui::RichText::new(morph_reason).size(11.0).color(muted));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(if en {
+                    format!(
+                        "Base elev {:.0} m · Mean slope {:.1} m/km · Size index {:.2}",
+                        b.base_elevation_m, b.mean_slope_m_per_km, b.size_index
+                    )
+                } else {
+                    format!(
+                        "基准海拔 {:.0} m · 区域均坡 {:.1} m/km · 规模指数 {:.2}",
+                        b.base_elevation_m, b.mean_slope_m_per_km, b.size_index
+                    )
+                })
+                .size(10.8)
+                .color(theme::rgb(ui_palette.ink_primary)),
+            );
+            if let Some(river) = &b.river {
+                let r_name = river
+                    .name_zh
+                    .as_deref()
+                    .unwrap_or_else(|| tr("穿城河道", "Local River"));
+                ui.label(
+                    egui::RichText::new(if en {
+                        format!(
+                            "River: {r_name} ({:.0} m³/s · ~{:.0} m wide)",
+                            river.discharge_m3_s, river.channel_width_m
+                        )
+                    } else {
+                        format!(
+                            "水系：{r_name}（年均流量 {:.0} m³/s · 河宽约 {:.0} m）",
+                            river.discharge_m3_s, river.channel_width_m
+                        )
+                    })
+                    .size(10.8)
+                    .color(DomainAccent::Hydro.color(ui_palette)),
+                );
+            }
+            if let Some(coast) = &b.coast {
+                let water_name = coast.water_name_zh.as_deref().unwrap_or_else(|| {
+                    if coast.is_lake {
+                        tr("内陆淡水湖", "Inland Lake")
+                    } else {
+                        tr("近海港湾", "Coastal Bay")
+                    }
+                });
+                let shelter = if coast.is_natural_harbor {
+                    tr("（天然避风良港）", " (Natural Harbor)")
+                } else {
+                    ""
+                };
+                ui.label(
+                    egui::RichText::new(if en {
+                        format!("Waterfront: {water_name}{shelter}")
+                    } else {
+                        format!("滨水：{water_name}{shelter}")
+                    })
+                    .size(10.8)
+                    .color(DomainAccent::Ocean.color(ui_palette)),
+                );
+            }
+        },
+    );
+
+    ui.add_space(5.0);
+    // 2. Incoming world roads, bridges, gates & piers.
+    theme::section_card(
+        ui,
+        Some(DomainAccent::Terrain),
+        Some(tr("入境道路与水陆设施", "World Roads & Infrastructure")),
+        |ui| {
+            let world_roads = b.incoming_roads.len();
+            ui.label(
+                egui::RichText::new(if en {
+                    format!(
+                        "{world_roads} world connections · {arterial_count} mapped arterials · {} gates · {} bridges · {} piers",
+                        plan.gates.len(),
+                        plan.bridges.len(),
+                        plan.piers.len()
+                    )
+                } else {
+                    format!(
+                        "世界道路接入方向 {world_roads} 个 · 图上干道 {arterial_count} 条 · 城门 {} 座 · 桥梁 {} 座 · 码头 {} 处",
+                        plan.gates.len(),
+                        plan.bridges.len(),
+                        plan.piers.len()
+                    )
+                })
+                .size(10.8)
+                .color(muted),
+            );
+            if !b.incoming_roads.is_empty() {
+                ui.add_space(3.0);
+                for road in &b.incoming_roads {
+                    let tier_tag = match road.tier {
+                        crate::world::human::RouteTier::Trunk => tr("主干御道", "Trunk"),
+                        crate::world::human::RouteTier::Regional => tr("区域商道", "Regional"),
+                        _ => tr("地方支路", "Local"),
+                    };
+                    let border_tag = if road.crosses_border {
+                        tr(" · 跨国", " · Cross-Border")
+                    } else {
+                        ""
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "· {}（{tier_tag}{border_tag}）",
+                            road.label_zh()
+                        ))
+                        .size(10.8)
+                        .color(theme::rgb(ui_palette.ink_primary)),
+                    );
+                }
+            }
+        },
+    );
+
+    ui.add_space(5.0);
+    // 3. Wards, suburbs & countryside land use.
+    theme::section_card(
+        ui,
+        Some(DomainAccent::Biome),
+        Some(tr("坊区与城郊土地利用", "Wards, Suburbs & Farmland")),
+        |ui| {
+            let mut suburb_b = 0usize;
+            let mut farm_b = 0usize;
+            let mut dock_b = 0usize;
+            for bld in &plan.buildings {
+                match bld.zone {
+                    CityBuildingZone::Suburb => suburb_b += 1,
+                    CityBuildingZone::Farmstead => farm_b += 1,
+                    CityBuildingZone::Dockside => dock_b += 1,
+                    _ => {}
+                }
+            }
+            let wall_text = if plan.wall_chains.is_empty() {
+                tr("开放无城墙", "Unwalled")
+            } else {
+                tr("地形闭合城墙", "Fortified Walls")
+            };
+            ui.label(
+                egui::RichText::new(if en {
+                    format!(
+                        "{wall_text} · {} buildings ({suburb_b} suburb, {farm_b} farmstead, {dock_b} dockside)",
+                        plan.buildings.len()
+                    )
+                } else {
+                    format!(
+                        "{wall_text} · 共 {} 栋建筑（关厢外郭 {suburb_b} · 农庄 {farm_b} · 港埠 {dock_b}）",
+                        plan.buildings.len()
+                    )
+                })
+                .size(10.8)
+                .color(muted),
+            );
+            ui.label(
+                egui::RichText::new(if en {
+                    format!(
+                        "{} farmland plots · {} civic parks",
+                        plan.farms.len(),
+                        plan.parks.len()
+                    )
+                } else {
+                    format!(
+                        "城郊农垦地块 {} 处 · 城内园林 {} 处",
+                        plan.farms.len(),
+                        plan.parks.len()
+                    )
+                })
+                .size(10.8)
+                .color(muted),
+            );
+            preview = ward_links(ui, &plan.districts);
+            if !plan.landmarks.is_empty() {
+                let mut lm_names: Vec<&str> = plan
+                    .landmarks
+                    .iter()
+                    .map(|l| match l.kind {
+                        CityLandmarkKind::Citadel => tr("要塞内城", "Citadel"),
+                        CityLandmarkKind::Plaza => tr("集市广场", "Market Plaza"),
+                        CityLandmarkKind::Temple => tr("圣殿宗庙", "Temple"),
+                    })
+                    .collect();
+                lm_names.dedup();
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}：{}",
+                        tr("主要地标", "Landmarks"),
+                        lm_names.join(" · ")
+                    ))
+                    .size(10.6)
+                    .color(DomainAccent::Primary.color(ui_palette)),
+                );
+            }
+        },
+    );
+    preview
+}
+
+fn ward_links(
+    ui: &mut Ui,
+    districts: &[crate::world::human::CityDistrict],
+) -> Option<(usize, egui::Response)> {
+    if districts.is_empty() {
+        return None;
+    }
+    let mut preview = None;
+    ui.small(tr(
+        "悬停查看范围，点击坊名居中",
+        "Hover to highlight, click to center",
+    ));
+    for (inner, title) in [
+        (true, tr("内城坊区", "Inner wards")),
+        (false, tr("城外关厢", "Outer wards")),
+    ] {
+        let mut wards = districts
+            .iter()
+            .enumerate()
+            .filter(|(_, ward)| ward.is_inner == inner)
+            .peekable();
+        if wards.peek().is_none() {
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(title);
+            for (index, ward) in wards {
+                let response = ui.link(&ward.name_zh);
+                if response.hovered() || response.clicked() {
+                    preview = Some((index, response));
+                }
+            }
+        });
+    }
+    preview
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -2262,9 +2582,62 @@ fn localized_city_zone_label_for_lang(zone_zh: &str, english: bool) -> &str {
 }
 
 #[cfg(test)]
-mod localization_tests {
+mod tests {
     use super::localized_city_zone_label_for_lang;
     use crate::world::human::CityBuildingZone;
+
+    #[test]
+    fn ward_links_keep_original_indices_when_grouped_and_clicked() {
+        use crate::world::human::{CityDistrict, CityPoint2};
+        let ward = |name: &str, is_inner| CityDistrict {
+            name_zh: name.into(),
+            zone: CityBuildingZone::Merchant,
+            anchor: CityPoint2::new(0.0, 0.0),
+            radius_m: 1.0,
+            is_inner,
+            polygons: Vec::new(),
+        };
+        let wards = [ward("Port", false), ward("Market", true)];
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut hit = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        hit = super::ward_links(ui, &wards).map(|(i, r)| (i, r.clicked()));
+                    });
+                },
+            );
+            (output, hit)
+        };
+        let (output, _) = frame(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Market" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("inner ward link is visible");
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(pos)]).1,
+            Some((1, false))
+        );
+        frame(vec![press(true)]);
+        assert_eq!(frame(vec![press(false)]).1, Some((1, true)));
+    }
 
     #[test]
     fn city_zone_english_mapping_matches_production_building_and_landmark_labels() {

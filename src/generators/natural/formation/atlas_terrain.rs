@@ -26,7 +26,11 @@ use crate::world::natural::{
 };
 use crate::world::spatial::{SphericalSurfaceSnapshot, UnitVector3};
 use crate::world::Meters;
-use civ_atlas_terrain::{generate_terrain, FineScale, FineTerrain, TerrainParams};
+#[cfg(test)]
+use civ_atlas_terrain::generate_terrain;
+use civ_atlas_terrain::{
+    generate_terrain_with_edits, FineScale, FineTerrain, TerrainAuthorEdits, TerrainParams,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use thiserror::Error;
@@ -37,6 +41,9 @@ use thiserror::Error;
 pub struct AtlasTerrainRequest {
     /// Original source author controls, including the reproducible source seed.
     pub author: TerrainParams,
+    /// Optional resolution-independent spherical terrain sculpting edits.
+    #[serde(default)]
+    pub edits: TerrainAuthorEdits,
     /// Current climate controls; these do not replace private source author weather.
     pub climate: ClimateSpec,
     /// Current channel publication threshold; no erosion time is advanced.
@@ -48,6 +55,7 @@ impl Default for AtlasTerrainRequest {
     fn default() -> Self {
         Self {
             author: TerrainParams::default(),
+            edits: TerrainAuthorEdits::default(),
             climate: ClimateSpec::default(),
             hydrology: HydroErosionSpec::default(),
             quality: NaturalQualityProfile::Draft,
@@ -59,6 +67,7 @@ impl AtlasTerrainRequest {
     /// Returns an input error for unsupported values or climate quality.
     pub fn validate(&self) -> Result<(), AtlasGenerationError> {
         self.author.validate()?;
+        self.edits.validate()?;
         self.climate
             .validate()
             .map_err(|e| AtlasGenerationError::Geometry(e.to_string()))?;
@@ -83,7 +92,12 @@ impl AtlasTerrainGenerator {
         request.validate()?;
         check_cancelled(cancellation)?;
         let phase = crate::engine::StageTimer::now();
-        let (fine, surface) = prepare_source(&request.author, ATLAS_FINE_SCALE, cancellation)?;
+        let (fine, surface) = prepare_source_with_edits(
+            &request.author,
+            &request.edits,
+            ATLAS_FINE_SCALE,
+            cancellation,
+        )?;
         log::debug!("Atlas source/fine ms={}", phase.elapsed().as_millis());
         let climate_profile =
             crate::world::natural::atlas_terrain::atlas_climate_model_profile(request.quality);
@@ -372,7 +386,7 @@ impl Stage for AtlasTerrainStage {
         ATLAS_CURRENT_VERSION
     }
     fn namespace(&self) -> &'static str {
-        "sekai.civ-atlas"
+        "sekai.atlas"
     }
     fn run(
         &self,
@@ -414,13 +428,25 @@ pub(super) fn check_cancelled(
     }
 }
 
+#[cfg(test)]
 fn prepare_source(
     params: &TerrainParams,
     scale: FineScale,
     cancellation: &BuildCancellation,
 ) -> Result<(Arc<FineTerrain>, Arc<SphericalSurfaceSnapshot>), AtlasGenerationError> {
+    prepare_source_with_edits(params, &TerrainAuthorEdits::default(), scale, cancellation)
+}
+
+fn prepare_source_with_edits(
+    params: &TerrainParams,
+    edits: &TerrainAuthorEdits,
+    scale: FineScale,
+    cancellation: &BuildCancellation,
+) -> Result<(Arc<FineTerrain>, Arc<SphericalSurfaceSnapshot>), AtlasGenerationError> {
     let t_gen = crate::engine::StageTimer::now();
-    let terrain = Arc::new(generate_terrain(params, &|| cancellation.is_cancelled())?);
+    let terrain = Arc::new(generate_terrain_with_edits(params, edits, &|| {
+        cancellation.is_cancelled()
+    })?);
     let gen_ms = t_gen.elapsed().as_millis();
     let t_par = crate::engine::StageTimer::now();
     let build_surface = || {
@@ -759,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn civ_atlas_draft_pipeline_validates_hydrology_and_water_budget() {
+    fn sekai_atlas_draft_pipeline_validates_hydrology_and_water_budget() {
         let _ = env_logger::Builder::new()
             .filter_level(log::LevelFilter::Warn)
             .filter_module(

@@ -150,14 +150,16 @@ pub(super) fn solve_month_moisture(
         );
         // Radiative energy ceiling on open-ocean latent heat flux using the same
         // SSOT surface net radiation as `priestley_taylor_pet_mm_day`
-        // (`<= DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(R_net_m, R_net_ann) / L_v`,
-        // Priestley & Taylor 1972; unscaled by `moisture_scale` so warm/humid
-        // extremes cannot exceed available surface radiative energy).
+        // (`<= moisture_scale.min(1.0) * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * max(R_net_m, R_net_ann) / L_v`,
+        // Priestley & Taylor 1972; capped at `1.0` so warm/humid extremes cannot exceed
+        // available surface radiative energy, while arid scales `< 1.0` genuinely throttle
+        // tropical ocean evaporation).
         let r_net_m = surface_net_radiation_w_m2(f64::from(sst_c[i]), asr_w_m2[i]);
         let r_net_ann = surface_net_radiation_w_m2(f64::from(sst_c[i]), annual_asr_w_m2[i]);
         let avail_rad = r_net_m.max(r_net_ann);
+        let cap_scale = moisture_scale.min(1.0);
         e_ocean_cap.push(
-            ocean_fraction[i] * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * avail_rad
+            ocean_fraction[i] * cap_scale * DIAGNOSTIC_PRIESTLEY_TAYLOR_ALPHA * avail_rad
                 / WATER_VAPORIZATION_LATENT_HEAT_J_KG,
         );
 

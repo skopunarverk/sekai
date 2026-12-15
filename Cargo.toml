@@ -58,6 +58,9 @@ rustc-hash = "2.1"
 # Pure-Rust zlib DEFLATE compression for embedded lossless PNG backdrops in
 # M6 city-plan and global SVG exports; already in the build graph via eframe.
 miniz_oxide = "0.8"
+# PNG/JPEG decoding for user-imported terrain contour masks and grayscale heightmaps
+# (Phase B terrain authoring); already present in the workspace lockfile.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 rayon = "1.10"
 
@@ -78,7 +81,6 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 wasm_thread = "0.3"
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "0.4"
 
 [target.'cfg(windows)'.dependencies]

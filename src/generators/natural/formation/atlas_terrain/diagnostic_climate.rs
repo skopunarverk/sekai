@@ -732,7 +732,7 @@ mod tests {
             },
             &SiteRegion::new(anchor, 0.0, 1.0, 8_192.0).unwrap(),
             SiteClimatologySource {
-                terrain_source: SiteTerrainSource::CivAtlas,
+                terrain_source: SiteTerrainSource::SekaiAtlas,
                 fixed_terrain_scale: Some(4),
                 world_seed: 42,
                 surface_fingerprint: "test".into(),

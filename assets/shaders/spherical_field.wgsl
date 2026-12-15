@@ -37,7 +37,8 @@ struct AmplifiedOutput {
     @location(0) @interpolate(flat) color: vec4<f32>,
     @location(1) @interpolate(flat) source: vec2<u32>,
     @location(2) terrain: vec4<f32>,
-    @location(3) @interpolate(flat) lake_surface_m: f32,
+    // Provoking-vertex (lake_surface_m, flat_bed_m) packed to keep inter-stage slots minimal.
+    @location(3) @interpolate(flat) flat_heights: vec2<f32>,
     @location(4) thematic: vec2<f32>,
     @location(5) @interpolate(flat) packed_categories: u32,
 }
@@ -264,7 +265,7 @@ fn amplified_vertex(position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamS
     output.color = attrs.color;
     output.source = vec2(attrs.dry_source, attrs.owner_cell);
     output.terrain = attrs.terrain;
-    output.lake_surface_m = attrs.lake_and_precip.x;
+    output.flat_heights = vec2(attrs.lake_and_precip.x, attrs.terrain.x);
     var scalar = 0.0;
     if attrs.terrain.y != 0.0 && frame.downscaled_category_mode == 1u {
         scalar = attrs.lake_and_precip.y;
@@ -427,21 +428,25 @@ fn whittaker_lut(temp_c: f32, precip_mm: f32, offset: u32) -> u32 {
 fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
     let widths = fwidth(input.terrain);
     let temp_width = fwidth(input.thematic.y);
-    let wet = water_coverage(input.terrain, widths, input.lake_surface_m);
+    let wet = water_coverage(input.terrain, widths, input.flat_heights.x);
     let hillshade = input.terrain.y;
     if hillshade == 0.0 {
         return leaf_color(input.color, input.source.x, input.source.y);
     }
-    let radius_t = 0.5 + input.terrain.x * frame.hypsometric_inv_span;
+    let smooth_relief = (frame.atlas_lines & 8u) != 0u;
+    let bed_m = select(input.flat_heights.y, input.terrain.x, smooth_relief);
+    let radius_t = 0.5 + bed_m * frame.hypsometric_inv_span;
     let offset = frame.diagnostic_error_index + 1u;
     let len = frame.hypsometric_len;
     let ocean_max = 0.5 - 1.0 / f32(len - 1u);
     var ocean = palette_range(offset, len, min(radius_t, ocean_max));
     var land = palette_range(offset, len, max(radius_t, 0.5));
     var lake = fill_palette[offset + len];
-    var shade = hillshade;
+    var shade = select(1.0, hillshade, smooth_relief);
     if frame.amplified_mode == 2u {
-        if frame.field_kind == 0u {
+        if !smooth_relief {
+            land = decode_fill_color(input.source.y);
+        } else if frame.field_kind == 0u {
             land = scalar_fill_color(input.thematic.x);
         } else if frame.downscaled_category_mode == 1u {
             let category = whittaker_lut(input.thematic.y, input.thematic.x, offset + len + 5u);
@@ -452,14 +457,22 @@ fn fs_amplified(input: AmplifiedOutput) -> @location(0) vec4<f32> {
         } else {
             land = decode_fill_color(input.source.y);
         }
-        shade = mix(1.0, hillshade, 0.35);
+        shade = select(1.0, mix(1.0, hillshade, 0.35), smooth_relief);
     } else if frame.amplified_mode == 3u {
-        ocean = scalar_fill_color(input.thematic.x);
+        if smooth_relief {
+            ocean = scalar_fill_color(input.thematic.x);
+        } else {
+            ocean = decode_fill_color(input.source.y);
+        }
     } else if frame.amplified_mode == 4u {
-        land = scalar_fill_color(input.thematic.x);
+        if smooth_relief {
+            land = scalar_fill_color(input.thematic.x);
+        } else {
+            land = decode_fill_color(input.source.y);
+        }
         ocean = land;
         lake = land;
-        shade = mix(1.0, hillshade, 0.35);
+        shade = select(1.0, mix(1.0, hillshade, 0.35), smooth_relief);
     }
     let dry = (1.0 - wet.x) * (1.0 - wet.y);
     let shaded = vec4(land.rgb * shade, land.a);
@@ -480,7 +493,17 @@ fn fs_amplified_composite(input: AmplifiedCompositeOutput) -> @location(0) vec4<
     if input.terrain.y == 0.0 {
         return decode_amplified_composite(input.source.x, input.source.y);
     }
-    var color = mix(mix(input.land, input.lake, wet.y), input.ocean, wet.x);
+    let smooth_relief = (frame.atlas_lines & 8u) != 0u;
+    var land = input.land;
+    var ocean = input.ocean;
+    var lake = input.lake;
+    if !smooth_relief {
+        let base = input.source.y * 4u;
+        land = premultiply(composite_colors[base]);
+        ocean = premultiply(composite_colors[base + 1u]);
+        lake = premultiply(composite_colors[base + 2u]);
+    }
+    var color = mix(mix(land, lake, wet.y), ocean, wet.x);
     if frame.amplified_mode == 0u {
         let dry = (1.0 - wet.x) * (1.0 - wet.y);
         color = atlas_isolines(color, input.terrain.x, input.annual_temp_c,

@@ -153,6 +153,7 @@ impl GeologicRuleResolver {
                     CapabilityContribution::TectonicModel(_)
                     | CapabilityContribution::ClimateModel(_)
                     | CapabilityContribution::HydroErosionModel(_)
+                    | CapabilityContribution::WonderDefinition(_)
                     | CapabilityContribution::TectonicConstraint(_) => {}
                 }
             }

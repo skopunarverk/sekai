@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 #[cfg(not(test))]
 use super::native_io::{pick_open_project_path, pick_save_project_path, NativeDialogOutcome};
 use super::{
-    authoring::SaveStamp,
+    authoring::{AuthoringSession, SaveStamp},
     project_file::{
         compare_generator, current_generator_identity, upgrade_copy, Compatibility,
         GeneratorIdentity, ProjectFile, ProjectView,
@@ -133,15 +133,10 @@ impl TemplateApp {
         match action {
             ProjectAction::Undo | ProjectAction::Redo => {
                 release_project_text_focus(ctx);
-                self.input_edit = None;
-                self.author_input_error = None;
-                let changed = match action {
-                    ProjectAction::Undo => self.authoring.undo(),
-                    _ => self.authoring.redo(),
-                };
-                if changed {
-                    self.cancel_world_build();
-                }
+                self.navigate_history(match action {
+                    ProjectAction::Undo => AuthoringSession::undo,
+                    _ => AuthoringSession::redo,
+                });
                 self.project_ui.status = None;
             }
             ProjectAction::CancelBuild => self.cancel_world_build(),
@@ -200,6 +195,10 @@ impl TemplateApp {
                     self.project_ui.status = Some(error.to_string());
                     return;
                 }
+                self.terrain_sculpt.cancel_active_stroke();
+                self.terrain_sculpt.clear_transient_mask_edit();
+                self.terrain_sculpt.mask_panel_open = false;
+                self.terrain_sculpt.mask_status_message = None;
                 self.clear_project_publication();
                 self.project_ui.path = None;
                 self.project_ui.disk_stamp = None;
@@ -235,6 +234,11 @@ impl TemplateApp {
         self.spherical_presentation
             .with_resource(|published| *published = None);
         self.published_world_token = None;
+        // Project revisions restart at zero, even for another catalog on the same terrain.
+        self.published_minerals = None;
+        self.preview_minerals = None;
+        self.resource_trade = None;
+        self.wonders = Default::default();
         self.amplified_detail = None;
         self.amplified_mesh = None;
         self.river_polylines = None;
@@ -608,7 +612,15 @@ impl TemplateApp {
                 return;
             }
         };
-        let compatibility = compare_generator(&loaded.file.generator, &current);
+        let mut compatibility = compare_generator(&loaded.file.generator, &current);
+        if loaded.file.format_version < super::project_file::PROJECT_FORMAT_VERSION {
+            let mut reasons = match compatibility {
+                Compatibility::UpgradeRequired(reasons) => reasons,
+                Compatibility::Exact | Compatibility::PlatformConfirmationRequired => Vec::new(),
+            };
+            reasons.push("recipe format".into());
+            compatibility = Compatibility::UpgradeRequired(reasons);
+        }
         if compatibility == Compatibility::Exact {
             self.install_open_project(path, loaded, false, false, timing);
         } else {
@@ -645,6 +657,10 @@ impl TemplateApp {
             self.project_ui.status = Some(format!("{}：{error}", tr("打开失败", "Open failed")));
             return;
         }
+        self.terrain_sculpt.cancel_active_stroke();
+        self.terrain_sculpt.clear_transient_mask_edit();
+        self.terrain_sculpt.mask_panel_open = false;
+        self.terrain_sculpt.mask_status_message = None;
         self.clear_project_publication();
         self.spherical_canvas_state = canvas;
         self.reduce_loading_motion = reduce_motion;
@@ -1249,6 +1265,7 @@ fn same_existing_path(source: &std::path::Path, target: &std::path::Path) -> boo
 fn compatibility_label(component: &str) -> &'static str {
     match component {
         "pipeline" => tr("生成管线", "Generation pipeline"),
+        "recipe format" => tr("配方文件格式", "Recipe file format"),
         "product recipe version" => tr("生成规则版本", "Product recipe version"),
         "stage namespace/id/version" => tr("生成阶段版本", "Stage version"),
         "profile resolution plan" => tr("质量档位与分辨率方案", "Quality & resolution plan"),
@@ -1392,6 +1409,33 @@ mod tests {
             file: ProjectFile::new(app.authoring.draft().clone()).unwrap(),
             disk_stamp: super::super::project_io::stamp_for_test(b"fixture"),
         }
+    }
+
+    #[test]
+    fn wonders_history_keeps_pending_terrain_build() {
+        let mut app = TemplateApp::default();
+        let ctx = egui::Context::default();
+        let token = app.authoring.begin_build();
+        let mut inputs = app.authoring.draft().clone();
+        inputs
+            .world_rules
+            .apply_preset(crate::rules::WorldSettingPreset::RealisticNoMagic)
+            .unwrap();
+        app.authoring.commit("preset".into(), inputs).unwrap();
+        for action in [ProjectAction::Undo, ProjectAction::Redo] {
+            app.dispatch_project_action(action, &ctx);
+            assert!(app.authoring.accepts(token));
+        }
+    }
+
+    #[test]
+    fn wonders_legacy_format_requires_upgrade_even_with_current_generator() {
+        let mut app = TemplateApp::default();
+        let mut old = loaded(&app);
+        old.file.format_version = 5;
+        app.receive_open_project(PathBuf::from("C:/original.sekai"), old);
+        assert!(app.project_ui.confirmation.is_some());
+        assert!(app.pending_open_build.is_none());
     }
 
     #[test]

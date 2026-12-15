@@ -675,7 +675,32 @@ impl VoronoiTopology {
             let d = rhs[i] - scratch.ax[i];
             true_sq += d * d;
         }
-        let true_res = true_sq.sqrt() / b_norm;
+        let mut true_res = true_sq.sqrt() / b_norm;
+        if !true_res.is_finite() || true_res > rel_tol {
+            // BiCGSTAB can stagnate on advection-dominated skew-symmetric operators such as
+            // re-entrant circumpolar ocean channels (e.g., an unbroken zonal land belt from
+            // authored contours) because degree-1 real residual polynomials struggle with
+            // eigenvalues near the imaginary axis (Saad 2003, §7.4.2). Fall back to
+            // right-preconditioned Flexible GMRES(32) (Saad 1993, *SIAM J. Sci. Stat. Comput.*
+            // 14(2), 461–469), which handles the nonlinear coarse-Krylov V-cycle preconditioner
+            // exactly and preserves bit-for-bit results on every system where BiCGSTAB converges.
+            if !true_res.is_finite() || true_res > initial_residual {
+                x.fill(0.0);
+            }
+            let (fgmres_iters, fgmres_res) = self.solve_real_fgmres_fallback(
+                diag,
+                off,
+                rhs,
+                b_norm,
+                x,
+                coarse,
+                scratch,
+                rel_tol,
+                cancellation,
+            )?;
+            iterations = iterations.saturating_add(fgmres_iters);
+            true_res = fgmres_res;
+        }
         if !true_res.is_finite() || true_res > rel_tol {
             return Err(AtlasGenerationError::Geometry(format!(
                 "diagnostic {label} linear solve failed to converge: rel_res={true_res:.3e} (iter={iterations}, last_krylov={rel_res:.3e})"
@@ -686,6 +711,151 @@ impl VoronoiTopology {
             initial_residual,
             final_residual: true_res.min(initial_residual),
         })
+    }
+
+    /// Right-preconditioned restarted Flexible GMRES(32) fallback (Saad 1993,
+    /// *SIAM J. Sci. Stat. Comput.* 14(2), 461–469) invoked only when BiCGSTAB fails
+    /// to reach `rel_tol`. Returns `(fgmres_iterations, true_relative_residual)`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_real_fgmres_fallback(
+        &self,
+        diag: &[f64],
+        off: &[f64],
+        rhs: &[f64],
+        b_norm: f64,
+        x: &mut [f64],
+        coarse: &CoarseGraph,
+        scratch: &mut RealBicgstabScratch,
+        rel_tol: f64,
+        cancellation: &BuildCancellation,
+    ) -> Result<(u64, f64), AtlasGenerationError> {
+        const RESTART: usize = 32;
+        const MAX_CYCLES: usize = 8;
+
+        let n = self.areas_m2.len();
+        let mut v = vec![vec![0.0_f64; n]; RESTART + 1];
+        let mut z = vec![vec![0.0_f64; n]; RESTART];
+        let mut w = vec![0.0_f64; n];
+        let mut h = [[0.0_f64; RESTART + 1]; RESTART];
+        let mut cs = [0.0_f64; RESTART];
+        let mut sn = [0.0_f64; RESTART];
+        let mut g = [0.0_f64; RESTART + 1];
+        let mut y = [0.0_f64; RESTART];
+        let mut total_iters = 0u64;
+
+        for _cycle in 0..MAX_CYCLES {
+            check_cancelled(cancellation)?;
+            self.spmv_real(diag, off, x, &mut scratch.ax);
+            let mut r_sq = 0.0_f64;
+            for i in 0..n {
+                let d = rhs[i] - scratch.ax[i];
+                scratch.r[i] = d;
+                r_sq += d * d;
+            }
+            let beta = r_sq.sqrt();
+            if !beta.is_finite() || beta / b_norm <= rel_tol {
+                return Ok((total_iters, beta / b_norm));
+            }
+            let inv_beta = 1.0 / beta;
+            for i in 0..n {
+                v[0][i] = scratch.r[i] * inv_beta;
+            }
+            g.fill(0.0);
+            g[0] = beta;
+
+            let mut k_done = 0usize;
+            for j in 0..RESTART {
+                if j % 4 == 0 {
+                    check_cancelled(cancellation)?;
+                }
+                scratch.p.copy_from_slice(&v[j]);
+                self.apply_vcycle_real(diag, off, coarse, scratch, true);
+                z[j].copy_from_slice(&scratch.y);
+                self.spmv_real(diag, off, &z[j], &mut w);
+
+                // Modified Gram–Schmidt with one reorthogonalization pass for stability on
+                // strongly non-normal / advection-dominated operators.
+                h[j].fill(0.0);
+                for (i, vi) in v.iter().enumerate().take(j + 1) {
+                    let hij = dot_real(&w, vi);
+                    h[j][i] = hij;
+                    for (wi, &vij) in w.iter_mut().zip(vi.iter()) {
+                        *wi -= hij * vij;
+                    }
+                }
+                for (i, vi) in v.iter().enumerate().take(j + 1) {
+                    let dh = dot_real(&w, vi);
+                    h[j][i] += dh;
+                    for (wi, &vij) in w.iter_mut().zip(vi.iter()) {
+                        *wi -= dh * vij;
+                    }
+                }
+
+                let h_next = l2_norm_real(&w);
+                h[j][j + 1] = h_next;
+                if h_next > 1.0e-300 {
+                    let inv_h = 1.0 / h_next;
+                    for (dst, &wi) in v[j + 1].iter_mut().zip(w.iter()) {
+                        *dst = wi * inv_h;
+                    }
+                }
+
+                for i in 0..j {
+                    let tmp = cs[i] * h[j][i] + sn[i] * h[j][i + 1];
+                    h[j][i + 1] = -sn[i] * h[j][i] + cs[i] * h[j][i + 1];
+                    h[j][i] = tmp;
+                }
+                let denom = h[j][j].hypot(h[j][j + 1]);
+                if denom <= 1.0e-300 {
+                    cs[j] = 1.0;
+                    sn[j] = 0.0;
+                } else {
+                    cs[j] = h[j][j] / denom;
+                    sn[j] = h[j][j + 1] / denom;
+                }
+                h[j][j] = cs[j] * h[j][j] + sn[j] * h[j][j + 1];
+                h[j][j + 1] = 0.0;
+                let g_next = -sn[j] * g[j];
+                g[j] *= cs[j];
+                g[j + 1] = g_next;
+
+                k_done = j + 1;
+                total_iters += 1;
+                if g[j + 1].abs() / b_norm <= rel_tol || h_next <= 1.0e-300 {
+                    break;
+                }
+            }
+
+            y[..k_done].fill(0.0);
+            for i in (0..k_done).rev() {
+                let mut sum = g[i];
+                for j in (i + 1)..k_done {
+                    sum -= h[j][i] * y[j];
+                }
+                let pivot = h[i][i];
+                if pivot.abs() <= 1.0e-300 {
+                    y[i] = 0.0;
+                } else {
+                    y[i] = sum / pivot;
+                }
+            }
+            for (zj, &yj) in z.iter().zip(y.iter()).take(k_done) {
+                for (xi, &zji) in x.iter_mut().zip(zj.iter()) {
+                    *xi += yj * zji;
+                }
+            }
+            if g[k_done].abs() / b_norm <= rel_tol {
+                break;
+            }
+        }
+
+        self.spmv_real(diag, off, x, &mut scratch.ax);
+        let mut true_sq = 0.0_f64;
+        for i in 0..n {
+            let d = rhs[i] - scratch.ax[i];
+            true_sq += d * d;
+        }
+        Ok((total_iters, true_sq.sqrt() / b_norm))
     }
 
     /// Solves complex sparse linear system `A z = b` via 2-level Galerkin-preconditioned

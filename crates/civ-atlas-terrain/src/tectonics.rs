@@ -409,8 +409,9 @@ pub(crate) fn build_tectonics(
         }
         b_field[i] = b as f32;
         let rug = 0.25 + 1.35 * smoothstep(-0.35, 0.45, rug_n.at(i, fc, 0.8, [2.1, -6.3]));
-        let coast = 0.75 * rg_a * coast_n.at(i, fc, 1.0, [0.0, 0.0])
-            + 0.4 * rg * rug * coast_f.at(i, fc, 7.0, [0.0, 0.0]);
+        let coast_low = coast_n.at(i, fc, 1.0, [0.0, 0.0]);
+        let coast_high = coast_f.at(i, fc, 7.0, [0.0, 0.0]);
+        let coast = 0.75 * rg_a * coast_low + 0.4 * rg * rug * coast_high;
         let s = side_of(i);
         let cs = f64::from(conv.strength[i]);
         let cd = f64::from(conv.dist[i]);
@@ -454,12 +455,25 @@ pub(crate) fn build_tectonics(
         if p.north != 0.0 {
             l_field[i] = (p.north * 0.22 * (geo.latitude(i) / 45.0).clamp(-1.0, 1.0)) as f32;
         }
-        l_field[i] = (f64::from(l_field[i])
-            + (0.62 * b + 0.4 * coast + 0.16 * mtn + 1.1 * arc + 0.6 * isl + 0.55 * rg * s_isle
-                - 1.5 * rg * rift
-                - 0.9 * rg * basin)) as f32;
+        let land_score = match p.landmass_style {
+            crate::LandmassStyle::Continental => {
+                0.62 * b + 0.4 * coast + 0.16 * mtn + 1.1 * arc + 0.6 * isl + 0.55 * rg * s_isle
+                    - 1.5 * rg * rift
+                    - 0.9 * rg * basin
+            }
+            crate::LandmassStyle::Archipelago => {
+                let arch_coast = 0.30 * rg_a * coast_low + 0.62 * rg * rug * coast_high;
+                0.28 * b + arch_coast + 0.18 * mtn + 1.15 * arc + 1.05 * isl + 0.90 * rg * s_isle
+                    - 1.6 * rg * rift
+                    - 1.0 * rg * basin
+            }
+        };
+        l_field[i] = (f64::from(l_field[i]) + land_score) as f32;
     }
-    let n_hot = 2 + (rng.next_f64() * 4.0).floor() as usize;
+    let n_hot = match p.landmass_style {
+        crate::LandmassStyle::Continental => 2 + (rng.next_f64() * 4.0).floor() as usize,
+        crate::LandmassStyle::Archipelago => 5 + (rng.next_f64() * 5.0).floor() as usize,
+    };
     let mut hot_at = Vec::new();
     for _ in 0..n_hot {
         let mut best = None;

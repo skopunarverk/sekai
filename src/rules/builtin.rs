@@ -30,9 +30,17 @@ pub enum BuiltinRuleError {
     RulePackSet(#[from] RulePackSetError),
 }
 
-/// Builds the exact V1 registry of compiled natural capabilities.
+/// Builds only the capabilities consumed by Atlas content packs.
+pub fn atlas_content_capability_registry() -> Result<CapabilityRegistry, BuiltinRuleError> {
+    let mut builder = CapabilityRegistryBuilder::new();
+    builder.register(super::capability::wonder_definitions_capability_descriptor())?;
+    Ok(builder.build())
+}
+
+/// Builds the full registry of compiled capabilities.
 pub fn core_capability_registry() -> Result<CapabilityRegistry, BuiltinRuleError> {
     let mut builder = CapabilityRegistryBuilder::new();
+    builder.register(super::capability::wonder_definitions_capability_descriptor())?;
     builder.register(CapabilityDescriptor::new(
         climate_model_capability_id(),
         CapabilityCardinality::UniqueRequired,

@@ -82,7 +82,7 @@ pub struct HeightmapSourceInput<'a> {
     pub cell_elevation_m: Option<&'a [f32]>,
     /// Cell-level authoritative surface water class for Formation worlds.
     pub cell_water_kind: Option<&'a [SurfaceWaterKind]>,
-    /// Published sea-level datum (m) in the same elevation coordinate system (`0.0` for Civ Atlas;
+    /// Published sea-level datum (m) in the same elevation coordinate system (`0.0` for Sekai Atlas;
     /// `formation_snapshot().sea_level_m()` for Formation worlds).
     pub sea_level_m: f64,
 }

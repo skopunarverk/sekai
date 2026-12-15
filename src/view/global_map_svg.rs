@@ -100,6 +100,8 @@ pub struct GlobalMapSvgOptions {
     pub subtitle: String,
     /// Render latitude/longitude graticule (adaptive 30°/10°/5° grid, equator, tropics, polar circles).
     pub show_graticule: bool,
+    /// Render Horn (1981) terrain hillshade over dry land (default false = flat cartography).
+    pub show_hillshade: bool,
     /// Render vector river polylines.
     pub show_rivers: bool,
     /// Render M4 political and tribal-frontier borders.
@@ -141,6 +143,7 @@ impl Default for GlobalMapSvgOptions {
             title: "SEKAI WORLD ATLAS".to_owned(),
             subtitle: "Equal Earth Projection".to_owned(),
             show_graticule: true,
+            show_hillshade: false,
             show_rivers: true,
             show_borders: true,
             show_roads: true,
@@ -164,7 +167,7 @@ pub struct GlobalMapSvgInput<'a> {
     pub surface: &'a SphericalSurfaceSnapshot,
     /// Spatial cell locator matching the published surface.
     pub locator: &'a SphericalEntityLocator,
-    /// Optional Civ Atlas terrain snapshot providing fine-bed elevation and shoreline masks.
+    /// Optional Sekai Atlas terrain snapshot providing fine-bed elevation and shoreline masks.
     pub atlas: Option<&'a AtlasTerrainSnapshot>,
     /// Per-cell linear RGBA fill colors from the active `PreparedCellField`.
     pub fill_colors: &'a [[f32; 4]],
@@ -601,38 +604,42 @@ pub(super) fn rasterize_global_backdrop(
                         .map_or([0.2, 0.24, 0.28], |c| [c[0], c[1], c[2]])
                 };
 
-                // Horn (1981) NW-315° relief shading on dry land + subtle crisp shoreline edge.
+                // Optional Horn (1981) NW-315° relief shading on dry land + subtle crisp shoreline edge.
                 if water_code == 1 {
                     let ix = pix % rw_u;
                     let iy = pix / rw_u;
-                    let sample_elev = |x: usize, y: usize| -> f32 {
-                        let idx = y * rw_u + x;
-                        let e = elev_grid[idx];
-                        if e.is_finite() {
-                            e
-                        } else {
-                            elev
-                        }
-                    };
                     let xm = ix.saturating_sub(1);
                     let xp = (ix + 1).min(rw_u - 1);
                     let ym = iy.saturating_sub(1);
                     let yp = (iy + 1).min(rh_u - 1);
-                    let dz_dx = (sample_elev(xp, iy) - sample_elev(xm, iy)) / (2.0 * pixel_step_m);
-                    let dz_dy = (sample_elev(ix, yp) - sample_elev(ix, ym)) / (2.0 * pixel_step_m);
-                    let nx = -dz_dx * exag;
-                    let ny = -dz_dy * exag;
-                    let nz = 1.0_f32;
-                    let inv_len = (nx * nx + ny * ny + nz * nz).sqrt().recip();
-                    let dot = (nx * -0.525 + ny * -0.525 + nz * 0.669) * inv_len;
-                    let shade = if input.use_fine_terrain_relief {
-                        (0.84 + 0.30 * dot.clamp(0.0, 1.0)).clamp(0.76, 1.14)
-                    } else {
-                        (0.92 + 0.14 * dot.clamp(0.0, 1.0)).clamp(0.88, 1.06)
-                    };
-                    base[0] *= shade;
-                    base[1] *= shade;
-                    base[2] *= shade;
+                    if opts.show_hillshade {
+                        let sample_elev = |x: usize, y: usize| -> f32 {
+                            let idx = y * rw_u + x;
+                            let e = elev_grid[idx];
+                            if e.is_finite() {
+                                e
+                            } else {
+                                elev
+                            }
+                        };
+                        let dz_dx =
+                            (sample_elev(xp, iy) - sample_elev(xm, iy)) / (2.0 * pixel_step_m);
+                        let dz_dy =
+                            (sample_elev(ix, yp) - sample_elev(ix, ym)) / (2.0 * pixel_step_m);
+                        let nx = -dz_dx * exag;
+                        let ny = -dz_dy * exag;
+                        let nz = 1.0_f32;
+                        let inv_len = (nx * nx + ny * ny + nz * nz).sqrt().recip();
+                        let dot = (nx * -0.525 + ny * -0.525 + nz * 0.669) * inv_len;
+                        let shade = if input.use_fine_terrain_relief {
+                            (0.84 + 0.30 * dot.clamp(0.0, 1.0)).clamp(0.76, 1.14)
+                        } else {
+                            (0.92 + 0.14 * dot.clamp(0.0, 1.0)).clamp(0.88, 1.06)
+                        };
+                        base[0] *= shade;
+                        base[1] *= shade;
+                        base[2] *= shade;
+                    }
 
                     let touches_water = [
                         water_grid[iy * rw_u + xm],

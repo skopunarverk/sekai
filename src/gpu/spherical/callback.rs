@@ -21,6 +21,7 @@ pub struct SphericalPaintCallback {
     coastlines_visible: bool,
     rivers_visible: Option<bool>,
     isolines_visible: bool,
+    smooth_relief: bool,
     borders_visible: bool,
     annual_frost: bool,
     roads_visible: bool,
@@ -52,6 +53,7 @@ impl SphericalPaintCallback {
             coastlines_visible: true,
             rivers_visible: None,
             isolines_visible: false,
+            smooth_relief: false,
             borders_visible: false,
             annual_frost: true,
             roads_visible: false,
@@ -89,6 +91,12 @@ impl SphericalPaintCallback {
     /// Toggles cartographic isolines (0 °C frost isotherm and elevation contours).
     pub fn with_isolines_visible(mut self, visible: bool) -> Self {
         self.isolines_visible = visible;
+        self
+    }
+
+    /// Toggles smooth terrain/thematic interpolation and 3D hillshade lighting (default off = flat).
+    pub fn with_smooth_relief(mut self, enabled: bool) -> Self {
+        self.smooth_relief = enabled;
         self
     }
 
@@ -190,6 +198,7 @@ impl egui_wgpu::CallbackTrait for SphericalPaintCallback {
                 self.coastlines_visible,
                 self.isolines_visible,
                 self.annual_frost,
+                self.smooth_relief,
             );
             renderer.prepare_frame(queue, self.mode, &uniform)
         });

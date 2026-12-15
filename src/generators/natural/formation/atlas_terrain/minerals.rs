@@ -334,8 +334,9 @@ impl AtlasMetallogenicEnvironment {
         }
     }
 
-    fn pathway_base_value(&self, genesis: MineralGenesis, cell: usize) -> f64 {
-        let raw = match genesis {
+    /// Returns the normalized metallogenic pathway value `[0, 1]` at `cell`.
+    pub fn genesis_value(&self, genesis: MineralGenesis, cell: usize) -> f32 {
+        match genesis {
             MineralGenesis::SubductionArc => self.subduction_arc[cell],
             MineralGenesis::CollisionOrogen => self.collision_orogen[cell],
             MineralGenesis::ContinentalRift => self.continental_rift[cell],
@@ -345,8 +346,16 @@ impl AtlasMetallogenicEnvironment {
             MineralGenesis::SedimentaryBasin => self.sedimentary_basin[cell],
             MineralGenesis::RiverPlacer => self.river_placer[cell],
             MineralGenesis::Meteoritic => self.meteoritic[cell],
-        };
-        f64::from(raw)
+        }
+    }
+
+    /// Returns the UNEP aridity index at `cell`.
+    pub fn aridity_index(&self, cell: usize) -> UnepAridityIndex {
+        self.aridity_index[cell]
+    }
+
+    fn pathway_base_value(&self, genesis: MineralGenesis, cell: usize) -> f64 {
+        f64::from(self.genesis_value(genesis, cell))
     }
 }
 
@@ -1228,7 +1237,7 @@ impl Stage for AtlasMetallogenicEnvStage {
         METALLOGENIC_ENV_VERSION
     }
     fn namespace(&self) -> &'static str {
-        "sekai.civ-atlas"
+        "sekai.atlas"
     }
     fn run(
         &self,
@@ -1366,7 +1375,7 @@ impl Stage for AtlasMineralsStage {
         MINERAL_MODEL_VERSION
     }
     fn namespace(&self) -> &'static str {
-        "sekai.civ-atlas"
+        "sekai.atlas"
     }
     fn run(
         &self,

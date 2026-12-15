@@ -2,6 +2,8 @@
 //! ownership, and Wilson (1967) / Brandes (2001) multimodal commodity gravity trade solver
 //! (`docs/superpowers/specs/2026-12-06-m3b-mineral-resource-trade-design.md`).
 
+pub(crate) mod wonders;
+
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -13,6 +15,8 @@ use crate::world::human::constants::{
     MINERAL_OFFSHORE_MAX_DIST_KM, POLITY_BORDER_CROSSING_PENALTY, PORT_TRANSFER_COST_KM,
     RESOURCE_TRADE_CONSERVATION_REL_TOL, STRATEGIC_TRADE_CORRIDOR_SHARE,
 };
+use crate::world::human::wonders::Link;
+use crate::world::human::RouteSegmentId;
 use crate::world::human::{
     CivilizationSnapshot, CommodityAmount, DepositAttachment, HabitatSnapshot, HumanGeographyMode,
     MiningSpur, PolityResourceProfile, ResourceTradeSnapshot, ResourceTradeValidationError,
@@ -62,6 +66,166 @@ impl Ord for HeapItem {
 impl PartialOrd for HeapItem {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+type Edge = (usize, Link, f64);
+
+struct TransportGraph {
+    adj: Vec<Vec<Edge>>,
+    node_city: Vec<Option<usize>>,
+    city_land_node: Vec<Option<usize>>,
+    city_water_node: Vec<Option<usize>>,
+}
+
+impl TransportGraph {
+    fn new(sr: &SettlementRouteSnapshot, is_civ: bool) -> Self {
+        let settlements = sr.settlements();
+        let routes = sr.routes();
+        let mut cell_to_land_node: HashMap<u32, usize> = HashMap::new();
+        let mut cell_to_water_node: HashMap<u32, usize> = HashMap::new();
+        let mut node_city: Vec<Option<usize>> = Vec::new();
+        let mut city_land_node: Vec<Option<usize>> = vec![None; settlements.len()];
+        let mut city_water_node: Vec<Option<usize>> = vec![None; settlements.len()];
+        let mut raw_graph_edges: Vec<(usize, usize, RouteSegmentId, f64)> =
+            Vec::with_capacity(routes.len());
+
+        {
+            let mut get_or_insert = |cell: CellId,
+                                     is_water: bool,
+                                     settlement_opt: Option<SettlementId>,
+                                     map: &mut HashMap<u32, usize>|
+             -> usize {
+                let raw = cell.raw();
+                if let Some(&ni) = map.get(&raw) {
+                    return ni;
+                }
+                let ni = node_city.len();
+                let city_idx = settlement_opt
+                    .or_else(|| sr.settlement_at(cell).map(|s| s.id))
+                    .map(|id| id.raw() as usize);
+                node_city.push(city_idx);
+                map.insert(raw, ni);
+                if let Some(ci) = city_idx {
+                    if is_water {
+                        city_water_node[ci] = Some(ni);
+                    } else {
+                        city_land_node[ci] = Some(ni);
+                    }
+                }
+                ni
+            };
+
+            for seg in routes {
+                let Some(&c0) = seg.cells.first() else {
+                    continue;
+                };
+                let Some(&c1) = seg.cells.last() else {
+                    continue;
+                };
+                let is_water = !seg.tier.is_land();
+                let (u, v) = if is_water {
+                    let u = get_or_insert(c0, true, seg.start_settlement, &mut cell_to_water_node);
+                    let v = get_or_insert(c1, true, seg.end_settlement, &mut cell_to_water_node);
+                    (u, v)
+                } else {
+                    let u = get_or_insert(c0, false, seg.start_settlement, &mut cell_to_land_node);
+                    let v = get_or_insert(c1, false, seg.end_settlement, &mut cell_to_land_node);
+                    (u, v)
+                };
+                if u == v {
+                    continue;
+                }
+                let border_mult = if is_civ && seg.crosses_border {
+                    f64::from(POLITY_BORDER_CROSSING_PENALTY)
+                } else {
+                    1.0
+                };
+                let w = f64::from(seg.travel_cost_km.max(1.0)) * border_mult;
+                raw_graph_edges.push((u, v, seg.id, w));
+            }
+        }
+
+        let mut adj: Vec<Vec<Edge>> = vec![Vec::new(); node_city.len()];
+        for (u, v, ri, w) in raw_graph_edges {
+            adj[u].push((v, Link::Route(ri), w));
+            adj[v].push((u, Link::Route(ri), w));
+        }
+
+        // Add port transshipment links between land and water planes at dual-mode ports.
+        for ci in 0..settlements.len() {
+            if let (Some(lu), Some(wu)) = (city_land_node[ci], city_water_node[ci]) {
+                adj[lu].push((wu, Link::Transfer, PORT_TRANSFER_COST_KM));
+                adj[wu].push((lu, Link::Transfer, PORT_TRANSFER_COST_KM));
+            }
+        }
+        Self {
+            adj,
+            node_city,
+            city_land_node,
+            city_water_node,
+        }
+    }
+}
+
+/// Reuse the same graph, relaxation order and workspace for trade and route comparisons.
+struct Paths {
+    dist: Vec<f64>,
+    predecessor: Vec<Option<(usize, Link)>>,
+    order: Vec<usize>,
+    heap: BinaryHeap<HeapItem>,
+}
+
+impl Paths {
+    fn new(nodes: usize) -> Self {
+        Self {
+            dist: vec![f64::INFINITY; nodes],
+            predecessor: vec![None; nodes],
+            order: Vec::with_capacity(nodes),
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn solve(
+        &mut self,
+        adj: &[Vec<Edge>],
+        starts: impl IntoIterator<Item = usize>,
+        allowed: impl Fn(Link) -> bool,
+    ) {
+        let Self {
+            dist,
+            predecessor,
+            order,
+            heap,
+        } = self;
+        dist.fill(f64::INFINITY);
+        predecessor.fill(None);
+        order.clear();
+        heap.clear();
+        for node in starts {
+            dist[node] = 0.0;
+            heap.push(HeapItem { cost: 0.0, node });
+        }
+        while let Some(HeapItem { cost, node }) = heap.pop() {
+            if cost > dist[node] {
+                continue;
+            }
+            order.push(node);
+            for &(nxt, link, w) in &adj[node] {
+                if !allowed(link) {
+                    continue;
+                }
+                let nc = cost + w;
+                if nc + 1e-9 < dist[nxt] {
+                    dist[nxt] = nc;
+                    predecessor[nxt] = Some((node, link));
+                    heap.push(HeapItem {
+                        cost: nc,
+                        node: nxt,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -324,82 +488,12 @@ impl ResourceTradeGenerator {
         // 3. Build unified multimodal transport graph directly from published
         //    M2/M3a RouteSegments + port transshipment edges (DRY & SSOT).
         // -------------------------------------------------------------------
-        let mut cell_to_land_node: HashMap<u32, usize> = HashMap::new();
-        let mut cell_to_water_node: HashMap<u32, usize> = HashMap::new();
-        let mut node_city: Vec<Option<usize>> = Vec::new();
-        let mut city_land_node: Vec<Option<usize>> = vec![None; settlements.len()];
-        let mut city_water_node: Vec<Option<usize>> = vec![None; settlements.len()];
-        let mut raw_graph_edges: Vec<(usize, usize, usize, f64)> = Vec::with_capacity(routes.len());
-
-        {
-            let mut get_or_insert = |cell: CellId,
-                                     is_water: bool,
-                                     settlement_opt: Option<SettlementId>,
-                                     map: &mut HashMap<u32, usize>|
-             -> usize {
-                let raw = cell.raw();
-                if let Some(&ni) = map.get(&raw) {
-                    return ni;
-                }
-                let ni = node_city.len();
-                let city_idx = settlement_opt
-                    .or_else(|| sr.settlement_at(cell).map(|s| s.id))
-                    .map(|id| id.raw() as usize);
-                node_city.push(city_idx);
-                map.insert(raw, ni);
-                if let Some(ci) = city_idx {
-                    if is_water {
-                        city_water_node[ci] = Some(ni);
-                    } else {
-                        city_land_node[ci] = Some(ni);
-                    }
-                }
-                ni
-            };
-
-            for (ri, seg) in routes.iter().enumerate() {
-                let Some(&c0) = seg.cells.first() else {
-                    continue;
-                };
-                let Some(&c1) = seg.cells.last() else {
-                    continue;
-                };
-                let is_water = !seg.tier.is_land();
-                let (u, v) = if is_water {
-                    let u = get_or_insert(c0, true, seg.start_settlement, &mut cell_to_water_node);
-                    let v = get_or_insert(c1, true, seg.end_settlement, &mut cell_to_water_node);
-                    (u, v)
-                } else {
-                    let u = get_or_insert(c0, false, seg.start_settlement, &mut cell_to_land_node);
-                    let v = get_or_insert(c1, false, seg.end_settlement, &mut cell_to_land_node);
-                    (u, v)
-                };
-                if u == v {
-                    continue;
-                }
-                let border_mult = if is_civ && seg.crosses_border {
-                    f64::from(POLITY_BORDER_CROSSING_PENALTY)
-                } else {
-                    1.0
-                };
-                let w = f64::from(seg.travel_cost_km.max(1.0)) * border_mult;
-                raw_graph_edges.push((u, v, ri, w));
-            }
-        }
-
-        let mut adj: Vec<Vec<(usize, Option<usize>, f64)>> = vec![Vec::new(); node_city.len()];
-        for (u, v, ri, w) in raw_graph_edges {
-            adj[u].push((v, Some(ri), w));
-            adj[v].push((u, Some(ri), w));
-        }
-
-        // Add port transshipment links between land and water planes at dual-mode ports.
-        for ci in 0..settlements.len() {
-            if let (Some(lu), Some(wu)) = (city_land_node[ci], city_water_node[ci]) {
-                adj[lu].push((wu, None, PORT_TRANSFER_COST_KM));
-                adj[wu].push((lu, None, PORT_TRANSFER_COST_KM));
-            }
-        }
+        let TransportGraph {
+            adj,
+            node_city,
+            city_land_node,
+            city_water_node,
+        } = TransportGraph::new(sr, is_civ);
 
         // -------------------------------------------------------------------
         // 4. Wilson (1967) scarcity-weighted demand & production-constrained
@@ -459,14 +553,10 @@ impl ResourceTradeGenerator {
         let mut max_conservation_residual = 0.0_f64;
 
         // Reusable scratch buffers across source-city Dijkstra runs.
-        let mut dist = vec![f64::INFINITY; node_count];
-        let mut pred_node: Vec<Option<usize>> = vec![None; node_count];
-        let mut pred_route: Vec<Option<usize>> = vec![None; node_count];
-        let mut order: Vec<usize> = Vec::with_capacity(node_count);
+        let mut paths = Paths::new(node_count);
         let mut best_city_node: Vec<Option<(usize, f64)>> = vec![None; settlements.len()];
         let mut node_dom_acc = vec![0.0_f64; node_count];
         let mut node_intl_acc = vec![0.0_f64; node_count];
-        let mut d_heap = BinaryHeap::new();
 
         for src_ci in 0..settlements.len() {
             let active_species: Vec<(usize, f64)> = (0..species_count)
@@ -478,54 +568,21 @@ impl ResourceTradeGenerator {
             if active_species.is_empty() {
                 continue;
             }
-            let src_land = city_land_node[src_ci];
-            let src_water = city_water_node[src_ci];
-            if src_land.is_none() && src_water.is_none() {
+            let starts = [city_land_node[src_ci], city_water_node[src_ci]];
+            if starts == [None, None] {
                 continue;
             }
-
-            // Single-source Dijkstra from `src_ci` across the unified multimodal graph.
-            dist.fill(f64::INFINITY);
-            pred_node.fill(None);
-            pred_route.fill(None);
-            order.clear();
-            d_heap.clear();
-            if let Some(lu) = src_land {
-                dist[lu] = 0.0;
-                d_heap.push(HeapItem {
-                    cost: 0.0,
-                    node: lu,
-                });
-            }
-            if let Some(wu) = src_water {
-                dist[wu] = 0.0;
-                d_heap.push(HeapItem {
-                    cost: 0.0,
-                    node: wu,
-                });
-            }
-            while let Some(HeapItem { cost, node }) = d_heap.pop() {
-                if cost > dist[node] {
-                    continue;
-                }
-                order.push(node);
-                for &(nxt, rid_opt, w) in &adj[node] {
-                    let nc = cost + w;
-                    if nc + 1e-9 < dist[nxt] {
-                        dist[nxt] = nc;
-                        pred_node[nxt] = Some(node);
-                        pred_route[nxt] = rid_opt;
-                        d_heap.push(HeapItem {
-                            cost: nc,
-                            node: nxt,
-                        });
-                    }
-                }
-            }
+            paths.solve(&adj, starts.into_iter().flatten(), |_| true);
+            let Paths {
+                dist,
+                predecessor,
+                order,
+                ..
+            } = &paths;
 
             // Pick the cheapest arrival node (land vs water plane) for each destination city.
             best_city_node.fill(None);
-            for &u in &order {
+            for &u in order {
                 if let Some(ci) = node_city[u] {
                     if ci == src_ci {
                         continue;
@@ -552,7 +609,7 @@ impl ResourceTradeGenerator {
                 }
 
                 // Clear only nodes touched by this shortest-path tree (`order`).
-                for &u in &order {
+                for &u in order {
                     node_dom_acc[u] = 0.0;
                     node_intl_acc[u] = 0.0;
                 }
@@ -614,10 +671,11 @@ impl ResourceTradeGenerator {
                     if f_tot <= 0.0 {
                         continue;
                     }
-                    let Some(parent) = pred_node[u] else {
+                    let Some((parent, link)) = predecessor[u] else {
                         continue;
                     };
-                    if let Some(ri) = pred_route[u] {
+                    if let Link::Route(id) = link {
+                        let ri = id.raw() as usize;
                         route_total_flow[ri] += f_tot;
                         route_cross_border_flow[ri] += f_intl;
                         route_species_flow[ri][sp] += f_tot;

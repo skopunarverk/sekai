@@ -13,6 +13,11 @@ use crate::world::{
 
 use super::pipeline::{default_spherical_space_spec, WorldPipeline, PRODUCT_DEFAULT_WORLD_SEED};
 
+/// First canonical recipe version covering embedded Atlas world rules.
+pub(super) const WORLD_RULES_FORMAT_VERSION: u8 = 6;
+/// First canonical recipe version covering `TerrainShape::landmass_style`.
+pub(super) const LANDMASS_STYLE_FORMAT_VERSION: u8 = 7;
+
 /// The interactive formation default, shared by new recipes and legacy imports.
 pub(super) fn default_formation_quality_profile() -> NaturalQualityProfile {
     NaturalQualityProfile::Draft
@@ -37,6 +42,10 @@ pub(super) struct AuthorInputs {
     pub mineral_catalog: MineralCatalogSpec,
     #[serde(default)]
     pub human_mode: HumanGeographyMode,
+    #[serde(default)]
+    pub terrain_edits: civ_atlas_terrain::TerrainAuthorEdits,
+    #[serde(default)]
+    pub world_rules: crate::rules::WorldRuleSettings,
 }
 
 impl Default for AuthorInputs {
@@ -53,6 +62,8 @@ impl Default for AuthorInputs {
             geologic_spec: GeologicSpec::default(),
             mineral_catalog: MineralCatalogSpec::default(),
             human_mode: HumanGeographyMode::default(),
+            terrain_edits: civ_atlas_terrain::TerrainAuthorEdits::default(),
+            world_rules: Default::default(),
         }
     }
 }
@@ -60,7 +71,7 @@ impl Default for AuthorInputs {
 /// A recipe failing an existing domain input contract.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AuthorInputError {
-    #[error("Civ Atlas seed must be in 0..={}", u32::MAX)]
+    #[error("Sekai Atlas seed must be in 0..={}", u32::MAX)]
     AtlasSeed,
     #[error(transparent)]
     Atlas(#[from] civ_atlas_terrain::TerrainError),
@@ -76,6 +87,8 @@ pub(super) enum AuthorInputError {
     Geologic(#[from] GeologicSpecError),
     #[error(transparent)]
     Mineral(#[from] MineralSpecError),
+    #[error(transparent)]
+    WorldRules(#[from] crate::rules::WonderRuleError),
 }
 
 /// Input content identity; this does not replace the engine's artifact identity.
@@ -108,8 +121,20 @@ impl AuthorInputs {
     pub(super) fn atlas_request(
         &self,
     ) -> Result<crate::generators::natural::AtlasTerrainRequest, AuthorInputError> {
+        let author = self.atlas_params()?;
+        // Forward authored global temperature offset (`-12..=12 °C`) and moisture multiplier
+        // (`0.4..=1.8`) into Sekai's published `ClimateSpec` so climate controls and presets
+        // (e.g. Arid / Highland) shape both erosion and published diagnostic climate.
+        // Default (`0.0 °C`, `1.0`) reproduces `ClimateSpec::default()` bit-for-bit.
+        let climate = crate::world::natural::ClimateSpec {
+            temperature_offset_deci_c: (author.shape.temperature * 10.0).round() as i16,
+            moisture_scale_permille: (author.shape.rainfall * 1_000.0).round() as u16,
+            ..Default::default()
+        };
         Ok(crate::generators::natural::AtlasTerrainRequest {
-            author: self.atlas_params()?,
+            author,
+            edits: self.terrain_edits.canonicalized(),
+            climate,
             quality: self.formation_quality_profile,
             ..Default::default()
         })
@@ -118,7 +143,8 @@ impl AuthorInputs {
     /// Validates every input, including currently inactive inputs, using domain validators.
     pub fn validate(&self) -> Result<(), AuthorInputError> {
         self.atlas_shape.validate()?;
-        if self.world_pipeline == WorldPipeline::CivAtlas {
+        self.terrain_edits.validate()?;
+        if self.world_pipeline == WorldPipeline::SekaiAtlas {
             self.atlas_params()?;
         }
         self.spherical_space_spec.validate()?;
@@ -127,13 +153,27 @@ impl AuthorInputs {
         self.relief_spec.validate()?;
         self.geologic_spec.validate()?;
         self.mineral_catalog.validate()?;
+        self.world_rules.validate_and_resolve()?;
         Ok(())
     }
 
-    /// Returns current V4 versioned recipe bytes for full identity and V4 project files.
-    ///
-    /// V4 unconditionally appends `human_mode.wire_tag()` after V3 bytes.
+    /// Returns the full V7 recipe including landmass style, embedded Atlas content, and edits.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(LANDMASS_STYLE_FORMAT_VERSION)
+    }
+
+    /// Returns historical V6 bytes including world_rules but pre-`landmass_style`.
+    pub(super) fn canonical_bytes_v6(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(WORLD_RULES_FORMAT_VERSION)
+    }
+
+    /// Returns historical V5 bytes including sculpting but excluding Atlas content.
+    pub(super) fn canonical_bytes_v5(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(5)
+    }
+
+    /// Returns historical V4 recipe bytes (with `human_mode`, pre-sculpt `terrain_edits`).
+    pub(super) fn canonical_bytes_v4(&self) -> Result<Vec<u8>, AuthorInputError> {
         self.encode_canonical(4)
     }
 
@@ -147,7 +187,7 @@ impl AuthorInputs {
         self.encode_canonical(2)
     }
 
-    /// Returns historical V1 recipe bytes (pre-Civ-Atlas).
+    /// Returns historical V1 recipe bytes (pre-Sekai-Atlas).
     pub(super) fn legacy_canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
         self.encode_canonical(1)
     }
@@ -163,7 +203,7 @@ impl AuthorInputs {
         );
         wire.extend_from_slice(&self.spherical_space_spec.target_cell_count.to_le_bytes());
         wire.push(match self.world_pipeline {
-            WorldPipeline::CivAtlas => 2,
+            WorldPipeline::SekaiAtlas => 2,
             WorldPipeline::Formation => 0,
             WorldPipeline::LegacyFoundation => 1,
         });
@@ -235,20 +275,32 @@ impl AuthorInputs {
         if version >= 4 {
             wire.push(self.human_mode.wire_tag());
         }
+        if version >= 5 {
+            self.terrain_edits.encode_canonical(&mut wire);
+        }
+        if version >= WORLD_RULES_FORMAT_VERSION {
+            self.world_rules.encode_canonical(&mut wire);
+        }
+        if version >= LANDMASS_STYLE_FORMAT_VERSION {
+            wire.push(self.atlas_shape.landmass_style.wire_tag());
+        }
         Ok(wire)
     }
 
-    /// Hashes the validated full V4 canonical recipe encoding (including world-data configs).
+    /// Hashes the validated full V7 canonical recipe encoding (including world-data configs).
     pub fn recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
         Ok(RecipeId(*blake3::hash(&self.canonical_bytes()?).as_bytes()))
     }
 
-    /// Hashes the world-graph build inputs (terrain/climate + `human_mode`, excluding live-editable
-    /// world-data configs such as `mineral_catalog`), so mineral edits never invalidate world builds
-    /// while switching `human_mode` immediately rebuilds the M4 civilization & route stages.
+    /// Hashes the world-graph build inputs (terrain/climate, `landmass_style`, `human_mode`,
+    /// and `terrain_edits`, excluding live-editable world-data configs such as `mineral_catalog`),
+    /// so mineral edits never invalidate world builds while terrain sculpting, landmass style,
+    /// or switching `human_mode` does.
     pub fn terrain_recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
         let mut wire = self.canonical_bytes_v2()?;
+        wire.push(self.atlas_shape.landmass_style.wire_tag());
         wire.push(self.human_mode.wire_tag());
+        self.terrain_edits.encode_canonical(&mut wire);
         Ok(RecipeId(*blake3::hash(&wire).as_bytes()))
     }
 }
@@ -417,6 +469,14 @@ impl AuthoringSession {
     pub const fn draft(&self) -> &AuthorInputs {
         &self.draft
     }
+    /// Returns whether at least one previous recipe transaction can be undone.
+    pub const fn can_undo(&self) -> bool {
+        self.cursor > 0
+    }
+    /// Returns whether at least one undone recipe transaction can be redone.
+    pub fn can_redo(&self) -> bool {
+        self.cursor < self.history.len()
+    }
     /// Returns the monotonically increasing full input revision within this epoch.
     pub const fn revision(&self) -> u64 {
         self.revision
@@ -517,7 +577,7 @@ mod tests {
         use crate::engine::ExternalArtifacts;
         use crate::generators::natural::AtlasTerrainRequestArtifact;
         let plus = super::AuthorInputs {
-            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
             ..Default::default()
         };
         let mut minus = plus.clone();
@@ -541,7 +601,7 @@ mod tests {
     #[test]
     fn atlas_seed_shape_and_source_changes_revoke_publication_authority() {
         let mut inputs = super::AuthorInputs {
-            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
             ..Default::default()
         };
         let params = inputs.atlas_params().unwrap();
@@ -584,7 +644,7 @@ mod tests {
             .commit("Switch source".into(), changed_source.clone())
             .unwrap());
         let source_token = session.begin_build();
-        changed_source.world_pipeline = crate::app::WorldPipeline::CivAtlas;
+        changed_source.world_pipeline = crate::app::WorldPipeline::SekaiAtlas;
         changed_source.world_seed = 42;
         session.reset_project(changed_source, true).unwrap();
         assert!(!session.accepts(source_token));
@@ -630,6 +690,28 @@ mod tests {
         assert!(session.commit("invalid".into(), after).is_err());
         assert_eq!(session.draft(), &before);
         assert_eq!(session.revision(), 0);
+        assert!(session.accepts(token));
+    }
+
+    #[test]
+    fn changing_wonders_preserves_the_pending_world_and_undo_identity() {
+        let mut session = session();
+        let token = session.begin_build();
+        let before = session.draft().clone();
+        let mut edited = before.clone();
+        edited
+            .world_rules
+            .apply_preset(crate::rules::WorldSettingPreset::RealisticNoMagic)
+            .unwrap();
+        assert_ne!(before.recipe_id().unwrap(), edited.recipe_id().unwrap());
+        assert_eq!(
+            before.terrain_recipe_id().unwrap(),
+            edited.terrain_recipe_id().unwrap()
+        );
+        session.commit("rules".into(), edited).unwrap();
+        assert!(session.accepts(token));
+        assert!(session.undo());
+        assert_eq!(&before, session.draft());
         assert!(session.accepts(token));
     }
 
@@ -750,7 +832,7 @@ mod tests {
     #[test]
     fn mineral_edit_preserves_in_flight_terrain_build_while_terrain_undo_invalidates_it() {
         let mut session = AuthoringSession::new(AuthorInputs {
-            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
             ..Default::default()
         })
         .unwrap();
@@ -784,7 +866,7 @@ mod tests {
     #[test]
     fn human_mode_toggle_changes_terrain_recipe_id_and_invalidates_build() {
         let mut session = AuthoringSession::new(AuthorInputs {
-            world_pipeline: crate::app::WorldPipeline::CivAtlas,
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
             ..Default::default()
         })
         .unwrap();
@@ -800,5 +882,74 @@ mod tests {
         assert!(session.commit("切换纯地理".into(), geo_inputs).unwrap());
         assert_ne!(session.terrain_recipe_id(), civ_terrain_id);
         assert!(!session.accepts(token));
+    }
+
+    #[test]
+    fn terrain_edits_commit_undo_redo_and_invalidate_build() {
+        let mut inputs = super::AuthorInputs {
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
+            ..Default::default()
+        };
+        let mut session = super::AuthoringSession::new(inputs.clone()).unwrap();
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+        let old_token = session.begin_build();
+        let base_terrain_id = session.terrain_recipe_id();
+
+        inputs
+            .terrain_edits
+            .strokes
+            .push(civ_atlas_terrain::TerrainBrushStroke {
+                op: civ_atlas_terrain::TerrainBrushOp::RaiseLand,
+                stage: civ_atlas_terrain::TerrainEditStage::PreErosion,
+                path: vec![[1.0, 0.0, 0.0], [0.995, 0.099875, 0.0]],
+                radius_rad: 0.1,
+                strength: 0.8,
+                target_elevation_m: None,
+                falloff: civ_atlas_terrain::BrushFalloff::WendlandC2,
+            });
+        assert!(session
+            .commit("地形塑形笔刷".into(), inputs.clone())
+            .unwrap());
+        assert!(session.can_undo());
+        assert!(!session.can_redo());
+        assert!(!session.accepts(old_token));
+        assert_ne!(session.terrain_recipe_id(), base_terrain_id);
+        assert_eq!(session.draft().terrain_edits.len(), 1);
+
+        assert!(session.undo());
+        assert!(!session.can_undo());
+        assert!(session.can_redo());
+        assert_eq!(session.terrain_recipe_id(), base_terrain_id);
+        assert!(session.draft().terrain_edits.is_empty());
+
+        assert!(session.redo());
+        assert_eq!(session.draft().terrain_edits.len(), 1);
+        assert_ne!(session.terrain_recipe_id(), base_terrain_id);
+    }
+
+    #[test]
+    fn atlas_request_forwards_climate_offsets_and_hashes_landmass_style() {
+        let mut inputs = super::AuthorInputs {
+            world_pipeline: crate::app::WorldPipeline::SekaiAtlas,
+            ..Default::default()
+        };
+        let default_req = inputs.atlas_request().expect("default atlas request");
+        assert_eq!(
+            default_req.climate,
+            crate::world::natural::ClimateSpec::default()
+        );
+        let base_recipe_id = inputs.recipe_id().unwrap();
+        let base_terrain_id = inputs.terrain_recipe_id().unwrap();
+
+        inputs.atlas_shape.temperature = 7.5;
+        inputs.atlas_shape.rainfall = 0.40;
+        let arid_req = inputs.atlas_request().expect("arid atlas request");
+        assert_eq!(arid_req.climate.temperature_offset_deci_c, 75);
+        assert_eq!(arid_req.climate.moisture_scale_permille, 400);
+
+        inputs.atlas_shape.landmass_style = civ_atlas_terrain::LandmassStyle::Archipelago;
+        assert_ne!(inputs.recipe_id().unwrap(), base_recipe_id);
+        assert_ne!(inputs.terrain_recipe_id().unwrap(), base_terrain_id);
     }
 }

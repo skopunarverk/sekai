@@ -56,6 +56,13 @@ pub enum SphericalCanvasAction {
     ZoomGlobe { factor: f64 },
     /// Resets only the globe camera.
     ResetGlobe,
+    /// Centers the active 2D map or 3D globe camera on `direction`, zooming in to at
+    /// least `min_zoom` (2D) or a proportional scale (3D).
+    FocusDirection {
+        direction: UnitVector3,
+        canvas_size: [f64; 2],
+        min_zoom: f64,
+    },
     /// Selects the sole cell-fill field.
     SelectFill(FieldId),
     /// Selects or clears the sole edge/vector overlay.
@@ -74,6 +81,8 @@ pub enum SphericalCanvasAction {
     SetRiversVisible(bool),
     /// Shows or hides cartographic isolines (0 °C frost isotherm and elevation contours).
     SetIsolinesVisible(bool),
+    /// Toggles smooth terrain/thematic interpolation and 3D hillshade lighting (default off = flat).
+    SetSmoothReliefVisible(bool),
     /// Shows or hides M4 political & frontier border lines.
     SetBordersVisible(bool),
     /// Shows or hides M2 human-geography macro road network lines.
@@ -82,7 +91,7 @@ pub enum SphericalCanvasAction {
     SetWaterwaysVisible(bool),
     /// Shows or hides M2 human-geography tiered settlement markers.
     SetSettlementsVisible(bool),
-    /// Shows or hides M1 human-geography mountain-pass markers (Civ Atlas worlds).
+    /// Shows or hides M1 human-geography mountain-pass markers (Sekai Atlas worlds).
     SetPassesVisible(bool),
     /// Shows or hides M5 place-name labels.
     SetPlaceLabelsVisible(bool),
@@ -233,6 +242,7 @@ pub struct SphericalCanvasState {
     show_coastlines: bool,
     show_rivers: bool,
     show_isolines: bool,
+    show_smooth_relief: bool,
     show_borders: bool,
     show_roads: bool,
     show_waterways: bool,
@@ -277,6 +287,7 @@ impl Default for SphericalCanvasState {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_smooth_relief: false,
             show_borders: true,
             show_roads: true,
             show_waterways: true,
@@ -386,6 +397,35 @@ impl SphericalCanvasState {
                 self.globe_camera.reset();
                 Ok(self.camera_invalidation())
             }
+            SphericalCanvasAction::FocusDirection {
+                direction,
+                canvas_size,
+                min_zoom,
+            } => {
+                if !min_zoom.is_finite() || min_zoom <= 0.0 {
+                    return Err(SphericalUiError::InvalidCameraInput);
+                }
+                match self.view_mode {
+                    SphericalViewMode::Map => {
+                        let projected = self.projection.forward(direction)?;
+                        if !self.map_camera.focus_projection_point(
+                            self.projection,
+                            projected,
+                            canvas_size,
+                            min_zoom,
+                        ) {
+                            return Err(SphericalUiError::InvalidCameraInput);
+                        }
+                    }
+                    SphericalViewMode::Globe => {
+                        let min_scale = (min_zoom * 0.65).clamp(1.2, 6.0);
+                        if !self.globe_camera.focus_direction(direction, min_scale) {
+                            return Err(SphericalUiError::InvalidCameraInput);
+                        }
+                    }
+                }
+                Ok(self.camera_invalidation())
+            }
             SphericalCanvasAction::SelectFill(field) => {
                 self.field_state.select_fill(field);
                 if !self.thematic_fill_active {
@@ -433,6 +473,10 @@ impl SphericalCanvasState {
                     self.show_isolines = visible;
                     self.composite_dirty = true;
                 }
+                Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
+            }
+            SphericalCanvasAction::SetSmoothReliefVisible(visible) => {
+                self.show_smooth_relief = visible;
                 Ok(SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM)
             }
             SphericalCanvasAction::SetBordersVisible(visible) => {
@@ -648,6 +692,11 @@ impl SphericalCanvasState {
     /// Returns whether cartographic isolines (0 °C frost line and contours) are enabled.
     pub const fn show_isolines(&self) -> bool {
         self.show_isolines
+    }
+
+    /// Returns whether smooth terrain/thematic interpolation and 3D hillshade are enabled.
+    pub const fn show_smooth_relief(&self) -> bool {
+        self.show_smooth_relief
     }
 
     /// Returns whether the restrained cartographic attribution badge is visible in the viewport
@@ -1222,6 +1271,7 @@ struct SphericalCanvasStateWire {
     show_attribution_badge: bool,
     thematic_fill_active: bool,
     inspector_follow_hover: bool,
+    show_smooth_relief: bool,
 }
 
 impl Default for SphericalCanvasStateWire {
@@ -1243,6 +1293,7 @@ impl SphericalCanvasStateWire {
             show_attribution_badge: state.show_attribution_badge,
             thematic_fill_active: state.thematic_fill_active,
             inspector_follow_hover: state.inspector_follow_hover,
+            show_smooth_relief: state.show_smooth_relief,
         }
     }
 
@@ -1262,6 +1313,7 @@ impl SphericalCanvasStateWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_smooth_relief: self.show_smooth_relief,
             show_borders: true,
             show_roads: true,
             show_waterways: true,
@@ -1573,6 +1625,7 @@ impl SphericalCanvasPreferencesWire {
             show_coastlines: true,
             show_rivers: true,
             show_isolines: false,
+            show_smooth_relief: false,
             show_borders: true,
             show_roads: true,
             show_waterways: true,
@@ -1832,6 +1885,7 @@ fn inspector_overlay_field_is_edge(
 pub struct SphericalCanvasOutput {
     response: egui::Response,
     actions: Vec<SphericalCanvasAction>,
+    sculpt_outcome: crate::ui::terrain_sculpt::TerrainSculptOutcome,
 }
 
 impl SphericalCanvasOutput {
@@ -1843,6 +1897,13 @@ impl SphericalCanvasOutput {
     /// Drains actions that require publication orchestration by the app.
     pub fn into_actions(self) -> Vec<SphericalCanvasAction> {
         self.actions
+    }
+
+    /// Takes declarative terrain-sculpting actions emitted by this canvas frame.
+    pub(crate) fn take_sculpt_outcome(
+        &mut self,
+    ) -> crate::ui::terrain_sculpt::TerrainSculptOutcome {
+        std::mem::take(&mut self.sculpt_outcome)
     }
 }
 
@@ -1882,9 +1943,25 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
     presentation: &PublishedSphericalPresentation,
     state: &mut SphericalCanvasState,
     minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    mineral_view: Option<&mut MineralViewState>,
+) -> SphericalCanvasOutput {
+    interact_spherical_canvas_with_sculpt(ui, presentation, state, minerals, mineral_view, None)
+}
+
+/// Allocates the canvas with optional mineral-view and interactive terrain-sculpting controls.
+pub(crate) fn interact_spherical_canvas_with_sculpt(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &mut SphericalCanvasState,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
     mut mineral_view: Option<&mut MineralViewState>,
+    mut sculpt: Option<(
+        &mut crate::ui::terrain_sculpt::TerrainSculptUiState,
+        crate::ui::terrain_sculpt::TerrainSculptContext<'_>,
+    )>,
 ) -> SphericalCanvasOutput {
     let mut actions = Vec::new();
+    let mut sculpt_outcome = crate::ui::terrain_sculpt::TerrainSculptOutcome::default();
     let p = theme::palette(ui);
 
     // Tier 1: Compact single-row map toolbar (2D/3D switcher + domain theme chips + popovers).
@@ -1914,6 +1991,14 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
                         }
                     }
                 });
+                let sculpt_toolbar = sculpt.as_mut().map(|(s, ctx)| {
+                    (
+                        &mut **s,
+                        ctx.draft_edits.imported_mask.is_some(),
+                        ctx.draft_edits.len(),
+                        ctx.has_unapplied_edits(),
+                    )
+                });
                 show_quick_overlay_bar(
                     ui,
                     presentation,
@@ -1921,12 +2006,17 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
                     &mut actions,
                     minerals.is_some(),
                     mineral_view.as_deref_mut(),
+                    sculpt_toolbar,
                 );
             });
         });
 
-    // Tier 2: Compact contextual sub-ribbon (active theme sub-modes + 1-12 month season + flows).
-    if let (Some(layer), Some(m_view)) = (minerals, mineral_view) {
+    // Tier 2: Compact contextual sub-ribbon (Sculpt > Mineral > Active theme sub-modes & flows).
+    if let Some((s, ctx)) = sculpt.as_mut().filter(|(s, _)| s.active) {
+        sculpt_outcome.merge(crate::ui::terrain_sculpt::show_sculpt_subribbon(
+            ui, s, *ctx,
+        ));
+    } else if let (Some(layer), Some(m_view)) = (minerals, mineral_view) {
         if m_view.mineral_mode {
             show_mineral_subribbon(ui, state, layer, m_view);
         } else {
@@ -1941,10 +2031,15 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
     let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
 
+    let sculpting_active = sculpt.as_ref().is_some_and(|(s, _)| s.active);
+
     // Live mouse-hover cell probe for the dedicated right-hand inspection panel.
     let prev_hovered = state.hovered_cell;
     state.hovered_cell = None;
     state.hovered_direction = None;
+    if let Some((s, _)) = sculpt.as_mut() {
+        s.hover_direction = None;
+    }
     if response.hovered() {
         if let Some(position) = response.hover_pos() {
             let local = [
@@ -1952,6 +2047,10 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
                 f64::from(position.y - rect.min.y),
             ];
             if let Some(direction) = state.screen_direction(local, canvas_size) {
+                if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
+                    s.hover_direction = Some(direction);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
                 if let Some(cell) = presentation.locator().locate_cell(direction) {
                     state.hovered_cell = Some(cell);
                     state.hovered_direction = Some(direction);
@@ -1960,84 +2059,158 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
             }
         }
     }
-    if state.hovered_cell != prev_hovered {
+    if state.hovered_cell != prev_hovered || sculpting_active && response.hovered() {
         ui.ctx().request_repaint();
     }
 
-    if state.pinned_probe.is_some()
-        && !ui.ctx().wants_keyboard_input()
-        && ui.input(|input| input.key_pressed(egui::Key::Escape))
-    {
-        state.clear_pinned_probe();
-        ui.ctx().request_repaint();
-    }
-
-    if response.clicked_by(egui::PointerButton::Primary) {
-        if let Some(position) = response.interact_pointer_pos() {
-            let local = [
-                f64::from(position.x - rect.min.x),
-                f64::from(position.y - rect.min.y),
-            ];
-            let selected = state.pick_screen(presentation, local, canvas_size, pixels_per_point);
-            let direction = selected.and_then(|_| state.screen_direction(local, canvas_size));
-            let pinned = direction.and_then(|dir| {
-                let (cell, pin_dir) = match selected {
-                    Some(SelectedSurfaceEntity::Cell(cell)) => (Some(cell), dir),
-                    Some(SelectedSurfaceEntity::Settlement(sid)) => {
-                        let cell = presentation
-                            .document()
-                            .atlas()
-                            .and_then(|doc| doc.settlement_routes().settlement(sid))
-                            .map(|s| s.cell)
-                            .or_else(|| presentation.locator().locate_cell(dir));
-                        let pin_dir = cell
-                            .and_then(|c| {
-                                presentation
-                                    .document()
-                                    .surface_for_ui()
-                                    .cells()
-                                    .get(c.raw() as usize)
-                                    .map(|cell_data| cell_data.centroid)
-                            })
-                            .unwrap_or(dir);
-                        (cell, pin_dir)
-                    }
-                    Some(SelectedSurfaceEntity::Route(_) | SelectedSurfaceEntity::Edge(_)) => {
-                        (presentation.locator().locate_cell(dir), dir)
-                    }
-                    None => (None, dir),
-                };
-                cell.map(|c| (c, pin_dir))
+    if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
+        if !ui.ctx().wants_keyboard_input() {
+            let (shrink, grow, escape) = ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::OpenBracket),
+                    input.key_pressed(egui::Key::CloseBracket),
+                    input.key_pressed(egui::Key::Escape),
+                )
             });
-            state.set_pinned_probe(pinned);
-            actions.push(SphericalCanvasAction::SelectEntity(selected));
-            actions.push(SphericalCanvasAction::SetPickDirection(direction));
-            ui.ctx().request_repaint();
+            if shrink {
+                s.scale_radius(0.85);
+                ui.ctx().request_repaint();
+            }
+            if grow {
+                s.scale_radius(1.18);
+                ui.ctx().request_repaint();
+            }
+            if escape {
+                if !s.active_stroke_points.is_empty() {
+                    s.cancel_active_stroke();
+                } else {
+                    s.active = false;
+                }
+                ui.ctx().request_repaint();
+            }
         }
-    }
-    if response.dragged_by(egui::PointerButton::Primary) {
-        let delta = ui.input(|input| input.pointer.delta());
-        match state.view_mode() {
-            SphericalViewMode::Map => actions.push(SphericalCanvasAction::PanMap {
-                delta: [
-                    f64::from(delta.x / rect.width()),
-                    -f64::from(delta.y / rect.height()),
-                ],
-            }),
-            SphericalViewMode::Globe => {
-                if let Some(current) = response.interact_pointer_pos() {
-                    let end = [
-                        f64::from(current.x - rect.min.x),
-                        f64::from(current.y - rect.min.y),
-                    ];
-                    let start = [end[0] - f64::from(delta.x), end[1] - f64::from(delta.y)];
-                    actions.push(SphericalCanvasAction::TrackballGlobe {
-                        start,
-                        end,
-                        canvas_size,
-                    });
+
+        let (shift_held, primary_pressed, primary_down) = ui.input(|input| {
+            (
+                input.modifiers.shift,
+                input.pointer.primary_pressed(),
+                input.pointer.primary_down(),
+            )
+        });
+        let pointer_direction = |pos: egui::Pos2| {
+            let local = [f64::from(pos.x - rect.min.x), f64::from(pos.y - rect.min.y)];
+            state.screen_direction(local, canvas_size)
+        };
+
+        if !shift_held {
+            if (response.drag_started_by(egui::PointerButton::Primary)
+                || (response.hovered() && primary_pressed))
+                && s.active_stroke_points.is_empty()
+            {
+                if let Some(dir) = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+                    .and_then(pointer_direction)
+                {
+                    s.push_drag_direction(dir);
+                    ui.ctx().request_repaint();
                 }
             }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                if let Some(dir) = response
+                    .interact_pointer_pos()
+                    .or_else(|| response.hover_pos())
+                    .and_then(pointer_direction)
+                {
+                    s.push_drag_direction(dir);
+                    ui.ctx().request_repaint();
+                }
+            }
+            if response.drag_stopped_by(egui::PointerButton::Primary)
+                || response.clicked_by(egui::PointerButton::Primary)
+            {
+                if s.active_stroke_points.is_empty() {
+                    if let Some(dir) = response
+                        .interact_pointer_pos()
+                        .or_else(|| response.hover_pos())
+                        .and_then(pointer_direction)
+                    {
+                        s.push_drag_direction(dir);
+                    }
+                }
+                if let Some(stroke) = s.finish_active_stroke() {
+                    sculpt_outcome.commit_stroke = Some(stroke);
+                    ui.ctx().request_repaint();
+                }
+            } else if !s.active_stroke_points.is_empty() && !primary_down {
+                if let Some(stroke) = s.finish_active_stroke() {
+                    sculpt_outcome.commit_stroke = Some(stroke);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
+        if response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+            || (shift_held && response.dragged_by(egui::PointerButton::Primary))
+        {
+            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
+        }
+    } else {
+        if state.pinned_probe.is_some()
+            && !ui.ctx().wants_keyboard_input()
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            state.clear_pinned_probe();
+            ui.ctx().request_repaint();
+        }
+
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(position) = response.interact_pointer_pos() {
+                let local = [
+                    f64::from(position.x - rect.min.x),
+                    f64::from(position.y - rect.min.y),
+                ];
+                let selected =
+                    state.pick_screen(presentation, local, canvas_size, pixels_per_point);
+                let direction = selected.and_then(|_| state.screen_direction(local, canvas_size));
+                let pinned = direction.and_then(|dir| {
+                    let (cell, pin_dir) = match selected {
+                        Some(SelectedSurfaceEntity::Cell(cell)) => (Some(cell), dir),
+                        Some(SelectedSurfaceEntity::Settlement(sid)) => {
+                            let cell = presentation
+                                .document()
+                                .atlas()
+                                .and_then(|doc| doc.settlement_routes().settlement(sid))
+                                .map(|s| s.cell)
+                                .or_else(|| presentation.locator().locate_cell(dir));
+                            let pin_dir = cell
+                                .and_then(|c| {
+                                    presentation
+                                        .document()
+                                        .surface_for_ui()
+                                        .cells()
+                                        .get(c.raw() as usize)
+                                        .map(|cell_data| cell_data.centroid)
+                                })
+                                .unwrap_or(dir);
+                            (cell, pin_dir)
+                        }
+                        Some(SelectedSurfaceEntity::Route(_) | SelectedSurfaceEntity::Edge(_)) => {
+                            (presentation.locator().locate_cell(dir), dir)
+                        }
+                        None => (None, dir),
+                    };
+                    cell.map(|c| (c, pin_dir))
+                });
+                state.set_pinned_probe(pinned);
+                actions.push(SphericalCanvasAction::SelectEntity(selected));
+                actions.push(SphericalCanvasAction::SetPickDirection(direction));
+                ui.ctx().request_repaint();
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary) {
+            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
         }
     }
     if response.hovered() {
@@ -2083,7 +2256,44 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
         ui.ctx().request_repaint();
     }
 
-    SphericalCanvasOutput { response, actions }
+    SphericalCanvasOutput {
+        response,
+        actions,
+        sculpt_outcome,
+    }
+}
+
+fn push_camera_drag(
+    state: &SphericalCanvasState,
+    rect: egui::Rect,
+    response: &egui::Response,
+    ui: &egui::Ui,
+    canvas_size: [f64; 2],
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    let delta = ui.input(|input| input.pointer.delta());
+    match state.view_mode() {
+        SphericalViewMode::Map => actions.push(SphericalCanvasAction::PanMap {
+            delta: [
+                f64::from(delta.x / rect.width()),
+                -f64::from(delta.y / rect.height()),
+            ],
+        }),
+        SphericalViewMode::Globe => {
+            if let Some(current) = response.interact_pointer_pos() {
+                let end = [
+                    f64::from(current.x - rect.min.x),
+                    f64::from(current.y - rect.min.y),
+                ];
+                let start = [end[0] - f64::from(delta.x), end[1] - f64::from(delta.y)];
+                actions.push(SphericalCanvasAction::TrackballGlobe {
+                    start,
+                    end,
+                    canvas_size,
+                });
+            }
+        }
+    }
 }
 
 /// Queues exactly one callback after the app has published all actions from this frame.
@@ -2123,6 +2333,7 @@ pub fn queue_spherical_canvas_callback(
     .with_coastlines_visible(state.show_coastlines)
     .with_rivers_visible(state.show_rivers)
     .with_isolines_visible(state.show_isolines)
+    .with_smooth_relief(state.show_smooth_relief)
     .with_borders_visible(state.show_borders && has_civ)
     .with_annual_frost(state.selected_month().is_none())
     .with_roads_visible(state.show_roads && presentation.document().settlement_routes().is_some())
@@ -2235,6 +2446,12 @@ fn show_quick_overlay_bar(
     actions: &mut Vec<SphericalCanvasAction>,
     has_minerals: bool,
     mut mineral_view: Option<&mut MineralViewState>,
+    mut sculpt: Option<(
+        &mut crate::ui::terrain_sculpt::TerrainSculptUiState,
+        bool,
+        usize,
+        bool,
+    )>,
 ) {
     use crate::world::natural::*;
     let Ok(catalog) = presentation.document().catalog_for_ui() else {
@@ -2367,8 +2584,8 @@ fn show_quick_overlay_bar(
             DomainAccent::Terrain,
         )
         .on_hover_text(tr(
-            "开关高度图（含山影晕渲）；再次点击关闭并回到素图",
-            "Toggle hypsometric elevation & hillshade (click again for clean base map)",
+            "开关高度图；再次点击关闭并回到素图",
+            "Toggle hypsometric elevation (click again for clean base map)",
         ))
         .clicked()
     {
@@ -2422,68 +2639,21 @@ fn show_quick_overlay_bar(
             }
         }
     }
-    if has(&koppen_id)
-        && theme::domain_chip(
-            ui,
-            active_view == QuickView::Koppen,
-            tr("柯本", "Köppen"),
-            DomainAccent::Climate,
-        )
-        .clicked()
-    {
-        if active_view == QuickView::Koppen {
-            next_view = Some(QuickView::BaseMap);
-            push_clean_base_map(actions);
-        } else {
-            next_view = Some(QuickView::Koppen);
-            push_quick_view(actions, koppen_id, None);
-        }
-    }
-    if has(&biome_id)
-        && theme::domain_chip(
-            ui,
-            active_view == QuickView::Biome,
-            tr("植被", "Biomes"),
-            DomainAccent::Biome,
-        )
-        .clicked()
-    {
-        if active_view == QuickView::Biome {
-            next_view = Some(QuickView::BaseMap);
-            push_clean_base_map(actions);
-        } else {
-            next_view = Some(QuickView::Biome);
-            push_quick_view(actions, biome_id, None);
-        }
-    }
-    if has(&habitability_id)
-        && theme::domain_chip(
-            ui,
-            active_view == QuickView::Habitability,
-            tr("宜居度", "Habitability"),
-            DomainAccent::Biome,
-        )
-        .clicked()
-    {
-        if active_view == QuickView::Habitability {
-            next_view = Some(QuickView::BaseMap);
-            push_clean_base_map(actions);
-        } else {
-            next_view = Some(QuickView::Habitability);
-            push_quick_view(actions, habitability_id, None);
-        }
-    }
     let has_civ_mode = presentation
         .document()
         .civilization()
         .is_some_and(|c| c.mode().is_civilization());
+    let has_human_group = has_civ_mode || has(&habitability_id);
+    if has_human_group {
+        ui.separator();
+    }
     if has_civ_mode {
         let polities_on = state
             .composite_layers
             .contains(&CompositeOverlayLayer::Polities);
         if theme::domain_chip(ui, polities_on, tr("政权", "Polities"), DomainAccent::Warn)
             .on_hover_text(tr(
-                "M4 国家与政权疆界（保留地形浮雕与精细海岸线）",
+                "国家与政权疆界（保留地形与精细海岸线）",
                 "Sovereign polities & territories over terrain relief",
             ))
             .clicked()
@@ -2517,7 +2687,7 @@ fn show_quick_overlay_bar(
             DomainAccent::Climate,
         )
         .on_hover_text(tr(
-            "M4 气候约束生态文化圈（展示 7 类原型分布与无人荒野留白）",
+            "气候约束生态文化圈（展示 7 类原型分布与无人荒野留白）",
             "Climate-driven ecological culture spheres",
         ))
         .clicked()
@@ -2537,6 +2707,62 @@ fn show_quick_overlay_bar(
             actions.push(SphericalCanvasAction::ToggleCompositeLayer(
                 CompositeOverlayLayer::Cultures,
             ));
+        }
+    }
+    if has(&habitability_id)
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Habitability,
+            tr("宜居度", "Habitability"),
+            DomainAccent::Biome,
+        )
+        .clicked()
+    {
+        if active_view == QuickView::Habitability {
+            next_view = Some(QuickView::BaseMap);
+            push_clean_base_map(actions);
+        } else {
+            next_view = Some(QuickView::Habitability);
+            push_quick_view(actions, habitability_id, None);
+        }
+    }
+
+    let has_climate_group = has(&koppen_id) || has(&biome_id) || has(&temp_mean) || has(&rain_ann);
+    if has_climate_group {
+        ui.separator();
+    }
+    if has(&koppen_id)
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Koppen,
+            tr("柯本", "Köppen"),
+            DomainAccent::Climate,
+        )
+        .clicked()
+    {
+        if active_view == QuickView::Koppen {
+            next_view = Some(QuickView::BaseMap);
+            push_clean_base_map(actions);
+        } else {
+            next_view = Some(QuickView::Koppen);
+            push_quick_view(actions, koppen_id, None);
+        }
+    }
+    if has(&biome_id)
+        && theme::domain_chip(
+            ui,
+            active_view == QuickView::Biome,
+            tr("植被", "Biomes"),
+            DomainAccent::Biome,
+        )
+        .clicked()
+    {
+        if active_view == QuickView::Biome {
+            next_view = Some(QuickView::BaseMap);
+            push_clean_base_map(actions);
+        } else {
+            next_view = Some(QuickView::Biome);
+            push_quick_view(actions, biome_id, None);
         }
     }
     if has(&temp_mean)
@@ -2572,6 +2798,13 @@ fn show_quick_overlay_bar(
             next_view = Some(QuickView::Rain);
             push_quick_view(actions, rain_ann, None);
         }
+    }
+
+    let has_circulation_group = (has(&monsoon_id) && has(&wind_jul))
+        || (has(&sst_anom) && has(&ocean_curr))
+        || has(&albedo_id);
+    if has_circulation_group {
+        ui.separator();
     }
     if has(&monsoon_id)
         && has(&wind_jul)
@@ -2635,6 +2868,11 @@ fn show_quick_overlay_bar(
                 state.mark_overlay_dirty();
             }
         }
+    } else if next_view == Some(QuickView::Minerals) {
+        if let Some((s, _, _, _)) = sculpt.as_mut() {
+            s.active = false;
+            s.cancel_active_stroke();
+        }
     }
 
     ui.separator();
@@ -2685,12 +2923,13 @@ fn show_quick_overlay_bar(
         .civilization()
         .is_some_and(|c| c.mode().is_civilization());
     let has_minerals = mineral_view.is_some();
-    let total_elements = 4
+    let total_elements = 5
         + usize::from(has_human)
         + 2 * usize::from(has_civ)
         + 3 * usize::from(has_routes)
         + 2 * usize::from(has_minerals);
     let active_elements = usize::from(has_civ && state.show_place_labels)
+        + usize::from(state.show_smooth_relief)
         + usize::from(state.show_isolines)
         + usize::from(state.show_coastlines)
         + usize::from(state.show_rivers)
@@ -2723,6 +2962,20 @@ fn show_quick_overlay_bar(
                 .color(theme::rgb(p.ink_primary)),
         );
         ui.add_space(4.0);
+        let mut smooth_relief = state.show_smooth_relief;
+        if ui
+            .checkbox(
+                &mut smooth_relief,
+                tr("平滑与山影（3D 浮雕）", "Smooth Relief & Hillshade"),
+            )
+            .on_hover_text(tr(
+                "开启跨格平滑插值与 3D 多向山体阴影；关闭时为平面色块（默认关闭）",
+                "Enable continuous terrain/thematic smoothing and 3D hillshade (off by default for flat cartography)",
+            ))
+            .changed()
+        {
+            actions.push(SphericalCanvasAction::SetSmoothReliefVisible(smooth_relief));
+        }
         let mut isolines = state.show_isolines;
         if ui
             .checkbox(
@@ -2772,7 +3025,7 @@ fn show_quick_overlay_bar(
                     tr("国界线（国际·边疆）", "Borders (Polity & Frontier)"),
                 )
                 .on_hover_text(tr(
-                    "M4 政权国际实线国界与政权-部落地带虚线边疆界",
+                    "政权国际实线国界与政权-部落地带虚线边疆界",
                     "Sovereign international borders & frontier zones",
                 ))
                 .changed()
@@ -2789,7 +3042,7 @@ fn show_quick_overlay_bar(
                     ),
                 )
                 .on_hover_text(tr(
-                    "M5 文化语言地名：政权/文化、大洋/海域、山脉/河流与分级聚落标注",
+                    "文化语言地名：政权/文化、大洋/海域、山脉/河流与分级聚落标注",
                     "Procedural toponymy: states, cultures, seas, ranges, rivers & settlements",
                 ))
                 .changed()
@@ -2808,7 +3061,7 @@ fn show_quick_overlay_bar(
                     ),
                 )
                 .on_hover_text(tr(
-                    "M2 引力客流分级陆路骨架（褐金双层主干道、赭色区域道与地方支路）",
+                    "引力客流分级陆路骨架（褐金双层主干道、赭色区域道与地方支路）",
                     "Gravity-weighted overland road hierarchy",
                 ))
                 .changed()
@@ -2822,7 +3075,7 @@ fn show_quick_overlay_bar(
                     tr("水运航道（海运·内河）", "Waterways (Sea & River)"),
                 )
                 .on_hover_text(tr(
-                    "M3a 球面海运航线与通航内河／湖泊航道（明象牙白深描边海运虚线与碧青内河航道）",
+                    "球面海运航线与通航内河／湖泊航道（明象牙白深描边海运虚线与碧青内河航道）",
                     "Maritime sea lanes & navigable inland rivers/lakes",
                 ))
                 .changed()
@@ -2839,7 +3092,7 @@ fn show_quick_overlay_bar(
                     ),
                 )
                 .on_hover_text(tr(
-                    "M2/M4 扁平分级聚落标志（实心带点国都圆、大都市圆、区域中心与缩放淡显城镇）",
+                    "扁平分级聚落标志（实心带点国都圆、大都市圆、区域中心与缩放淡显城镇）",
                     "Tiered settlement markers (capitals, metropolises, regional centers, towns)",
                 ))
                 .changed()
@@ -2852,7 +3105,7 @@ fn show_quick_overlay_bar(
             if ui
                 .checkbox(&mut passes, tr("山脉关隘（4 强臂鞍点）", "Mountain Passes"))
                 .on_hover_text(tr(
-                    "M1 人文地理层检测的战略山脉关隘（橙金菱形标）",
+                    "战略山脉关隘（橙金菱形标）",
                     "Strategic saddle mountain passes",
                 ))
                 .changed()
@@ -2860,7 +3113,7 @@ fn show_quick_overlay_bar(
                 actions.push(SphericalCanvasAction::SetPassesVisible(passes));
             }
         }
-        if let Some(m_view) = mineral_view {
+        if let Some(m_view) = mineral_view.as_deref_mut() {
             let mut show_m = m_view.show_deposits;
             if ui
                 .checkbox(&mut show_m, tr("矿藏点位", "Mineral Deposits"))
@@ -2878,7 +3131,7 @@ fn show_quick_overlay_bar(
                     ),
                 )
                 .on_hover_text(tr(
-                    "M3b 矿藏-聚落采矿支线、多式联运战略资源商路与关隘／港口贸易咽喉",
+                    "矿藏-聚落采矿支线、多式联运战略资源商路与关隘／港口贸易咽喉",
                     "Mining spurs, multimodal resource trade routes, and pass/port chokepoints",
                 ))
                 .changed()
@@ -2998,8 +3251,8 @@ fn show_quick_overlay_bar(
                 "Export Full World SVG (2048 px)",
             ))
             .on_hover_text(tr(
-                "导出完整世界图幅（1:1 压缩地形浮雕 + 印刷级线宽矢量图层与 M5 地名）",
-                "Export the full world plate with compressed relief backdrop, crisp vector layers & M5 labels",
+                "导出完整世界图幅（1:1 压缩地形底图 + 印刷级线宽矢量图层与地名标注）",
+                "Export the full world plate with compressed relief backdrop, crisp vector layers & place labels",
             ))
             .clicked()
         {
@@ -3065,6 +3318,49 @@ fn show_quick_overlay_bar(
             ui.close_menu();
         }
     });
+    if presentation.document().atlas().is_some() {
+        if let Some((s, has_mask, stroke_count, has_unapplied)) = sculpt {
+            let sculpt_label = match (has_mask, stroke_count) {
+                (false, 0) => tr("塑形", "Sculpt").to_owned(),
+                (true, 0) => tr("塑形 (图)", "Sculpt (Mask)").to_owned(),
+                (false, n) => {
+                    if is_english() {
+                        format!("Sculpt ({n})")
+                    } else {
+                        format!("塑形 ({n})")
+                    }
+                }
+                (true, n) => {
+                    if is_english() {
+                        format!("Sculpt (M+{n})")
+                    } else {
+                        format!("塑形 (图+{n})")
+                    }
+                }
+            };
+            let accent = if has_unapplied {
+                DomainAccent::Warn
+            } else {
+                DomainAccent::Terrain
+            };
+            if theme::domain_chip(ui, s.active, &sculpt_label, accent)
+                .on_hover_text(tr(
+                    "进入交互式球面地形塑形模式：在地图或地球仪上绘制大陆、海峡与山脉，并按物理真值层完整重算下游世界",
+                    "Toggle interactive spherical terrain sculpting: paint landmasses, seas, and ridges with full truth-layer recompute",
+                ))
+                .clicked()
+            {
+                s.active = !s.active;
+                if s.active {
+                    if let Some(m_view) = mineral_view {
+                        m_view.mineral_mode = false;
+                    }
+                } else {
+                    s.cancel_active_stroke();
+                }
+            }
+        }
+    }
     if let Some(status) = state.global_export_status.clone() {
         let dismiss = ui
             .add(
@@ -3149,7 +3445,7 @@ fn show_mineral_subribbon(
                     "资源商路",
                     DomainAccent::Terrain,
                 )
-                .on_hover_text("叠加 M3b 矿业支线、战略资源贸易走廊与关隘／港口咽喉光环")
+                .on_hover_text("叠加矿业支线、战略资源贸易走廊与关隘／港口咽喉光环")
                 .clicked()
                 {
                     m_view.show_resource_trade = !m_view.show_resource_trade;
@@ -3270,7 +3566,7 @@ fn show_composite_overlay_picker(
 
     const GROUPS: [(&str, &str, DomainAccent, &[CompositeOverlayLayer]); 5] = [
         (
-            "人文与文明（M4）",
+            "人文与文明",
             "Human Geography & Civilizations",
             DomainAccent::Warn,
             &[
@@ -3465,13 +3761,69 @@ fn show_contextual_subribbon(
         thematic_active && matches!(cur_fill, Some(f) if *f == sst_anom || *f == ssh_anom);
     let is_rad = thematic_active
         && matches!(cur_fill, Some(f) if *f == albedo_id || *f == asr_id || *f == olr_id);
+    let is_habitability =
+        thematic_active && cur_fill == Some(&crate::world::human::habitability_field_id());
+    let has_human_composite = state.composite_layers.iter().any(|l| {
+        matches!(
+            l,
+            CompositeOverlayLayer::Polities
+                | CompositeOverlayLayer::Cultures
+                | CompositeOverlayLayer::NaturalRegions
+        )
+    });
+    let has_seasonal_composite = state.composite_layers.iter().any(|l| {
+        matches!(
+            l,
+            CompositeOverlayLayer::Temperature
+                | CompositeOverlayLayer::Precipitation
+                | CompositeOverlayLayer::SnowIce
+                | CompositeOverlayLayer::RelativeHumidity
+                | CompositeOverlayLayer::PressureHeight
+                | CompositeOverlayLayer::SstAnomaly
+        )
+    });
+    let overlay_vis = state.field_state().overlay_visible();
+    let tectonic_overlay_active = overlay_vis
+        && matches!(
+            cur_overlay,
+            Some(f) if *f == boundary_kind_id || *f == boundary_strength_id || *f == plate_velocity_id
+        );
+    let human_overlay_active = overlay_vis && cur_overlay == Some(&land_route_cost_id);
+    let flow_overlay_active = overlay_vis
+        && matches!(
+            cur_overlay,
+            Some(f) if *f == wind_ann
+                || *f == wind_jan
+                || *f == wind_jul
+                || *f == wind_upper
+                || *f == ocean_curr
+                || *f == ocean_jan
+                || *f == ocean_jul
+        );
 
     let has_submodes =
         is_terrain || is_tectonics || is_temp || is_rain || is_wind || is_ocean || is_rad;
-    let has_tectonic_overlays =
-        has(&boundary_kind_id) || has(&boundary_strength_id) || has(&plate_velocity_id);
-    let has_human_overlays = has(&land_route_cost_id);
-    if !has_submodes && !has_climate && !has_tectonic_overlays && !has_human_overlays {
+    let show_season_controls = has_climate
+        && (is_temp
+            || is_rain
+            || is_wind
+            || is_ocean
+            || is_rad
+            || state.selected_month.is_some()
+            || state.month_playing
+            || has_seasonal_composite);
+    let show_flow_controls = has_climate && (!is_tectonics || flow_overlay_active);
+    let show_tectonic_overlays =
+        (has(&boundary_kind_id) || has(&boundary_strength_id) || has(&plate_velocity_id))
+            && (is_tectonics || tectonic_overlay_active);
+    let show_human_overlays = has(&land_route_cost_id)
+        && (is_habitability || has_human_composite || human_overlay_active);
+    if !has_submodes
+        && !show_season_controls
+        && !show_flow_controls
+        && !show_tectonic_overlays
+        && !show_human_overlays
+    {
         return;
     }
 
@@ -3481,22 +3833,25 @@ fn show_contextual_subribbon(
         .inner_margin(egui::Margin::symmetric(8, 2))
         .stroke(egui::Stroke::new(1.0_f32, theme::rgb(p.border_subtle)))
         .show(ui, |ui| {
+            use crate::ui::i18n::tr;
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 2.0);
+                let mut drew_section = false;
 
                 // Left section: active theme sub-modes.
                 if is_terrain {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("地形")
+                        egui::RichText::new(tr("地形", "Terrain"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Terrain.color(p)),
                     );
                     for (field, label) in [
-                        (&elev_id, "地表高程"),
-                        (&slope_id, "地形坡度"),
-                        (&water_id, "海陆湖泊"),
+                        (&elev_id, tr("地表高程", "Elevation")),
+                        (&slope_id, tr("地形坡度", "Slope")),
+                        (&water_id, tr("海陆湖泊", "Water Classes")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3511,16 +3866,17 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_tectonics {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("构造")
+                        egui::RichText::new(tr("构造", "Tectonics"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Warn.color(p)),
                     );
                     for (field, label) in [
-                        (&plate_id, "板块编号"),
-                        (&crust_id, "地壳类型"),
-                        (&volcanic_id, "火山影响度"),
+                        (&plate_id, tr("板块编号", "Plates")),
+                        (&crust_id, tr("地壳类型", "Crust")),
+                        (&volcanic_id, tr("火山影响度", "Volcanism")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3535,17 +3891,18 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_temp {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("气温")
+                        egui::RichText::new(tr("气温", "Temp"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Temp.color(p)),
                     );
                     for (field, label) in [
-                        (&temp_mean, "年均"),
-                        (&temp_jan, "1月（北冬）"),
-                        (&temp_jul, "7月（北夏）"),
-                        (&temp_amp, "年较差"),
+                        (&temp_mean, tr("年均", "Annual")),
+                        (&temp_jan, tr("1月（北冬）", "Jan")),
+                        (&temp_jul, tr("7月（北夏）", "Jul")),
+                        (&temp_amp, tr("年较差", "Range")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3574,21 +3931,22 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_rain {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("水文")
+                        egui::RichText::new(tr("水文", "Hydro"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Hydro.color(p)),
                     );
                     for (field, label) in [
-                        (&rain_ann, "年总降水"),
-                        (&rain_jan, "1月"),
-                        (&rain_jul, "7月"),
-                        (&rain_oro, "地形雨"),
-                        (&aridity_id, "干燥度"),
-                        (&rh_id, "相对湿度"),
-                        (&wb_id, "水分平衡"),
-                        (&runoff_id, "陆地产流"),
+                        (&rain_ann, tr("年总降水", "Annual")),
+                        (&rain_jan, tr("1月", "Jan")),
+                        (&rain_jul, tr("7月", "Jul")),
+                        (&rain_oro, tr("地形雨", "Orographic")),
+                        (&aridity_id, tr("干燥度", "Aridity")),
+                        (&rh_id, tr("相对湿度", "Humidity")),
+                        (&wb_id, tr("水分平衡", "P−E")),
+                        (&runoff_id, tr("陆地产流", "Runoff")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3617,17 +3975,18 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_wind {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("气压")
+                        egui::RichText::new(tr("气压", "Pressure"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Wind.color(p)),
                     );
                     for (field, label) in [
-                        (&monsoon_id, "季风反转"),
-                        (&pres_jan, "1月气压"),
-                        (&pres_jul, "7月气压"),
-                        (&eady_id, "风暴轴"),
+                        (&monsoon_id, tr("季风反转", "Monsoon")),
+                        (&pres_jan, tr("1月气压", "Jan Press.")),
+                        (&pres_jul, tr("7月气压", "Jul Press.")),
+                        (&eady_id, tr("风暴轴", "Storm Track")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3658,14 +4017,17 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_ocean {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("海洋")
+                        egui::RichText::new(tr("海洋", "Ocean"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Ocean.color(p)),
                     );
-                    for (field, label) in [(&sst_anom, "暖／寒流"), (&ssh_anom, "海面高度")]
-                    {
+                    for (field, label) in [
+                        (&sst_anom, tr("暖／寒流", "SST Anom.")),
+                        (&ssh_anom, tr("海面高度", "SSH Anom.")),
+                    ] {
                         if has(field)
                             && theme::soft_pill(
                                 ui,
@@ -3679,16 +4041,17 @@ fn show_contextual_subribbon(
                         }
                     }
                 } else if is_rad {
+                    drew_section = true;
                     ui.label(
-                        egui::RichText::new("辐射")
+                        egui::RichText::new(tr("辐射", "Radiation"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Ice.color(p)),
                     );
                     for (field, label) in [
-                        (&albedo_id, "表面反照率"),
-                        (&asr_id, "吸收短波"),
-                        (&olr_id, "出射长波"),
+                        (&albedo_id, tr("表面反照率", "Albedo")),
+                        (&asr_id, tr("吸收短波", "ASR")),
+                        (&olr_id, tr("出射长波", "OLR")),
                     ] {
                         if has(field)
                             && theme::soft_pill(
@@ -3704,12 +4067,12 @@ fn show_contextual_subribbon(
                     }
                 }
 
-                // Right section: 1-12 month seasonal playback + vector quick flows.
-                if has_climate {
-                    use crate::ui::i18n::tr;
-                    if has_submodes {
+                // Contextual seasonal playback controls (shown on climate/seasonal views).
+                if show_season_controls {
+                    if drew_section {
                         ui.separator();
                     }
+                    drew_section = true;
                     ui.label(
                         egui::RichText::new(tr("季节", "Season"))
                             .size(11.5)
@@ -3764,15 +4127,19 @@ fn show_contextual_subribbon(
                     {
                         actions.push(SphericalCanvasAction::SetMonthPlaying(!state.month_playing));
                     }
+                }
 
-                    ui.separator();
+                if show_flow_controls {
+                    if drew_section {
+                        ui.separator();
+                    }
+                    drew_section = true;
                     ui.label(
                         egui::RichText::new(tr("流场", "Flows"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Wind.color(p)),
                     );
-                    let overlay_vis = state.field_state().overlay_visible();
                     let is_winter = state.selected_month.is_some_and(|m| !(3..9).contains(&m));
                     let active_wind = if state.selected_month.is_none() {
                         &wind_ann
@@ -3807,18 +4174,17 @@ fn show_contextual_subribbon(
                     }
                 }
 
-                if has_tectonic_overlays {
-                    use crate::ui::i18n::tr;
-                    if has_submodes || has_climate {
+                if show_tectonic_overlays {
+                    if drew_section {
                         ui.separator();
                     }
+                    drew_section = true;
                     ui.label(
                         egui::RichText::new(tr("构造叠层", "Tectonics"))
                             .size(11.5)
                             .strong()
                             .color(DomainAccent::Warn.color(p)),
                     );
-                    let overlay_vis = state.field_state().overlay_visible();
                     for (field, label, accent) in [
                         (&boundary_kind_id, tr("板块边界", "Boundaries"), DomainAccent::Warn),
                         (&boundary_strength_id, tr("边界强度", "Strength"), DomainAccent::Temp),
@@ -3838,9 +4204,8 @@ fn show_contextual_subribbon(
                     }
                 }
 
-                if has_human_overlays {
-                    use crate::ui::i18n::tr;
-                    if has_submodes || has_climate || has_tectonic_overlays {
+                if show_human_overlays {
+                    if drew_section {
                         ui.separator();
                     }
                     ui.label(
@@ -3849,7 +4214,6 @@ fn show_contextual_subribbon(
                             .strong()
                             .color(DomainAccent::Biome.color(p)),
                     );
-                    let overlay_vis = state.field_state().overlay_visible();
                     let selected = cur_overlay == Some(&land_route_cost_id) && overlay_vis;
                     if theme::soft_pill(
                         ui,
@@ -5790,7 +6154,7 @@ pub(crate) fn show_resource_trade_inspector_section(
     let title;
     match entity {
         SelectedSurfaceEntity::Settlement(sid) => {
-            title = "矿产特产与资源贸易（M3b）";
+            title = crate::ui::i18n::tr("矿产特产与资源贸易", "Minerals & Resource Trade");
             if let Some(p) = trade.settlement_profile(sid) {
                 if !p.top_specialties.is_empty() {
                     rows.push(("主导特产", fmt_commodities(&p.top_specialties)));
@@ -5823,7 +6187,7 @@ pub(crate) fn show_resource_trade_inspector_section(
             }
         }
         SelectedSurfaceEntity::Route(rid) => {
-            title = "商路资源货流（M3b）";
+            title = crate::ui::i18n::tr("商路资源货流", "Route Resource Cargo");
             if let Some(m) = trade.route_metric(rid) {
                 let tier_label = if m.is_strategic_corridor {
                     if m.cross_border_flow >= m.total_flow * 0.35 {
@@ -5848,7 +6212,7 @@ pub(crate) fn show_resource_trade_inspector_section(
             }
         }
         SelectedSurfaceEntity::Cell(cell) => {
-            title = "区域矿产与政权贸易（M3b）";
+            title = crate::ui::i18n::tr("区域矿产与政权贸易", "Regional Minerals & Trade");
             // 1. Deposits located directly in this cell.
             let cell_deps: Vec<_> = minerals
                 .deposits()
@@ -6059,6 +6423,263 @@ pub fn paint_spherical_pinned_marker(
     painter.circle_filled(center, 1.3, accent);
 }
 
+/// Renders a compact, interactive State / Polity Dossier card inside the Region Inspector,
+/// listing the polity's culture, scale, capital quick-jump, major city roster, and trade profile.
+#[allow(clippy::too_many_arguments)]
+fn show_polity_dossier_card(
+    ui: &mut egui::Ui,
+    polity: &crate::world::human::Polity,
+    civ: &crate::world::human::CivilizationSnapshot,
+    sr: &crate::world::human::SettlementRouteSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    trade: Option<&crate::world::human::ResourceTradeSnapshot>,
+    current_settlement: Option<crate::world::human::SettlementId>,
+    outcome: &mut HoverPanelOutcome,
+) {
+    use crate::ui::i18n::{is_english, tr};
+    let p = theme::palette(ui);
+    let en = is_english();
+
+    let mut cities: Vec<&crate::world::human::Settlement> = sr
+        .settlements()
+        .iter()
+        .filter(|s| s.polity_id == Some(polity.id))
+        .collect();
+    cities.sort_by(|a, b| {
+        b.is_capital
+            .cmp(&a.is_capital)
+            .then_with(|| a.tier.cmp(&b.tier))
+            .then_with(|| b.size_index.total_cmp(&a.size_index))
+    });
+    let capital = sr
+        .settlement_at(polity.capital_cell)
+        .or_else(|| cities.iter().copied().find(|s| s.is_capital));
+
+    let state_title = names.polity_name(polity.id).map_or_else(
+        || format!("{} #{}", tr("政权", "State"), polity.id.raw()),
+        |n| {
+            if en {
+                format!("{} ({})", n.latin, n.zh)
+            } else {
+                format!("{}（{}）", n.zh, n.latin)
+            }
+        },
+    );
+    let state_short = names.polity_name(polity.id).map_or_else(
+        || format!("{} #{}", tr("政权", "State"), polity.id.raw()),
+        |n| {
+            if en {
+                n.latin.clone()
+            } else {
+                n.zh.clone()
+            }
+        },
+    );
+
+    let render_body = |ui: &mut egui::Ui, outcome: &mut HoverPanelOutcome| {
+        ui.horizontal_wrapped(|ui| {
+            let (kind_label, kind_accent) = if polity.is_maritime {
+                (tr("海权政权", "Maritime State"), DomainAccent::Ocean)
+            } else {
+                (tr("陆权政权", "Land State"), DomainAccent::Terrain)
+            };
+            theme::status_pill(ui, kind_label, kind_accent);
+            let scale_badge = if en {
+                format!("{} regions · {} cities", polity.region_count, cities.len())
+            } else {
+                format!("{} 州 · {} 城", polity.region_count, cities.len())
+            };
+            theme::status_pill(ui, &scale_badge, DomainAccent::Primary);
+            let area_badge = if en {
+                format!("{:.0}k km²", polity.area_km2 / 1000.0)
+            } else {
+                format!("{:.0} 万 km²", polity.area_km2 / 1.0e4)
+            };
+            theme::status_pill(ui, &area_badge, DomainAccent::Ice);
+        });
+
+        if let Some(culture) = civ.culture(polity.primary_culture) {
+            ui.add_space(2.0);
+            let culture_text = if en {
+                format!(
+                    "Culture: {} ({:?})",
+                    names.culture_name(culture.id).map_or_else(
+                        || format!("Culture #{}", culture.id.raw()),
+                        |n| n.latin.clone()
+                    ),
+                    culture.archetype
+                )
+            } else {
+                format!(
+                    "主体文化：{}（{}）",
+                    culture_name_label(names, culture.id),
+                    culture.archetype.label_zh()
+                )
+            };
+            ui.label(
+                egui::RichText::new(culture_text)
+                    .size(11.0)
+                    .color(theme::rgb(p.ink_secondary)),
+            );
+        }
+
+        if let Some(cap) = capital {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let cap_name = settlement_short_name(names, cap.id);
+                ui.label(
+                    egui::RichText::new(format!("{}：{cap_name}", tr("首都", "Capital")))
+                        .strong()
+                        .size(11.2)
+                        .color(theme::rgb(p.ink_primary)),
+                );
+                if current_settlement != Some(cap.id)
+                    && theme::soft_pill(ui, false, tr("定位首都", "Go"), DomainAccent::Primary)
+                        .clicked()
+                {
+                    outcome.select_settlement = Some(cap.id);
+                }
+                if theme::soft_pill(ui, false, tr("首都城图", "City Plan"), DomainAccent::Warn)
+                    .on_hover_text(tr(
+                        "直接打开首都的局部地形城图",
+                        "Open the capital's local city plan",
+                    ))
+                    .clicked()
+                {
+                    outcome.open_city_plan = Some(cap.id);
+                }
+            });
+        }
+
+        let roster: Vec<&crate::world::human::Settlement> = cities
+            .iter()
+            .copied()
+            .filter(|s| Some(s.id) != current_settlement)
+            .take(6)
+            .collect();
+        if !roster.is_empty() {
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+                ui.label(
+                    egui::RichText::new(tr("辖下名城：", "Key Cities:"))
+                        .size(10.8)
+                        .color(theme::rgb(p.ink_muted)),
+                );
+                for city in &roster {
+                    let chip_label = settlement_short_name(names, city.id);
+                    let chip_accent = if city.is_capital {
+                        DomainAccent::Warn
+                    } else {
+                        DomainAccent::Terrain
+                    };
+                    if theme::soft_pill(ui, false, &chip_label, chip_accent)
+                        .on_hover_text(tr(
+                            "定位并查看该城市档案",
+                            "Focus camera and inspect this city",
+                        ))
+                        .clicked()
+                    {
+                        outcome.select_settlement = Some(city.id);
+                    }
+                }
+            });
+        }
+
+        if let (Some(m), Some(t)) = (minerals, trade) {
+            if let Some(pp) = t.polity_profile(polity.id) {
+                let fmt_top = |list: &[crate::world::human::CommodityAmount]| -> String {
+                    list.iter()
+                        .take(3)
+                        .filter_map(|c| m.catalog().species.get(c.species_index))
+                        .map(|sp| sp.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(if en { ", " } else { "、" })
+                };
+                let prod = fmt_top(&pp.top_produced);
+                let imp = fmt_top(&pp.top_imports);
+                if pp.deposit_count > 0 || !imp.is_empty() {
+                    ui.add_space(3.0);
+                    theme::tinted_card(ui, |ui| {
+                        let summary = if en {
+                            format!(
+                                "{} deposits · Exports {:.0} / Imports {:.0}",
+                                pp.deposit_count, pp.export_flow, pp.import_flow
+                            )
+                        } else {
+                            format!(
+                                "境内矿点 {} 处 · 跨国出口 {:.0} / 进口 {:.0}",
+                                pp.deposit_count, pp.export_flow, pp.import_flow
+                            )
+                        };
+                        ui.label(
+                            egui::RichText::new(summary)
+                                .size(10.8)
+                                .color(theme::rgb(p.ink_secondary)),
+                        );
+                        if !prod.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{}：{prod}", tr("主产", "Produces")))
+                                    .size(10.8)
+                                    .color(theme::rgb(p.ink_primary)),
+                            );
+                        }
+                        if !imp.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}：{imp}",
+                                    tr("主要进口", "Imports")
+                                ))
+                                .size(10.8)
+                                .color(theme::rgb(p.ink_primary)),
+                            );
+                        }
+                    });
+                }
+            }
+        }
+    };
+
+    if current_settlement.is_some() {
+        // When inspecting a city, keep State Dossier compact & collapsible underneath City Dossier.
+        theme::section_card(ui, None, None, |ui| {
+            let header = if en {
+                format!("State Dossier · {state_short} ({} cities)", cities.len())
+            } else {
+                format!("政权档案 · {state_short}（{} 城）", cities.len())
+            };
+            egui::CollapsingHeader::new(
+                egui::RichText::new(header)
+                    .strong()
+                    .size(11.5)
+                    .color(theme::rgb(p.ink_primary)),
+            )
+            .id_salt(("polity_dossier_collapsed", polity.id.raw()))
+            .default_open(false)
+            .show(ui, |ui| {
+                render_body(ui, outcome);
+            });
+        });
+    } else {
+        theme::section_card(
+            ui,
+            Some(DomainAccent::Biome),
+            Some(tr("政权档案", "State Dossier")),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(state_title)
+                        .strong()
+                        .size(13.5)
+                        .color(theme::rgb(p.ink_primary)),
+                );
+                ui.add_space(2.0);
+                render_body(ui, outcome);
+            },
+        );
+    }
+}
+
 /// Renders one width-bounded two-column key-value row inside a hover card.
 ///
 /// Unlike `egui::Grid` (whose default `max_col_width = INFINITY` disables text
@@ -6111,6 +6732,10 @@ pub struct HoverPanelOutcome {
     pub unlock_pinned: bool,
     /// User toggled whether the right panel tracks live mouse hover.
     pub toggle_follow_hover: bool,
+    /// User clicked the primary button to open a settlement's local city plan.
+    pub open_city_plan: Option<crate::world::human::SettlementId>,
+    /// User clicked a linked settlement chip (e.g. a route endpoint) to inspect it.
+    pub select_settlement: Option<crate::world::human::SettlementId>,
 }
 
 /// Renders the dedicated right-hand region inspection panel showing multi-layer
@@ -6122,6 +6747,31 @@ pub fn show_spherical_hover_panel(
     derived: Option<&SphericalDerivedPick>,
     minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
     mineral_category_filter: Option<crate::world::natural::MineralCategory>,
+) -> HoverPanelOutcome {
+    show_spherical_hover_panel_with_context(
+        ui,
+        presentation,
+        state,
+        derived,
+        minerals,
+        mineral_category_filter,
+        None,
+        None,
+    )
+}
+
+/// Renders the dedicated right-hand region inspection panel with optional trade
+/// dossier context and active city-plan highlight.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_spherical_hover_panel_with_context(
+    ui: &mut egui::Ui,
+    presentation: &PublishedSphericalPresentation,
+    state: &SphericalCanvasState,
+    derived: Option<&SphericalDerivedPick>,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    mineral_category_filter: Option<crate::world::natural::MineralCategory>,
+    trade: Option<&crate::world::human::ResourceTradeSnapshot>,
+    active_city_plan: Option<crate::world::human::SettlementId>,
 ) -> HoverPanelOutcome {
     use crate::world::natural::*;
     const HOVER_LABEL_COL_WIDTH: f32 = 76.0;
@@ -6328,8 +6978,178 @@ pub fn show_spherical_hover_panel(
             ui.set_max_width(ui.available_width());
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.spacing_mut().item_spacing.y = 3.0;
-            // 1. Location & Terrain
             use crate::ui::i18n::tr;
+
+            // 0. First-screen City or Route Dossier when the pinned/probed location is a
+            // settlement or selected route, keeping city facts and the City Plan CTA immediately visible.
+            if let Some(atlas_doc) = presentation.document().atlas() {
+                let probed_cell = CellId::from_raw(idx as u32);
+                let civ = atlas_doc.civilization();
+                let names = atlas_doc.toponymy();
+                let sr = atlas_doc.settlement_routes();
+                let selected_entity = state.field_state().selected_entity();
+                let is_pinned = _mode == HoverProbeMode::Pinned;
+
+                if is_pinned {
+                    if let Some(SelectedSurfaceEntity::Route(rid)) = selected_entity {
+                        if let Some(route) = sr.route(rid) {
+                            theme::section_card(
+                                ui,
+                                Some(DomainAccent::Biome),
+                                Some(tr("路线档案", "Route Dossier")),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(route_display_headline(route, names))
+                                            .strong()
+                                            .size(13.0)
+                                            .color(theme::rgb(p.ink_primary)),
+                                    );
+                                    ui.add_space(2.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, accent) in
+                                            route_identity_badges(route, civ, names)
+                                        {
+                                            theme::status_pill(ui, &label, accent);
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    let note = synthesize_route_causal_note(
+                                        route, civ, names, minerals, trade,
+                                    );
+                                    theme::tinted_card(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(note)
+                                                .size(11.0)
+                                                .color(theme::rgb(p.ink_secondary)),
+                                        );
+                                    });
+                                    let endpoints = route_linked_settlements(route, names);
+                                    if !endpoints.is_empty() {
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(tr("端点城市：", "Endpoints:"))
+                                                    .size(11.0)
+                                                    .color(theme::rgb(p.ink_muted)),
+                                            );
+                                            for (ep_sid, ep_name) in endpoints {
+                                                if theme::soft_pill(
+                                                    ui,
+                                                    false,
+                                                    &ep_name,
+                                                    DomainAccent::Warn,
+                                                )
+                                                .on_hover_text(tr(
+                                                    "选中并查看该城市档案",
+                                                    "Select and inspect this settlement",
+                                                ))
+                                                .clicked()
+                                                {
+                                                    outcome.select_settlement = Some(ep_sid);
+                                                }
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                            ui.add_space(2.0);
+                        }
+                    }
+                }
+
+                let active_settlement = if is_pinned {
+                    match selected_entity {
+                        Some(SelectedSurfaceEntity::Settlement(sid)) => sr
+                            .settlement(sid)
+                            .filter(|s| s.cell == probed_cell)
+                            .or_else(|| sr.settlement_at(probed_cell)),
+                        Some(SelectedSurfaceEntity::Route(_)) => None,
+                        _ => sr.settlement_at(probed_cell),
+                    }
+                } else {
+                    sr.settlement_at(probed_cell)
+                };
+
+                if let Some(settlement) = active_settlement {
+                    theme::section_card(
+                        ui,
+                        Some(DomainAccent::Warn),
+                        Some(tr("城市档案", "City Dossier")),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new(settlement_display_name(names, settlement.id))
+                                    .strong()
+                                    .size(13.5)
+                                    .color(theme::rgb(p.ink_primary)),
+                            );
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (label, accent) in
+                                    settlement_identity_badges(settlement, civ, names)
+                                {
+                                    theme::status_pill(ui, &label, accent);
+                                }
+                            });
+                            ui.add_space(4.0);
+                            let is_open = active_city_plan == Some(settlement.id);
+                            let cta_label = if is_open {
+                                tr("已打开局部城图（聚焦）", "Focus Local City Plan")
+                            } else {
+                                tr("查看局部城图", "Open Local City Plan")
+                            };
+                            if theme::primary_button(ui, true, cta_label)
+                                .on_hover_text(tr(
+                                    "基于真值层岸线、河道、入境干道与高程按需生成局部 2D 城图",
+                                    "Generate a terrain-adaptive local 2D city plan from shoreline, rivers, roads, and elevation",
+                                ))
+                                .clicked()
+                            {
+                                outcome.open_city_plan = Some(settlement.id);
+                            }
+                            ui.add_space(3.0);
+                            let note = synthesize_settlement_causal_note(
+                                atlas_doc.snapshot(),
+                                civ,
+                                names,
+                                minerals,
+                                trade,
+                                settlement,
+                            );
+                            theme::tinted_card(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(11.0)
+                                        .color(theme::rgb(p.ink_secondary)),
+                                );
+                            });
+                        },
+                    );
+                    ui.add_space(2.0);
+                }
+
+                // 0b. State / Polity Dossier when inspecting sovereign territory (expanded at top
+                // for non-city territory / polity label picks; compact collapsible under City Dossier).
+                let route_card_active = is_pinned
+                    && matches!(selected_entity, Some(SelectedSurfaceEntity::Route(_)));
+                if !route_card_active && civ.mode().is_civilization() {
+                    if let Some(polity) = civ.polity_at(probed_cell) {
+                        show_polity_dossier_card(
+                            ui,
+                            polity,
+                            civ,
+                            sr,
+                            names,
+                            minerals,
+                            trade,
+                            active_settlement.map(|s| s.id),
+                            &mut outcome,
+                        );
+                        ui.add_space(2.0);
+                    }
+                }
+            }
+
+            // 1. Location & Terrain
             theme::section_card(
                 ui,
                 Some(DomainAccent::Terrain),
@@ -6431,7 +7251,7 @@ pub fn show_spherical_hover_panel(
                     theme::section_card(
                         ui,
                         Some(DomainAccent::Biome),
-                        Some(tr("人文地理（M1–M4）", "Human Geography (M1–M4)")),
+                        Some(tr("人文地理", "Human Geography")),
                         |ui| {
                             for row in &human_rows {
                                 kv_rich(
@@ -8017,16 +8837,57 @@ pub fn show_spherical_controls(
     Ok(actions)
 }
 
+/// Interactive actions emitted by the left-sidebar entity inspector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SphericalInspectorOutcome {
+    /// User clicked the primary CTA to open a settlement's local city plan.
+    pub open_city_plan: Option<crate::world::human::SettlementId>,
+    /// User clicked a linked settlement chip (e.g. route endpoint or cell's city) to inspect it.
+    pub select_settlement: Option<crate::world::human::SettlementId>,
+}
+
 /// Draws the already formatted, renderer-independent spherical inspector model.
 pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorModel) {
+    let _ = show_spherical_inspector_interactive(ui, model, None);
+}
+
+/// Draws the entity inspector with interactive city-plan and linked-settlement actions.
+pub(crate) fn show_spherical_inspector_interactive(
+    ui: &mut egui::Ui,
+    model: &SphericalInspectorModel,
+    active_city_plan: Option<crate::world::human::SettlementId>,
+) -> SphericalInspectorOutcome {
     use crate::ui::i18n::tr;
+    let mut outcome = SphericalInspectorOutcome::default();
     let p = theme::palette(ui);
-    theme::section_card(
-        ui,
-        Some(DomainAccent::Terrain),
-        Some(tr("实体检查", "Entity Inspector")),
-        |ui| {
-            match model.entity() {
+    let (card_accent, card_title) = match model.entity() {
+        Some(SelectedSurfaceEntity::Settlement(_)) => {
+            (DomainAccent::Warn, tr("城市档案", "City Dossier"))
+        }
+        Some(SelectedSurfaceEntity::Route(_)) => {
+            (DomainAccent::Biome, tr("道路与航线", "Route Dossier"))
+        }
+        _ => (DomainAccent::Terrain, tr("实体检查", "Entity Inspector")),
+    };
+    theme::section_card(ui, Some(card_accent), Some(card_title), |ui| {
+        if let Some(headline) = model.headline() {
+            ui.label(
+                egui::RichText::new(headline)
+                    .strong()
+                    .size(14.0)
+                    .color(theme::rgb(p.ink_primary)),
+            );
+            ui.add_space(2.0);
+        }
+
+        if !model.badges().is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                for (label, accent) in model.badges() {
+                    theme::status_pill(ui, label, *accent);
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| match model.entity() {
                 Some(SelectedSurfaceEntity::Cell(cell)) => {
                     theme::status_pill(ui, &format!("Cell {}", cell.raw()), DomainAccent::Terrain);
                 }
@@ -8057,41 +8918,100 @@ pub fn show_spherical_inspector(ui: &mut egui::Ui, model: &SphericalInspectorMod
                         .color(theme::rgb(p.ink_muted)),
                     );
                 }
+            });
+        }
+
+        // First-screen City Plan CTA right beneath the city identity header.
+        if let Some(sid) = model.city_plan_settlement() {
+            ui.add_space(5.0);
+            let active = active_city_plan == Some(sid);
+            let label = if active {
+                tr("已打开局部城图（聚焦）", "Focus Local City Plan")
+            } else {
+                tr("查看局部城图", "Open Local City Plan")
+            };
+            if theme::primary_button(ui, true, label)
+                .on_hover_text(tr(
+                    "基于真值层岸线、河道、入境干道与高程按需生成局部 2D 城图",
+                    "Generate a terrain-adaptive local 2D city plan from shoreline, rivers, roads, and elevation",
+                ))
+                .clicked()
+            {
+                outcome.open_city_plan = Some(sid);
             }
-            if !model.rows().is_empty() {
-                ui.add_space(4.0);
-                for row in model.rows() {
-                    ui.label(format!("{}: {}", row.label(), row.value()));
-                }
-            }
-            if !model.human_rows().is_empty() {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new(tr("人文地理（M1–M4）", "Human Geography (M1–M4)"))
-                    .default_open(model.human_expanded_by_default())
-                    .show(ui, |ui| {
-                        for row in model.human_rows() {
-                            ui.label(format!("{}: {}", row.label(), row.value()));
-                        }
-                    });
-            }
-            for diagnostic in model.diagnostics() {
-                let accent = match diagnostic.severity() {
-                    ViewDiagnosticSeverity::Info => DomainAccent::Primary,
-                    ViewDiagnosticSeverity::Warning => DomainAccent::Warn,
-                    ViewDiagnosticSeverity::Error => DomainAccent::Error,
-                };
-                ui.colored_label(
-                    accent.color(p),
-                    format!(
-                        "{:?} · {} · {}",
-                        diagnostic.severity(),
-                        diagnostic.code(),
-                        diagnostic.message()
-                    ),
+        }
+
+        if let Some(summary) = model.causal_summary() {
+            ui.add_space(5.0);
+            theme::tinted_card(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(summary)
+                        .size(11.2)
+                        .color(theme::rgb(p.ink_secondary)),
                 );
+            });
+        }
+
+        if !model.linked_settlements().is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                let prefix = match model.entity() {
+                    Some(SelectedSurfaceEntity::Route(_)) => tr("端点城市：", "Endpoints:"),
+                    _ => tr("关联城市：", "Settlement:"),
+                };
+                ui.label(
+                    egui::RichText::new(prefix)
+                        .size(11.0)
+                        .color(theme::rgb(p.ink_muted)),
+                );
+                for (sid, name) in model.linked_settlements() {
+                    if theme::soft_pill(ui, false, name, DomainAccent::Warn)
+                        .on_hover_text(tr(
+                            "切换至该城市档案",
+                            "Switch inspector to this settlement",
+                        ))
+                        .clicked()
+                    {
+                        outcome.select_settlement = Some(*sid);
+                    }
+                }
+            });
+        }
+
+        if !model.rows().is_empty() {
+            ui.add_space(4.0);
+            for row in model.rows() {
+                ui.label(format!("{}: {}", row.label(), row.value()));
             }
-        },
-    );
+        }
+        if !model.human_rows().is_empty() {
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(tr("人文与地理明细", "Human & Geographic Details"))
+                .default_open(model.human_expanded_by_default())
+                .show(ui, |ui| {
+                    for row in model.human_rows() {
+                        ui.label(format!("{}: {}", row.label(), row.value()));
+                    }
+                });
+        }
+        for diagnostic in model.diagnostics() {
+            let accent = match diagnostic.severity() {
+                ViewDiagnosticSeverity::Info => DomainAccent::Primary,
+                ViewDiagnosticSeverity::Warning => DomainAccent::Warn,
+                ViewDiagnosticSeverity::Error => DomainAccent::Error,
+            };
+            ui.colored_label(
+                accent.color(p),
+                format!(
+                    "{:?} · {} · {}",
+                    diagnostic.severity(),
+                    diagnostic.code(),
+                    diagnostic.message()
+                ),
+            );
+        }
+    });
+    outcome
 }
 
 /// The leaf the terrain mesh draws under the inspected point (LOD-1 spec
@@ -8370,6 +9290,11 @@ impl SphericalInspectorDiagnostic {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SphericalInspectorModel {
     entity: Option<SelectedSurfaceEntity>,
+    headline: Option<String>,
+    badges: Vec<(String, DomainAccent)>,
+    causal_summary: Option<String>,
+    city_plan_settlement: Option<crate::world::human::SettlementId>,
+    linked_settlements: Vec<(crate::world::human::SettlementId, String)>,
     rows: Vec<SphericalInspectorRow>,
     human_rows: Vec<SphericalInspectorRow>,
     human_expanded_by_default: bool,
@@ -8380,6 +9305,31 @@ impl SphericalInspectorModel {
     /// Returns the selected authoritative entity.
     pub const fn entity(&self) -> Option<SelectedSurfaceEntity> {
         self.entity
+    }
+
+    /// Returns an optional primary title (e.g. settlement name or route headline).
+    pub fn headline(&self) -> Option<&str> {
+        self.headline.as_deref()
+    }
+
+    /// Returns compact semantic badges shown directly beneath the headline.
+    pub(crate) fn badges(&self) -> &[(String, DomainAccent)] {
+        &self.badges
+    }
+
+    /// Returns an optional plain-language causal summary derived from published world fields.
+    pub fn causal_summary(&self) -> Option<&str> {
+        self.causal_summary.as_deref()
+    }
+
+    /// Returns the settlement eligible for opening a local city plan from this inspection.
+    pub const fn city_plan_settlement(&self) -> Option<crate::world::human::SettlementId> {
+        self.city_plan_settlement
+    }
+
+    /// Returns linked settlements (such as route endpoints) for one-click navigation.
+    pub fn linked_settlements(&self) -> &[(crate::world::human::SettlementId, String)] {
+        &self.linked_settlements
     }
 
     /// Returns formatted rows in stable display order.
@@ -8426,6 +9376,7 @@ struct SphericalInspectorCacheEntry {
     fill_field: Option<FieldId>,
     overlay_field: Option<FieldId>,
     selected_entity: Option<SelectedSurfaceEntity>,
+    language: crate::ui::i18n::UiLanguage,
     model: SphericalInspectorModel,
 }
 
@@ -8434,6 +9385,7 @@ impl SphericalInspectorCacheEntry {
         &self,
         presentation: &PublishedSphericalPresentation,
         state: &SphericalFieldDisplayState,
+        language: crate::ui::i18n::UiLanguage,
     ) -> bool {
         self.source == *presentation.source()
             && self.document.as_ptr() == Arc::as_ptr(presentation.document_arc())
@@ -8441,6 +9393,7 @@ impl SphericalInspectorCacheEntry {
             && self.fill_field.as_ref() == state.fill_field()
             && self.overlay_field.as_ref() == state.overlay_field()
             && self.selected_entity == state.selected_entity()
+            && self.language == language
     }
 }
 
@@ -8467,10 +9420,11 @@ impl SphericalInspectorCache {
         mode: SphericalViewMode,
         diagnostics: &[OwnedViewDiagnostic],
     ) -> Result<&SphericalInspectorModel, SphericalUiError> {
+        let language = crate::ui::i18n::current_language();
         if self
             .entry
             .as_ref()
-            .is_some_and(|entry| entry.matches(presentation, state))
+            .is_some_and(|entry| entry.matches(presentation, state, language))
         {
             return Ok(&self.entry.as_ref().expect("cache hit").model);
         }
@@ -8490,6 +9444,7 @@ impl SphericalInspectorCache {
             fill_field: state.fill_field().cloned(),
             overlay_field: state.overlay_field().cloned(),
             selected_entity: state.selected_entity(),
+            language,
             model,
         });
         Ok(&self.entry.as_ref().expect("cache was installed").model)
@@ -8531,6 +9486,11 @@ fn build_spherical_inspector_model_with_diagnostics(
     let catalog = presentation.document().catalog_for_ui()?;
     let surface = presentation.document().surface_for_ui();
     let entity = state.selected_entity();
+    let mut headline = None;
+    let mut badges: Vec<(String, DomainAccent)> = Vec::new();
+    let mut causal_summary = None;
+    let mut city_plan_settlement = None;
+    let mut linked_settlements: Vec<(crate::world::human::SettlementId, String)> = Vec::new();
     let mut rows = Vec::new();
     let mut human_rows = Vec::new();
     let mut human_expanded_by_default = false;
@@ -8609,6 +9569,11 @@ fn build_spherical_inspector_model_with_diagnostics(
                     || !sr.routes_touching_cell(cell).is_empty()
                     || civ.polity_at(cell).is_some();
                 let names = atlas_doc.toponymy();
+                if let Some(settlement) = sr.settlement_at(cell) {
+                    city_plan_settlement = Some(settlement.id);
+                    linked_settlements
+                        .push((settlement.id, settlement_short_name(names, settlement.id)));
+                }
                 human_rows.extend(format_named_feature_rows(names, cell));
                 human_rows.extend(format_civilization_cell_rows(civ, names, sr, cell));
                 human_rows.extend(format_human_cell_rows(atlas, habitat, cell));
@@ -8622,20 +9587,39 @@ fn build_spherical_inspector_model_with_diagnostics(
                 .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
             let sr = atlas_doc.settlement_routes();
             let civ = atlas_doc.civilization();
+            let names = atlas_doc.toponymy();
             let settlement = sr
                 .settlement(sid)
                 .ok_or(SphericalUiError::EntityValueMissing)?;
             human_expanded_by_default = true;
+            headline = Some(settlement_display_name(names, sid));
+            badges = settlement_identity_badges(settlement, civ, names);
+            badges.push((
+                format!("{} #{}", crate::ui::i18n::tr("聚落", "City"), sid.raw()),
+                DomainAccent::Ice,
+            ));
+            city_plan_settlement = Some(sid);
+            causal_summary = Some(synthesize_settlement_causal_note(
+                atlas_doc.snapshot(),
+                civ,
+                names,
+                None,
+                None,
+                settlement,
+            ));
             rows.push(SphericalInspectorRow {
                 label: "所在格元",
                 value: format!("Cell {}", settlement.cell.raw()),
             });
-            human_rows.extend(format_settlement_detail_rows(
-                settlement,
-                civ,
-                atlas_doc.toponymy(),
-                true,
-            ));
+            if let Some(climate_line) =
+                format_cell_climate_elevation_digest(&catalog, settlement.cell)
+            {
+                rows.push(SphericalInspectorRow {
+                    label: "海拔与气候",
+                    value: climate_line,
+                });
+            }
+            human_rows.extend(format_settlement_detail_rows(settlement, civ, names, true));
             if civ.mode().is_civilization() {
                 if let Some(region) = civ.region_at(settlement.cell) {
                     human_rows.push(SphericalInspectorRow {
@@ -8657,8 +9641,17 @@ fn build_spherical_inspector_model_with_diagnostics(
                 .ok_or(SphericalUiError::UnsupportedInspectorEntity)?;
             let sr = atlas_doc.settlement_routes();
             let civ = atlas_doc.civilization();
+            let names = atlas_doc.toponymy();
             let route = sr.route(rid).ok_or(SphericalUiError::EntityValueMissing)?;
             human_expanded_by_default = true;
+            headline = Some(route_display_headline(route, names));
+            badges = route_identity_badges(route, civ, names);
+            badges.push((
+                format!("{} #{}", crate::ui::i18n::tr("路线", "Route"), rid.raw()),
+                DomainAccent::Ice,
+            ));
+            causal_summary = Some(synthesize_route_causal_note(route, civ, names, None, None));
+            linked_settlements = route_linked_settlements(route, names);
             rows.push(SphericalInspectorRow {
                 label: if route.tier.is_water() {
                     "航线类型"
@@ -8675,7 +9668,7 @@ fn build_spherical_inspector_model_with_diagnostics(
                 let politics_text = if route.crosses_border {
                     "跨国界／边疆通道".to_owned()
                 } else if let Some(polity) = route.cells.iter().find_map(|&c| civ.polity_at(c)) {
-                    format!("政权 #{} 境内", polity.id.raw())
+                    format!("{} 境内", polity_name_label(names, polity.id))
                 } else if route.tier.is_water() {
                     "公海／跨区航道".to_owned()
                 } else {
@@ -8697,7 +9690,11 @@ fn build_spherical_inspector_model_with_diagnostics(
             let is_water = route.tier.is_water();
             let endpoint_str =
                 |opt: Option<crate::world::human::SettlementId>, cell: CellId| match opt {
-                    Some(sid) => format!("聚落 #{}（Cell {}）", sid.raw(), cell.raw()),
+                    Some(sid) => format!(
+                        "{}（Cell {}）",
+                        settlement_display_name(names, sid),
+                        cell.raw()
+                    ),
                     None if is_water => format!("航道交汇点（Cell {}）", cell.raw()),
                     None => format!("道路岔口（Cell {}）", cell.raw()),
                 };
@@ -8836,11 +9833,547 @@ fn build_spherical_inspector_model_with_diagnostics(
 
     Ok(SphericalInspectorModel {
         entity,
+        headline,
+        badges,
+        causal_summary,
+        city_plan_settlement,
+        linked_settlements,
         rows,
         human_rows,
         human_expanded_by_default,
         diagnostics,
     })
+}
+
+/// Formats a settlement's authoritative bilingual display name (`瓦尔沃（Warwo）`).
+fn settlement_display_name(
+    names: &crate::world::human::ToponymySnapshot,
+    sid: crate::world::human::SettlementId,
+) -> String {
+    use crate::ui::i18n::{is_english, tr};
+    names.settlement_name(sid).map_or_else(
+        || format!("{} #{}", tr("聚落", "Settlement"), sid.raw()),
+        |n| {
+            if is_english() {
+                format!("{} ({})", n.latin, n.zh)
+            } else {
+                format!("{}（{}）", n.zh, n.latin)
+            }
+        },
+    )
+}
+
+/// Formats a compact single-language settlement name (`瓦尔沃` / `Warwo`) for chips and headlines.
+fn settlement_short_name(
+    names: &crate::world::human::ToponymySnapshot,
+    sid: crate::world::human::SettlementId,
+) -> String {
+    use crate::ui::i18n::{is_english, tr};
+    names.settlement_name(sid).map_or_else(
+        || format!("{} #{}", tr("聚落", "City"), sid.raw()),
+        |n| {
+            if is_english() {
+                n.latin.clone()
+            } else {
+                n.zh.clone()
+            }
+        },
+    )
+}
+
+/// Builds compact semantic identity pills for a settlement (capital/tier, polity, port, pass).
+fn settlement_identity_badges(
+    s: &crate::world::human::Settlement,
+    civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+) -> Vec<(String, DomainAccent)> {
+    use crate::ui::i18n::{is_english, tr};
+    let mut badges = Vec::with_capacity(5);
+    if s.is_capital {
+        badges.push((tr("国都", "Capital").to_owned(), DomainAccent::Warn));
+    }
+    let tier_short = match s.tier {
+        crate::world::human::SettlementTier::Metropolis => tr("大都市", "Metropolis"),
+        crate::world::human::SettlementTier::RegionalCenter => tr("区域中心", "Regional Center"),
+        crate::world::human::SettlementTier::Town => tr("城镇", "Town"),
+    };
+    badges.push((tier_short.to_owned(), DomainAccent::Primary));
+    if civ.mode().is_civilization() {
+        if let Some(pid) = s.polity_id {
+            let polity_short = names.polity_name(pid).map_or_else(
+                || format!("{} #{}", tr("政权", "State"), pid.raw()),
+                |n| {
+                    if is_english() {
+                        n.latin.clone()
+                    } else {
+                        n.zh.clone()
+                    }
+                },
+            );
+            badges.push((polity_short, DomainAccent::Biome));
+        } else {
+            badges.push((tr("边疆聚落", "Frontier").to_owned(), DomainAccent::Ice));
+        }
+    }
+    match s.port_kind {
+        crate::world::human::PortKind::SeaAndRiver => {
+            badges.push((
+                tr("河海枢纽港", "Sea & River Port").to_owned(),
+                DomainAccent::Ocean,
+            ));
+        }
+        crate::world::human::PortKind::Sea => {
+            badges.push((tr("海港", "Seaport").to_owned(), DomainAccent::Ocean));
+        }
+        crate::world::human::PortKind::River => {
+            badges.push((tr("河湖港", "River Port").to_owned(), DomainAccent::Hydro));
+        }
+        crate::world::human::PortKind::None => {}
+    }
+    if s.is_pass_town {
+        badges.push((tr("关隘镇", "Pass Town").to_owned(), DomainAccent::Terrain));
+    } else if s.is_major_hub && !s.is_capital {
+        badges.push((
+            tr("陆块枢纽", "Major Hub").to_owned(),
+            DomainAccent::Terrain,
+        ));
+    }
+    badges
+}
+
+/// Synthesizes a concise, factual 1–2 sentence causal note explaining why this settlement
+/// formed here, strictly backed by published habitability, network, civilization, and trade data.
+fn synthesize_settlement_causal_note(
+    atlas: &crate::world::natural::AtlasTerrainSnapshot,
+    civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    trade: Option<&crate::world::human::ResourceTradeSnapshot>,
+    s: &crate::world::human::Settlement,
+) -> String {
+    use crate::ui::i18n::is_english;
+
+    let mut drivers: Vec<String> = Vec::new();
+    if let Some(eval) = crate::world::human::evaluate_cell_habitability_from_atlas(atlas, s.cell) {
+        if eval.veto.is_none() {
+            if eval.alluvial_bonus >= 6.0 {
+                drivers.push(
+                    if is_english() {
+                        "fertile alluvial lowlands"
+                    } else {
+                        "冲积平原"
+                    }
+                    .to_owned(),
+                );
+            } else if eval.river_irrigation >= 6.0 {
+                drivers.push(
+                    if is_english() {
+                        "river irrigation"
+                    } else {
+                        "河流灌溉"
+                    }
+                    .to_owned(),
+                );
+            }
+            if eval.is_estuary {
+                drivers.push(
+                    if is_english() {
+                        "estuary access"
+                    } else {
+                        "河口地利"
+                    }
+                    .to_owned(),
+                );
+            } else if eval.is_natural_harbor {
+                drivers.push(
+                    if is_english() {
+                        "sheltered natural harbor"
+                    } else {
+                        "天然良港"
+                    }
+                    .to_owned(),
+                );
+            } else if eval.borders_open_lake {
+                drivers.push(
+                    if is_english() {
+                        "freshwater lakeshore"
+                    } else {
+                        "淡水湖岸"
+                    }
+                    .to_owned(),
+                );
+            }
+            if eval.biome_base >= 55.0 && drivers.len() < 2 {
+                drivers.push(
+                    if is_english() {
+                        "productive biome"
+                    } else {
+                        "优良生态带"
+                    }
+                    .to_owned(),
+                );
+            }
+        }
+    }
+    if s.is_pass_town {
+        drivers.push(
+            if is_english() {
+                "mountain pass chokepoint"
+            } else {
+                "山脉关隘咽喉"
+            }
+            .to_owned(),
+        );
+    }
+
+    let land_conn = s.connectivity.saturating_sub(s.water_connectivity);
+    let mut parts: Vec<String> = Vec::new();
+    if is_english() {
+        let basis = if drivers.is_empty() {
+            format!(
+                "Site habitability and regional catchment (index {:.1})",
+                s.size_index
+            )
+        } else {
+            format!("Anchored by {}", drivers.join(" and "))
+        };
+        parts.push(basis);
+        if land_conn > 0 || s.water_connectivity > 0 {
+            parts.push(format!(
+                "linked by {} overland road{} and {} waterway{}",
+                land_conn,
+                if land_conn == 1 { "" } else { "s" },
+                s.water_connectivity,
+                if s.water_connectivity == 1 { "" } else { "s" },
+            ));
+        }
+        if s.is_capital {
+            if let Some(pid) = s.polity_id {
+                let p_name = names
+                    .polity_name(pid)
+                    .map_or_else(|| format!("State #{}", pid.raw()), |n| n.latin.clone());
+                let kind = if civ.polity(pid).is_some_and(|p| p.is_maritime) {
+                    "maritime state"
+                } else {
+                    "land state"
+                };
+                parts.push(format!("capital of {p_name} ({kind})"));
+            }
+        }
+        if let (Some(m), Some(t)) = (minerals, trade) {
+            if let Some(profile) = t.settlement_profile(s.id) {
+                if !profile.top_specialties.is_empty() {
+                    let goods = profile
+                        .top_specialties
+                        .iter()
+                        .take(2)
+                        .filter_map(|c| m.catalog().species.get(c.species_index))
+                        .map(|sp| sp.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !goods.is_empty() {
+                        parts.push(format!("mining/trade specialty: {goods}"));
+                    }
+                } else if profile.is_chokepoint {
+                    parts.push("acts as a strategic transit chokepoint".to_owned());
+                }
+            }
+        }
+        format!("{}.", parts.join("; "))
+    } else {
+        let basis = if drivers.is_empty() {
+            format!("依托区域宜居腹地形成聚落（规模指数 {:.1}）", s.size_index)
+        } else {
+            format!("依托{}选址成城", drivers.join("与"))
+        };
+        parts.push(basis);
+        match (land_conn > 0, s.water_connectivity > 0) {
+            (true, true) => parts.push(format!(
+                "汇集 {} 条陆路与 {} 条水运航道",
+                land_conn, s.water_connectivity
+            )),
+            (true, false) => parts.push(format!("汇集 {} 条陆路通道", land_conn)),
+            (false, true) => parts.push(format!("依托 {} 条水运航道通商", s.water_connectivity)),
+            (false, false) => {}
+        }
+        if s.is_capital {
+            if let Some(pid) = s.polity_id {
+                let p_name = names
+                    .polity_name(pid)
+                    .map_or_else(|| format!("政权 #{}", pid.raw()), |n| n.zh.clone());
+                let kind = if civ.polity(pid).is_some_and(|p| p.is_maritime) {
+                    "海权政权"
+                } else {
+                    "陆权政权"
+                };
+                parts.push(format!("为{p_name}（{kind}）国都"));
+            }
+        }
+        if let (Some(m), Some(t)) = (minerals, trade) {
+            if let Some(profile) = t.settlement_profile(s.id) {
+                if !profile.top_specialties.is_empty() {
+                    let goods = profile
+                        .top_specialties
+                        .iter()
+                        .take(2)
+                        .filter_map(|c| m.catalog().species.get(c.species_index))
+                        .map(|sp| sp.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    if !goods.is_empty() {
+                        let extra = if profile.is_chokepoint {
+                            "并扼守贸易咽喉"
+                        } else {
+                            ""
+                        };
+                        parts.push(format!("主产{goods}{extra}"));
+                    }
+                } else if profile.is_chokepoint {
+                    parts.push("扼守区域转运贸易咽喉".to_owned());
+                }
+            }
+        }
+        format!("{}。", parts.join("，"))
+    }
+}
+
+/// Formats a compact route headline showing tier and named endpoints.
+fn route_display_headline(
+    route: &crate::world::human::RouteSegment,
+    names: &crate::world::human::ToponymySnapshot,
+) -> String {
+    use crate::ui::i18n::tr;
+    let endpoint = |opt: Option<crate::world::human::SettlementId>, cell: CellId| match opt {
+        Some(sid) => settlement_short_name(names, sid),
+        None if route.tier.is_water() => format!("{} #{}", tr("航点", "Node"), cell.raw()),
+        None => format!("{} #{}", tr("岔口", "Junction"), cell.raw()),
+    };
+    let a = endpoint(route.start_settlement, route.cells[0]);
+    let b = endpoint(route.end_settlement, route.cells[route.cells.len() - 1]);
+    format!("{a} ↔ {b}")
+}
+
+/// Builds compact semantic badges for a route segment.
+fn route_identity_badges(
+    route: &crate::world::human::RouteSegment,
+    civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+) -> Vec<(String, DomainAccent)> {
+    use crate::ui::i18n::{is_english, tr};
+    let mut badges = Vec::with_capacity(4);
+    let (tier_text, tier_accent) = match route.tier {
+        crate::world::human::RouteTier::Trunk => (tr("主干大道", "Trunk Road"), DomainAccent::Warn),
+        crate::world::human::RouteTier::Regional => {
+            (tr("区域干道", "Regional Road"), DomainAccent::Terrain)
+        }
+        crate::world::human::RouteTier::Local => (tr("地方支路", "Local Road"), DomainAccent::Ice),
+        crate::world::human::RouteTier::SeaMajor => {
+            (tr("主干海运", "Major Sea Lane"), DomainAccent::Ocean)
+        }
+        crate::world::human::RouteTier::SeaMinor => {
+            (tr("支线海运", "Minor Sea Lane"), DomainAccent::Ocean)
+        }
+        crate::world::human::RouteTier::River => {
+            (tr("内河航道", "River Waterway"), DomainAccent::Hydro)
+        }
+    };
+    badges.push((tier_text.to_owned(), tier_accent));
+    if civ.mode().is_civilization() {
+        if route.crosses_border {
+            badges.push((
+                tr("跨国通道", "Cross-Border").to_owned(),
+                DomainAccent::Primary,
+            ));
+        } else if let Some(polity) = route.cells.iter().find_map(|&c| civ.polity_at(c)) {
+            let p_name = names.polity_name(polity.id).map_or_else(
+                || format!("{} #{}", tr("政权", "State"), polity.id.raw()),
+                |n| {
+                    if is_english() {
+                        n.latin.clone()
+                    } else {
+                        n.zh.clone()
+                    }
+                },
+            );
+            badges.push((p_name, DomainAccent::Biome));
+        }
+    }
+    badges
+}
+
+/// Extracts named endpoint settlements along a route for quick inspector navigation.
+fn route_linked_settlements(
+    route: &crate::world::human::RouteSegment,
+    names: &crate::world::human::ToponymySnapshot,
+) -> Vec<(crate::world::human::SettlementId, String)> {
+    let mut out = Vec::with_capacity(2);
+    for sid in [route.start_settlement, route.end_settlement]
+        .into_iter()
+        .flatten()
+    {
+        if !out.iter().any(|(existing, _)| *existing == sid) {
+            out.push((sid, settlement_short_name(names, sid)));
+        }
+    }
+    out
+}
+
+/// Synthesizes a concise, factual causal summary for a road or waterway segment.
+fn synthesize_route_causal_note(
+    route: &crate::world::human::RouteSegment,
+    civ: &crate::world::human::CivilizationSnapshot,
+    names: &crate::world::human::ToponymySnapshot,
+    minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
+    trade: Option<&crate::world::human::ResourceTradeSnapshot>,
+) -> String {
+    use crate::ui::i18n::is_english;
+    let friction = if route.length_km > 1.0 {
+        route.travel_cost_km / route.length_km
+    } else {
+        1.0
+    };
+    let cargo_text = minerals.zip(trade).and_then(|(m, t)| {
+        let metric = t.route_metric(route.id)?;
+        if metric.total_flow <= 0.0 || metric.top_species.is_empty() {
+            return None;
+        }
+        let goods = metric
+            .top_species
+            .iter()
+            .take(2)
+            .filter_map(|c| m.catalog().species.get(c.species_index))
+            .map(|sp| sp.name.as_str())
+            .collect::<Vec<_>>()
+            .join(if is_english() { ", " } else { "、" });
+        (!goods.is_empty()).then_some((goods, metric.is_strategic_corridor))
+    });
+
+    if is_english() {
+        let terrain_desc = if route.tier.is_water() {
+            format!("low-friction water transport ({:.1} km)", route.length_km)
+        } else if friction >= 1.65 {
+            format!(
+                "steep or rugged corridor ({:.1} km, {:.2}× terrain cost)",
+                route.length_km, friction
+            )
+        } else if friction <= 1.18 {
+            format!(
+                "flat low-cost corridor ({:.1} km, {:.2}× terrain cost)",
+                route.length_km, friction
+            )
+        } else {
+            format!(
+                "moderate-relief corridor ({:.1} km, {:.2}× terrain cost)",
+                route.length_km, friction
+            )
+        };
+        let political = if !civ.mode().is_civilization() {
+            String::new()
+        } else if route.crosses_border {
+            ", crossing political borders".to_owned()
+        } else if let Some(polity) = route.cells.iter().find_map(|&c| civ.polity_at(c)) {
+            let p_name = names.polity_name(polity.id).map_or_else(
+                || format!("State #{}", polity.id.raw()),
+                |n| n.latin.clone(),
+            );
+            format!(", domestic artery within {p_name}")
+        } else {
+            ", traversing frontier territory".to_owned()
+        };
+        let cargo = match cargo_text {
+            Some((goods, true)) => format!("; strategic corridor carrying {goods}"),
+            Some((goods, false)) => format!("; carries {goods}"),
+            None => String::new(),
+        };
+        format!(
+            "Gravity-flow {terrain_desc}{political} (flow {:.1}){cargo}.",
+            route.gravity_flow
+        )
+    } else {
+        let terrain_desc = if route.tier.is_water() {
+            format!("低阻力水运通道，全长 {:.1} km", route.length_km)
+        } else if friction >= 1.65 {
+            format!(
+                "穿越山地或崎岖地形（全长 {:.1} km，综合阻力 {:.2}×）",
+                route.length_km, friction
+            )
+        } else if friction <= 1.18 {
+            format!(
+                "沿平坦低阻走廊布线（全长 {:.1} km，综合阻力 {:.2}×）",
+                route.length_km, friction
+            )
+        } else {
+            format!(
+                "穿行丘陵起伏地带（全长 {:.1} km，综合阻力 {:.2}×）",
+                route.length_km, friction
+            )
+        };
+        let political = if !civ.mode().is_civilization() {
+            String::new()
+        } else if route.crosses_border {
+            "，承担跨国贸易与边境联络".to_owned()
+        } else if let Some(polity) = route.cells.iter().find_map(|&c| civ.polity_at(c)) {
+            let p_name = names
+                .polity_name(polity.id)
+                .map_or_else(|| format!("政权 #{}", polity.id.raw()), |n| n.zh.clone());
+            format!("，属{p_name}境内干线")
+        } else {
+            "，穿行部落边疆地带".to_owned()
+        };
+        let cargo = match cargo_text {
+            Some((goods, true)) => format!("，为战略资源商路（主运{goods}）"),
+            Some((goods, false)) => format!("，承运{goods}等物资"),
+            None => String::new(),
+        };
+        format!("{terrain_desc}{political}{cargo}。")
+    }
+}
+
+/// Formats a compact one-line elevation and climate digest for a cell directly from the
+/// published field catalog.
+fn format_cell_climate_elevation_digest(
+    catalog: &crate::view::FieldCatalog<'_>,
+    cell: CellId,
+) -> Option<String> {
+    use crate::world::natural::*;
+    let idx = cell.raw() as usize;
+    let mut parts = Vec::with_capacity(4);
+    if let Some(elev) = catalog
+        .get(&surface_elevation_m_field_id())
+        .and_then(|e| e.view())
+        .and_then(|v| v.scalar_values())
+        .and_then(|s| s.get(idx).copied())
+    {
+        parts.push(format!("{elev:+.0} m"));
+    }
+    if let Some(entry) = catalog.get(&circulation_koppen_climate_field_id()) {
+        if let Some(raw) = entry
+            .view()
+            .and_then(|v| v.category_values())
+            .and_then(|s| s.get(idx).copied())
+        {
+            if let Some(key) = entry.schema().category_labels.get(&raw) {
+                parts.push(localized_field_key(key).into_owned());
+            }
+        }
+    }
+    if let Some(temp) = catalog
+        .get(&circulation_mean_air_temperature_c_field_id())
+        .and_then(|e| e.view())
+        .and_then(|v| v.scalar_values())
+        .and_then(|s| s.get(idx).copied())
+    {
+        parts.push(format!("{temp:+.1} °C"));
+    }
+    if let Some(precip) = catalog
+        .get(&circulation_annual_precipitation_mm_field_id())
+        .and_then(|e| e.view())
+        .and_then(|v| v.scalar_values())
+        .and_then(|s| s.get(idx).copied())
+    {
+        parts.push(format!("{precip:.0} mm/yr"));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn format_human_cell_rows(
@@ -9400,5 +10933,184 @@ mod attribution_badge_tests {
         let migrated: SphericalCanvasState =
             serde_json::from_value(legacy_value).expect("migrate legacy canvas state");
         assert!(migrated.show_attribution_badge());
+    }
+
+    #[test]
+    fn smooth_relief_defaults_off_persists_and_invalidates_only_frame_uniform() {
+        let mut state = SphericalCanvasState::default();
+        assert!(!state.show_smooth_relief());
+
+        let invalidation = state
+            .apply(SphericalCanvasAction::SetSmoothReliefVisible(true))
+            .expect("toggling smooth relief succeeds");
+        assert_eq!(
+            invalidation,
+            SphericalCanvasInvalidation::ACTIVE_PRESENTER_UNIFORM
+        );
+        assert!(state.show_smooth_relief());
+
+        let json = serde_json::to_string(&state).expect("serialize canvas state");
+        let restored: SphericalCanvasState =
+            serde_json::from_str(&json).expect("deserialize canvas state");
+        assert!(restored.show_smooth_relief());
+
+        // Legacy persisted state lacking `show_smooth_relief` must default to off (flat).
+        let mut legacy_value: serde_json::Value =
+            serde_json::from_str(&json).expect("parse canvas state JSON");
+        legacy_value
+            .as_object_mut()
+            .expect("canvas state wire is object")
+            .remove("show_smooth_relief");
+        let migrated: SphericalCanvasState =
+            serde_json::from_value(legacy_value).expect("migrate legacy canvas state");
+        assert!(!migrated.show_smooth_relief());
+    }
+
+    #[test]
+    fn settlement_and_route_inspector_renders_first_screen_cta_and_compact_badges() {
+        use crate::world::human::{RouteSegmentId, SettlementId};
+
+        let settlement_id = SettlementId::new(63);
+        let settlement_model = SphericalInspectorModel {
+            entity: Some(SelectedSurfaceEntity::Settlement(settlement_id)),
+            headline: Some("瓦尔沃（Warwo）".to_owned()),
+            badges: vec![
+                ("国都".to_owned(), DomainAccent::Warn),
+                ("大都市".to_owned(), DomainAccent::Primary),
+                ("普波".to_owned(), DomainAccent::Biome),
+                ("聚落 #63".to_owned(), DomainAccent::Ice),
+            ],
+            causal_summary: Some(
+                "依托冲积平原与河口地利选址成城，汇集 4 条陆路通道，为普波（海权政权）国都。"
+                    .to_owned(),
+            ),
+            city_plan_settlement: Some(settlement_id),
+            linked_settlements: Vec::new(),
+            rows: vec![SphericalInspectorRow {
+                label: "所在格元",
+                value: "Cell 3441".to_owned(),
+            }],
+            human_rows: Vec::new(),
+            human_expanded_by_default: true,
+            diagnostics: Vec::new(),
+        };
+
+        let ctx = egui::Context::default();
+        theme::install_studio_theme(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        let mut cta_y = f32::INFINITY;
+        let output = ctx.run(raw, |ctx| {
+            let p = theme::palette_for_ctx(ctx);
+            egui::SidePanel::left("inspector_test_panel")
+                .frame(theme::side_panel_frame(p))
+                .default_width(284.0)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let _ =
+                                show_spherical_inspector_interactive(ui, &settlement_model, None);
+                        });
+                });
+            egui::CentralPanel::default().show(ctx, |_| {});
+        });
+
+        fn scan_shapes(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        scan_shapes(s, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in &output.shapes {
+            scan_shapes(&clipped.shape, &mut texts);
+        }
+
+        assert!(
+            texts.iter().any(|(t, _)| t.contains("瓦尔沃")),
+            "expected settlement name in inspector output"
+        );
+        for (t, rect) in &texts {
+            if t.contains("查看局部城图") || t.contains("Open Local City Plan") {
+                cta_y = cta_y.min(rect.max.y);
+            }
+            if t == "国都" || t == "聚落 #63" {
+                assert!(
+                    rect.height() <= 24.0,
+                    "badge text {t:?} must stay single-line compact, got height {}",
+                    rect.height()
+                );
+            }
+        }
+        assert!(
+            cta_y < 220.0,
+            "City Plan CTA button must appear on the first screen without scrolling, got y={cta_y}"
+        );
+
+        // Route inspection must also remain compact and show named endpoints.
+        let route_model = SphericalInspectorModel {
+            entity: Some(SelectedSurfaceEntity::Route(RouteSegmentId::new(7))),
+            headline: Some("瓦尔沃 ↔ 索伦".to_owned()),
+            badges: vec![
+                ("主干大道".to_owned(), DomainAccent::Warn),
+                ("跨国通道".to_owned(), DomainAccent::Primary),
+                ("路线 #7".to_owned(), DomainAccent::Ice),
+            ],
+            causal_summary: Some(
+                "沿平坦低阻走廊布线（全长 420.0 km，综合阻力 1.12×）。".to_owned(),
+            ),
+            city_plan_settlement: None,
+            linked_settlements: vec![(settlement_id, "瓦尔沃".to_owned())],
+            rows: Vec::new(),
+            human_rows: Vec::new(),
+            human_expanded_by_default: true,
+            diagnostics: Vec::new(),
+        };
+        let mut route_texts = Vec::new();
+        let route_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = theme::palette_for_ctx(ctx);
+                egui::SidePanel::left("inspector_route_panel")
+                    .frame(theme::side_panel_frame(p))
+                    .default_width(284.0)
+                    .show(ctx, |ui| {
+                        let _ = show_spherical_inspector_interactive(ui, &route_model, None);
+                    });
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        );
+        for clipped in &route_out.shapes {
+            scan_shapes(&clipped.shape, &mut route_texts);
+        }
+        assert!(route_texts.iter().any(|(t, _)| t.contains("瓦尔沃 ↔ 索伦")));
+        for (t, rect) in &route_texts {
+            if t == "路线 #7" || t == "主干大道" {
+                assert!(
+                    rect.height() <= 24.0,
+                    "route badge {t:?} must stay single-line compact, got height {}",
+                    rect.height()
+                );
+            }
+        }
     }
 }

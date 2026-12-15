@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::ui::spherical::interact_spherical_canvas_with_minerals;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::RenderState;
@@ -6,6 +8,7 @@ use thiserror::Error;
 mod amplified_mesh;
 mod atlas_detail;
 mod atlas_display;
+pub(crate) use atlas_display::AtlasFieldDocument;
 mod atlas_micro_detail;
 mod authoring;
 mod build_metrics;
@@ -27,6 +30,7 @@ mod spherical_formation_display;
 #[cfg_attr(not(test), allow(dead_code))]
 mod spherical_natural_display;
 mod spherical_presentation;
+mod terrain_mask_import;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_io::show_fatal_error_dialog;
@@ -70,14 +74,19 @@ use crate::{
         },
         spherical::{
             apply_spherical_canvas_action, derived_pick_rows, format_bottom_hover_summary,
-            interact_spherical_canvas_with_minerals, paint_mineral_deposits,
+            interact_spherical_canvas_with_sculpt, paint_mineral_deposits,
             paint_resource_trade_overlay, paint_spherical_attribution_badge,
             paint_spherical_canvas_legend, paint_spherical_graticule,
             paint_spherical_pinned_marker, paint_spherical_place_labels,
             queue_spherical_canvas_callback, show_resource_trade_inspector_section,
-            show_spherical_controls, show_spherical_derived_pick, show_spherical_hover_panel,
-            show_spherical_inspector, HoverPanelOutcome, SphericalCanvasAction,
-            SphericalCanvasState, SphericalDerivedPick, SphericalInspectorCache,
+            show_spherical_controls, show_spherical_derived_pick,
+            show_spherical_hover_panel_with_context, show_spherical_inspector_interactive,
+            HoverPanelOutcome, SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
+            SphericalInspectorCache, SphericalInspectorOutcome,
+        },
+        terrain_sculpt::{
+            paint_terrain_sculpt_overlay, show_imported_mask_window, TerrainSculptContext,
+            TerrainSculptOutcome, TerrainSculptUiState,
         },
     },
     view::{DisplayRevisionClock, VectorGlyphLod},
@@ -900,7 +909,10 @@ fn derived_pick_for_direction(
         water: reading.water,
         initialized_water_m: reading.initialized_water_m,
         ocean_area_fraction,
-        display_climate: reading.display_climate,
+        display_climate: state
+            .show_smooth_relief()
+            .then_some(reading.display_climate)
+            .flatten(),
     })
 }
 
@@ -971,7 +983,7 @@ fn prepare_pending_world_build(
     replacement: bool,
 ) -> (MemoryStageCache, PendingWorldBuild) {
     let (token, cancellation) = request;
-    let (working_stage_cache, retained_stage_cache) = if pipeline == WorldPipeline::CivAtlas {
+    let (working_stage_cache, retained_stage_cache) = if pipeline == WorldPipeline::SekaiAtlas {
         (MemoryStageCache::new(), Some(published_stage_cache))
     } else if pipeline == WorldPipeline::Formation {
         (published_stage_cache.clone(), Some(published_stage_cache))
@@ -1070,6 +1082,35 @@ struct CachedResourceTrade {
     snapshot: Arc<crate::world::human::ResourceTradeSnapshot>,
 }
 
+fn wonder_source<'a>(
+    atlas: &'a AtlasFieldDocument,
+    minerals: Option<&'a PublishedMineralLayer>,
+    trade: Option<&'a CachedResourceTrade>,
+    preview: bool,
+    authoring: &'a AuthoringSession,
+) -> Option<crate::ui::wonders::Source<'a>> {
+    let minerals = minerals?;
+    let trade = trade?;
+    // Do not mix drag previews or stale commerce with a newly published atlas.
+    if trade.is_preview
+        || preview
+        || minerals.authoring_revision != authoring.revision()
+        || minerals.terrain_fingerprint != *atlas.snapshot().fingerprint()
+        || trade.terrain_fingerprint != minerals.terrain_fingerprint
+        || trade.sr_fingerprint != *atlas.settlement_routes().fingerprint()
+        || trade.mineral_generation_hash != minerals.generation_hash
+    {
+        return None;
+    }
+    Some(crate::ui::wonders::Source {
+        doc: atlas,
+        minerals: &minerals.layer,
+        trade: &trade.snapshot,
+        revision: minerals.authoring_revision,
+        rules: &authoring.draft().world_rules,
+    })
+}
+
 /// A committed authoring session and the current in-memory display resources.
 pub struct TemplateApp {
     world_origin: PersistedWorldOrigin,
@@ -1118,6 +1159,10 @@ pub struct TemplateApp {
     about_attribution_copied: bool,
     ui_language: Option<crate::ui::i18n::UiLanguage>,
     city_plan_viewer: crate::ui::city_plan::CityPlanViewerState,
+    place_search: crate::ui::place_search::PlaceSearchState,
+    wonders: crate::ui::wonders::WonderWindow,
+    terrain_sculpt: TerrainSculptUiState,
+    published_terrain_edits: crate::world::natural::TerrainAuthorEdits,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
     build_observation: Option<BuildObservation>,
@@ -1136,7 +1181,7 @@ struct AppPersistenceWire<'a> {
     ui_language: Option<crate::ui::i18n::UiLanguage>,
 }
 
-const APP_AUTOSAVE_SCHEMA_VERSION: u16 = 2;
+const APP_AUTOSAVE_SCHEMA_VERSION: u16 = 3;
 
 /// Reads pre-session autosaves once; these fields never become editable runtime state.
 #[derive(serde::Deserialize, Default)]
@@ -1240,6 +1285,8 @@ impl<'de> serde::Deserialize<'de> for TemplateApp {
                     geologic_spec: wire.geologic_spec.unwrap_or(defaults.geologic_spec),
                     human_mode: defaults.human_mode,
                     mineral_catalog: defaults.mineral_catalog,
+                    terrain_edits: defaults.terrain_edits,
+                    world_rules: defaults.world_rules,
                 }
             }
             _ => {
@@ -1304,6 +1351,10 @@ impl Default for TemplateApp {
             about_attribution_copied: false,
             ui_language: None,
             city_plan_viewer: crate::ui::city_plan::CityPlanViewerState::new(),
+            place_search: crate::ui::place_search::PlaceSearchState::default(),
+            wonders: crate::ui::wonders::WonderWindow::default(),
+            terrain_sculpt: TerrainSculptUiState::default(),
+            published_terrain_edits: crate::world::natural::TerrainAuthorEdits::default(),
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
             build_observation: None,
@@ -1326,7 +1377,7 @@ impl TemplateApp {
     /// Returns the runtime graph family for the current pipeline.
     pub fn runtime_graph(&self) -> AppRuntimeGraph {
         match self.authoring.draft().world_pipeline {
-            WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
+            WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
             WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
             WorldPipeline::LegacyFoundation => AppRuntimeGraph::SphericalNaturalFoundation,
         }
@@ -1448,7 +1499,7 @@ impl TemplateApp {
         run_spherical_world_build(
             SphericalWorldBuildRequest {
                 root_seed: RootSeed::new(inputs.world_seed),
-                target: SphericalWorldBuildTarget::CivAtlas {
+                target: SphericalWorldBuildTarget::SekaiAtlas {
                     terrain: inputs
                         .atlas_request()
                         .map_err(|e| SphericalPresentationError::Atlas(e.to_string()))?,
@@ -1475,7 +1526,7 @@ impl TemplateApp {
     ) -> Result<(), AppRuntimeError> {
         let requested_state = self.spherical_canvas_state.field_state().clone();
         let candidate = match self.authoring.draft().world_pipeline {
-            WorldPipeline::CivAtlas => self.build_atlas_candidate_sync()?,
+            WorldPipeline::SekaiAtlas => self.build_atlas_candidate_sync()?,
             WorldPipeline::Formation => {
                 let surface = self.formation_profile_surface()?;
                 build_spherical_formation_candidate_for_view(
@@ -1560,12 +1611,13 @@ impl TemplateApp {
             *current = Some(published);
         });
         self.active_runtime_graph = Some(match self.authoring.draft().world_pipeline {
-            WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
+            WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
             WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
             WorldPipeline::LegacyFoundation => AppRuntimeGraph::SphericalNaturalFoundation,
         });
         self.active_runtime_stage_ids = stage_ids;
         self.world_origin = PersistedWorldOrigin::SphericalV1;
+        self.published_terrain_edits = self.authoring.draft().terrain_edits.clone();
         Ok(())
     }
 
@@ -2258,6 +2310,8 @@ impl TemplateApp {
                 geologic_spec,
                 mineral_catalog: _,
                 human_mode,
+                terrain_edits: _,
+                world_rules: _,
             } = inputs;
             let root_seed = RootSeed::new(world_seed);
             let mut stage_cache = stage_cache;
@@ -2267,7 +2321,7 @@ impl TemplateApp {
                     .as_ref()
                     .map(|o| o.span(BuildPhase::InputAndSurface, Some(1)));
                 let target = match pipeline {
-                    WorldPipeline::CivAtlas => SphericalWorldBuildTarget::CivAtlas {
+                    WorldPipeline::SekaiAtlas => SphericalWorldBuildTarget::SekaiAtlas {
                         terrain: atlas_request.map_err(|e| e.to_string())?,
                         human_mode,
                     },
@@ -2347,7 +2401,8 @@ impl TemplateApp {
                 None
             } else {
                 result.as_ref().ok().and_then(|candidate| {
-                    if let SphericalWorldFieldDocument::CivAtlas(document) = candidate.document() {
+                    if let SphericalWorldFieldDocument::SekaiAtlas(document) = candidate.document()
+                    {
                         let published_rivers = document.snapshot().rivers();
                         let detail = Arc::new(amplified_mesh::AmplifiedDetailContext {
                             evaluator: atlas_detail::DetailEvaluator::atlas(
@@ -2439,7 +2494,7 @@ impl TemplateApp {
                     })
                 })
             };
-            if pipeline == WorldPipeline::CivAtlas && result.is_ok() && amplified.is_none() {
+            if pipeline == WorldPipeline::SekaiAtlas && result.is_ok() && amplified.is_none() {
                 result = Err("Atlas final display preparation failed or was cancelled; the previous world remains published".into());
             }
             drop(amplified_timing);
@@ -2722,6 +2777,21 @@ impl TemplateApp {
         }
     }
 
+    // Both desktop history commands and the WASM controls operate on the full recipe.
+    // Only a changed build identity invalidates pending terrain work.
+    fn navigate_history(&mut self, apply: fn(&mut AuthoringSession) -> bool) {
+        self.input_edit = None;
+        self.author_input_error = None;
+        let before = self.authoring.capture_build_stamp();
+        if apply(&mut self.authoring) {
+            self.wonders.reset_editor();
+            if self.authoring.capture_build_stamp() != before {
+                self.cancel_world_build();
+            }
+            self.sync_mineral_layer();
+        }
+    }
+
     /// Revokes publication authority immediately; the worker exits cooperatively.
     fn cancel_world_build(&mut self) {
         if let (Some(observation), Some(pending)) = (&mut self.build_observation, &self.world_build)
@@ -2898,7 +2968,7 @@ impl TemplateApp {
             stage_cache: completion.stage_cache,
             amplified: completion.amplified,
             graph: match self.authoring.draft().world_pipeline {
-                WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
+                WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
                 WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
                 WorldPipeline::LegacyFoundation => AppRuntimeGraph::SphericalNaturalFoundation,
             },
@@ -2956,6 +3026,7 @@ impl TemplateApp {
         self.active_runtime_stage_ids = prepared.stage_ids;
         self.world_origin = PersistedWorldOrigin::SphericalV1;
         self.authoring.mark_published(prepared.token);
+        self.published_terrain_edits = self.authoring.draft().terrain_edits.clone();
         self.sync_mineral_layer();
         Ok(())
     }
@@ -3008,8 +3079,18 @@ impl TemplateApp {
         };
 
         let rev = self.authoring.revision();
-        let published_matches = self.published_minerals.as_ref().is_some_and(|published| {
-            published.terrain_fingerprint == terrain_fp && published.authoring_revision == rev
+        let published_matches = self.published_minerals.as_mut().is_some_and(|published| {
+            if published.terrain_fingerprint != terrain_fp {
+                return false;
+            }
+            // A rules-only transaction can reuse the committed catalog and all its buffers.
+            if published.authoring_revision != rev {
+                if published.layer.catalog() != &self.authoring.draft().mineral_catalog {
+                    return false;
+                }
+                published.authoring_revision = rev;
+            }
+            true
         });
         if !published_matches {
             let catalog = self.authoring.draft().mineral_catalog.clone();
@@ -3276,7 +3357,7 @@ impl TemplateApp {
         render_state: &RenderState,
     ) -> Result<(), AppRuntimeError> {
         let candidate = match self.authoring.draft().world_pipeline {
-            WorldPipeline::CivAtlas => self.build_atlas_candidate_sync()?,
+            WorldPipeline::SekaiAtlas => self.build_atlas_candidate_sync()?,
             WorldPipeline::Formation => {
                 let surface = self.formation_profile_surface()?;
                 self.spherical_presentation.read_resource(|current| {
@@ -3358,11 +3439,12 @@ impl TemplateApp {
         self.spherical_canvas_state
             .replace_field_state(reconciled_state);
         self.active_runtime_graph = Some(match self.authoring.draft().world_pipeline {
-            WorldPipeline::CivAtlas => AppRuntimeGraph::CivAtlas,
+            WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
             WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
             WorldPipeline::LegacyFoundation => AppRuntimeGraph::SphericalNaturalFoundation,
         });
         self.active_runtime_stage_ids = stage_ids;
+        self.published_terrain_edits = self.authoring.draft().terrain_edits.clone();
         Ok(())
     }
 
@@ -3536,13 +3618,21 @@ impl TemplateApp {
                                 presentation,
                             );
                             let mineral_layer = self.active_mineral_layer_arc();
-                            panel_outcome = show_spherical_hover_panel(
+                            let trade_layer = self.active_resource_trade_arc();
+                            let active_city_plan =
+                                presentation.document().atlas().and_then(|doc| {
+                                    self.city_plan_viewer
+                                        .active_settlement(doc.snapshot().fingerprint())
+                                });
+                            panel_outcome = show_spherical_hover_panel_with_context(
                                 ui,
                                 presentation,
                                 &self.spherical_canvas_state,
                                 hover_pick.as_ref(),
                                 mineral_layer.as_deref(),
                                 self.mineral_view.category_filter,
+                                trade_layer.as_deref(),
+                                active_city_plan,
                             );
                         }
                     });
@@ -3558,6 +3648,14 @@ impl TemplateApp {
                     .apply(SphericalCanvasAction::SetInspectorFollowHover(next));
                 ctx.request_repaint();
             }
+            if let Some(sid) = panel_outcome.select_settlement {
+                self.select_and_pin_settlement(sid);
+                ctx.request_repaint();
+            }
+            if let Some(sid) = panel_outcome.open_city_plan {
+                self.open_city_plan_for_settlement(sid);
+                ctx.request_repaint();
+            }
         }
 
         egui::CentralPanel::default()
@@ -3565,20 +3663,35 @@ impl TemplateApp {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                 let mineral_layer = self.active_mineral_layer_arc();
+                let is_atlas_pipeline =
+                    self.authoring.draft().world_pipeline == WorldPipeline::SekaiAtlas;
+                if !is_atlas_pipeline && self.terrain_sculpt.active {
+                    self.terrain_sculpt.active = false;
+                    self.terrain_sculpt.cancel_active_stroke();
+                }
+                let sculpt_ctx = TerrainSculptContext {
+                    draft_edits: &self.authoring.draft().terrain_edits,
+                    published_edits: &self.published_terrain_edits,
+                    can_undo: self.authoring.can_undo(),
+                    can_redo: self.authoring.can_redo(),
+                    build_in_progress: self.world_build.is_some(),
+                };
                 let canvas_state = &mut self.spherical_canvas_state;
                 let mineral_view = &mut self.mineral_view;
+                let terrain_sculpt = &mut self.terrain_sculpt;
                 let output = self.spherical_presentation.read_resource(|current| {
                     current.as_ref().map(|presentation| {
-                        interact_spherical_canvas_with_minerals(
+                        interact_spherical_canvas_with_sculpt(
                             ui,
                             presentation,
                             canvas_state,
                             mineral_layer.as_deref(),
                             Some(mineral_view),
+                            is_atlas_pipeline.then_some((terrain_sculpt, sculpt_ctx)),
                         )
                     })
                 });
-                let Some(output) = output else {
+                let Some(mut output) = output else {
                     ui.centered_and_justified(|ui| {
                         crate::ui::theme::tinted_card(ui, |ui| {
                             ui.label(
@@ -3590,6 +3703,7 @@ impl TemplateApp {
                     });
                     return;
                 };
+                let mut sculpt_outcome = output.take_sculpt_outcome();
                 let rect = output.response().rect;
                 self.build_canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
                 for action in output.into_actions() {
@@ -3617,7 +3731,7 @@ impl TemplateApp {
                         if let Some(layer) = mineral_layer.as_deref() {
                             if let (Some(atlas_doc), Some(trade)) = (
                                 presentation.document().atlas(),
-                                self.active_resource_trade_arc().as_deref(),
+                                self.resource_trade.as_ref().map(|c| c.snapshot.as_ref()),
                             ) {
                                 paint_resource_trade_overlay(
                                     ui,
@@ -3645,6 +3759,23 @@ impl TemplateApp {
                             rect,
                         );
                         paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
+                        if let Some(src) = presentation.document().atlas().and_then(|doc| {
+                            wonder_source(
+                                doc,
+                                self.published_minerals.as_ref(),
+                                self.resource_trade.as_ref(),
+                                self.preview_minerals.is_some(),
+                                &self.authoring,
+                            )
+                        }) {
+                            self.wonders.paint(
+                                ui,
+                                &self.spherical_canvas_state,
+                                rect,
+                                src,
+                                !self.terrain_sculpt.active,
+                            );
+                        }
                         paint_spherical_canvas_legend(
                             ui,
                             presentation,
@@ -3652,13 +3783,44 @@ impl TemplateApp {
                             rect,
                         );
                         paint_spherical_attribution_badge(ui, &self.spherical_canvas_state, rect);
-                        placed_labels
+                        (placed_labels, presentation.document().atlas().is_some())
                     })
                 });
                 let queued = painted.is_some();
-                if let Some(placed_labels) = painted {
+                if let Some((placed_labels, has_atlas)) = painted {
                     self.spherical_canvas_state.set_placed_labels(placed_labels);
+                    if is_atlas_pipeline && has_atlas {
+                        let overlay_outcome = paint_terrain_sculpt_overlay(
+                            ui,
+                            &self.spherical_canvas_state,
+                            rect,
+                            &mut self.terrain_sculpt,
+                            TerrainSculptContext {
+                                draft_edits: &self.authoring.draft().terrain_edits,
+                                published_edits: &self.published_terrain_edits,
+                                can_undo: self.authoring.can_undo(),
+                                can_redo: self.authoring.can_redo(),
+                                build_in_progress: self.world_build.is_some(),
+                            },
+                        );
+                        sculpt_outcome.merge(overlay_outcome);
+                    }
                 }
+                if is_atlas_pipeline {
+                    let mask_win_outcome = show_imported_mask_window(
+                        ctx,
+                        &mut self.terrain_sculpt,
+                        TerrainSculptContext {
+                            draft_edits: &self.authoring.draft().terrain_edits,
+                            published_edits: &self.published_terrain_edits,
+                            can_undo: self.authoring.can_undo(),
+                            can_redo: self.authoring.can_redo(),
+                            build_in_progress: self.world_build.is_some(),
+                        },
+                    );
+                    sculpt_outcome.merge(mask_win_outcome);
+                }
+                self.handle_terrain_sculpt_outcome(ctx, sculpt_outcome);
                 if queued
                     && self.build_observation.as_ref().is_some_and(|o| {
                         let metrics = o.metrics.lock().expect("timing lock");
@@ -3697,6 +3859,195 @@ impl TemplateApp {
                 }
                 self.paint_site_footprint(ui, rect);
             });
+    }
+
+    fn handle_terrain_sculpt_outcome(
+        &mut self,
+        ctx: &egui::Context,
+        outcome: TerrainSculptOutcome,
+    ) {
+        if outcome.pick_import_mask {
+            self.terrain_sculpt.cancel_active_stroke();
+            #[cfg(not(target_arch = "wasm32"))]
+            match native_io::pick_open_terrain_image_path() {
+                native_io::NativeDialogOutcome::Picked(path) => {
+                    match terrain_mask_import::import_terrain_mask_from_path(&path) {
+                        Ok(loaded) => {
+                            let mut next = self.authoring.draft().clone();
+                            let w = loaded.mask.width;
+                            let h = loaded.mask.height;
+                            let kb = loaded.encoded_bytes as f64 / 1024.0;
+                            next.terrain_edits.imported_mask = Some(loaded.mask);
+                            match self.authoring.commit("导入地形轮廓图".to_owned(), next) {
+                                Ok(_) => {
+                                    self.input_edit = None;
+                                    self.spherical_runtime_error = None;
+                                    self.terrain_sculpt.clear_transient_mask_edit();
+                                    self.terrain_sculpt.mask_panel_open = true;
+                                    self.terrain_sculpt.mask_status_message = Some((
+                                        false,
+                                        if crate::ui::i18n::is_english() {
+                                            format!(
+                                                "Imported {}×{} → {}×{} ({:.1} KiB embedded)",
+                                                loaded.source_size[0],
+                                                loaded.source_size[1],
+                                                w,
+                                                h,
+                                                kb
+                                            )
+                                        } else {
+                                            format!(
+                                                "已导入 {}×{} → {}×{}（已内嵌 {:.1} KiB）",
+                                                loaded.source_size[0],
+                                                loaded.source_size[1],
+                                                w,
+                                                h,
+                                                kb
+                                            )
+                                        },
+                                    ));
+                                    self.cancel_world_build();
+                                    ctx.request_repaint();
+                                }
+                                Err(error) => {
+                                    self.terrain_sculpt.mask_panel_open = true;
+                                    self.terrain_sculpt.mask_status_message =
+                                        Some((true, error.to_string()));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.terrain_sculpt.mask_panel_open = true;
+                            self.terrain_sculpt.mask_status_message = Some((true, err.to_string()));
+                        }
+                    }
+                }
+                native_io::NativeDialogOutcome::Cancelled => {}
+                native_io::NativeDialogOutcome::Unavailable => {
+                    self.terrain_sculpt.mask_panel_open = true;
+                    self.terrain_sculpt.mask_status_message = Some((
+                        true,
+                        crate::ui::i18n::tr(
+                            "当前环境无原生文件选择对话框",
+                            "Native file picker is unavailable on this host",
+                        )
+                        .to_owned(),
+                    ));
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.terrain_sculpt.mask_panel_open = true;
+                self.terrain_sculpt.mask_status_message = Some((
+                    true,
+                    crate::ui::i18n::tr(
+                        "外部轮廓/高度图文件导入仅限桌面版",
+                        "External image import is available in the desktop edition",
+                    )
+                    .to_owned(),
+                ));
+            }
+        }
+        if let Some(mask) = outcome.update_mask {
+            let mut next = self.authoring.draft().clone();
+            next.terrain_edits.imported_mask = Some(mask);
+            match self.authoring.commit("调整导入地形图参数".to_owned(), next) {
+                Ok(true) => {
+                    self.input_edit = None;
+                    self.spherical_runtime_error = None;
+                    self.cancel_world_build();
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.terrain_sculpt.mask_status_message = Some((true, error.to_string()));
+                }
+            }
+        }
+        if outcome.clear_mask && self.authoring.draft().terrain_edits.imported_mask.is_some() {
+            self.terrain_sculpt.clear_transient_mask_edit();
+            self.terrain_sculpt.mask_panel_open = false;
+            self.terrain_sculpt.mask_status_message = None;
+            let mut next = self.authoring.draft().clone();
+            next.terrain_edits.imported_mask = None;
+            if let Ok(true) = self.authoring.commit("移除导入地形图".to_owned(), next) {
+                self.input_edit = None;
+                self.spherical_runtime_error = None;
+                self.cancel_world_build();
+                ctx.request_repaint();
+            }
+        }
+        if let Some(stroke) = outcome.commit_stroke {
+            let mut next = self.authoring.draft().clone();
+            next.terrain_edits.strokes.push(stroke);
+            match self.authoring.commit("地形塑形笔刷".to_owned(), next) {
+                Ok(true) => {
+                    self.input_edit = None;
+                    self.spherical_runtime_error = None;
+                    self.cancel_world_build();
+                    ctx.request_repaint();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.spherical_runtime_error = Some(error.to_string());
+                }
+            }
+        }
+        if outcome.undo {
+            self.terrain_sculpt.cancel_active_stroke();
+            self.terrain_sculpt.clear_transient_mask_edit();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.dispatch_project_action(project_ui::ProjectAction::Undo, ctx);
+            #[cfg(target_arch = "wasm32")]
+            self.navigate_history(AuthoringSession::undo);
+            ctx.request_repaint();
+        }
+        if outcome.redo {
+            self.terrain_sculpt.cancel_active_stroke();
+            self.terrain_sculpt.clear_transient_mask_edit();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.dispatch_project_action(project_ui::ProjectAction::Redo, ctx);
+            #[cfg(target_arch = "wasm32")]
+            self.navigate_history(AuthoringSession::redo);
+            ctx.request_repaint();
+        }
+        if outcome.clear_all && !self.authoring.draft().terrain_edits.is_empty() {
+            self.terrain_sculpt.cancel_active_stroke();
+            self.terrain_sculpt.clear_transient_mask_edit();
+            self.terrain_sculpt.mask_panel_open = false;
+            self.terrain_sculpt.mask_status_message = None;
+            let mut next = self.authoring.draft().clone();
+            next.terrain_edits.imported_mask = None;
+            next.terrain_edits.strokes.clear();
+            if let Ok(true) = self.authoring.commit("清空地形塑形".to_owned(), next) {
+                self.input_edit = None;
+                self.spherical_runtime_error = None;
+                self.cancel_world_build();
+                ctx.request_repaint();
+            }
+        }
+        if outcome.discard_unapplied
+            && self.authoring.draft().terrain_edits != self.published_terrain_edits
+        {
+            self.terrain_sculpt.cancel_active_stroke();
+            self.terrain_sculpt.clear_transient_mask_edit();
+            let mut next = self.authoring.draft().clone();
+            next.terrain_edits = self.published_terrain_edits.clone();
+            if let Ok(true) = self.authoring.commit("放弃未应用塑形草稿".to_owned(), next)
+            {
+                self.input_edit = None;
+                self.spherical_runtime_error = None;
+                self.cancel_world_build();
+                ctx.request_repaint();
+            }
+        }
+        if outcome.apply_and_rebuild {
+            self.terrain_sculpt.cancel_active_stroke();
+            self.terrain_sculpt.clear_transient_mask_edit();
+            self.spherical_runtime_error = None;
+            self.request_spherical_world_build();
+            ctx.request_repaint();
+        }
     }
 
     /// Outlines the site-climatology footprint over the canvas: the sampled
@@ -3858,6 +4209,14 @@ impl eframe::App for TemplateApp {
             .as_ref()
             .is_some_and(|engine| engine.sent_serial != engine.answered_serial);
 
+        let toggle_place_search = !ctx.wants_keyboard_input()
+            && ctx.input(|input| {
+                input.modifiers.command && !input.modifiers.alt && input.key_pressed(egui::Key::K)
+            });
+        if toggle_place_search && has_published_world {
+            self.place_search.toggle();
+        }
+
         let mut spherical_actions = Vec::new();
         let show_world_tab = self.show_left_panel && self.sidebar_tab == StudioSidebarTab::World;
 
@@ -3890,6 +4249,23 @@ impl eframe::App for TemplateApp {
                         if !self.show_about_window {
                             self.about_attribution_copied = false;
                         }
+                    }
+                    if self.spherical_presentation.read_resource(|current| {
+                        current
+                            .as_ref()
+                            .is_some_and(|p| p.document().atlas().is_some())
+                    }) {
+                        if crate::ui::theme::soft_pill(
+                            ui,
+                            self.wonders.open,
+                            crate::ui::i18n::tr("奇观志", "Wonders"),
+                            crate::ui::theme::DomainAccent::Climate,
+                        )
+                        .clicked()
+                        {
+                            self.wonders.open = !self.wonders.open;
+                        }
+                        crate::ui::wonders::map_toggle(ui, &mut self.wonders.show_on_map);
                     }
                     if !show_world_tab && self.world_build.is_some() {
                         ui.separator();
@@ -3950,6 +4326,21 @@ impl eframe::App for TemplateApp {
                             }
                         });
                         ui.separator();
+                        if has_published_world
+                            && crate::ui::theme::soft_pill(
+                                ui,
+                                self.place_search.is_open(),
+                                crate::ui::i18n::tr("搜索地名", "Search"),
+                                crate::ui::theme::DomainAccent::Warn,
+                            )
+                            .on_hover_text(crate::ui::i18n::tr(
+                                "搜索城市、政权、文化、山河与海域并快速定位（Ctrl+K）",
+                                "Search cities, states, cultures, rivers, ranges & seas (Ctrl+K)",
+                            ))
+                            .clicked()
+                        {
+                            self.place_search.toggle();
+                        }
                         if has_published_world
                             && crate::ui::theme::soft_pill(
                                 ui,
@@ -4072,7 +4463,7 @@ impl eframe::App for TemplateApp {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(match self.active_runtime_graph {
-                                        Some(AppRuntimeGraph::CivAtlas) => crate::ui::i18n::tr(
+                                        Some(AppRuntimeGraph::SekaiAtlas) => crate::ui::i18n::tr(
                                             crate::ui::field::localization::ATLAS_SUMMARY_LABEL,
                                             "Sekai World · Terrain / Climate / Hydrology / Civilization",
                                         ),
@@ -4219,7 +4610,7 @@ impl eframe::App for TemplateApp {
                                                     "根种子",
                                                 );
                                                 let seed_max = if editing.world_pipeline
-                                                    == WorldPipeline::CivAtlas
+                                                    == WorldPipeline::SekaiAtlas
                                                 {
                                                     u64::from(u32::MAX)
                                                 } else {
@@ -4264,7 +4655,7 @@ impl eframe::App for TemplateApp {
                                                     );
                                             });
                                             ui.add_space(6.0);
-                                            if editing.world_pipeline == WorldPipeline::CivAtlas {
+                                            if editing.world_pipeline == WorldPipeline::SekaiAtlas {
                                                 author_input_focused |=
                                                     atlas_display::show_author_controls(
                                                         ui,
@@ -4603,7 +4994,7 @@ impl eframe::App for TemplateApp {
 
                                     if new_seed {
                                         editing.world_seed = if editing.world_pipeline
-                                            == WorldPipeline::CivAtlas
+                                            == WorldPipeline::SekaiAtlas
                                         {
                                             u64::from(rand::random::<u32>())
                                         } else {
@@ -4616,7 +5007,7 @@ impl eframe::App for TemplateApp {
                                     let mut mineral_any_focused = false;
                                     let mut mineral_any_dragged = false;
                                     let mut mineral_escape = false;
-                                    if editing.world_pipeline == WorldPipeline::CivAtlas {
+                                    if editing.world_pipeline == WorldPipeline::SekaiAtlas {
                                         ui.add_space(6.0);
                                         let mineral_layer = self.active_mineral_layer_arc();
                                         let mineral_outcome =
@@ -4753,20 +5144,36 @@ impl eframe::App for TemplateApp {
                                     let active_minerals = self.active_mineral_layer_arc();
                                     let active_trade = self.active_resource_trade_arc();
                                     let mineral_composite = self.mineral_composite_active();
+                                    let mut inspector_outcome = SphericalInspectorOutcome::default();
                                     self.spherical_presentation.read_resource(|current| {
                                         let Some(presentation) = current.as_ref() else {
                                             crate::ui::theme::tinted_card(ui, |ui| {
-                                                ui.label("请先生成世界，然后在地图或球体上点击任意区域。");
+                                                ui.label(crate::ui::i18n::tr(
+                                                    "请先生成世界，然后在地图或球体上点击任意区域。",
+                                                    "Generate a world first, then click any point on the map or globe.",
+                                                ));
                                             });
                                             return;
                                         };
+                                        let active_city_plan = presentation
+                                            .document()
+                                            .atlas()
+                                            .and_then(|doc| {
+                                                self.city_plan_viewer
+                                                    .active_settlement(doc.snapshot().fingerprint())
+                                            });
                                         match self.spherical_inspector_cache.model(
                                             presentation,
                                             self.spherical_canvas_state.field_state(),
                                             self.spherical_canvas_state.view_mode(),
                                         ) {
                                             Ok(model) => {
-                                                show_spherical_inspector(ui, model);
+                                                inspector_outcome =
+                                                    show_spherical_inspector_interactive(
+                                                        ui,
+                                                        model,
+                                                        active_city_plan,
+                                                    );
                                                 if let (
                                                     Some(atlas_doc),
                                                     Some(minerals),
@@ -4785,44 +5192,6 @@ impl eframe::App for TemplateApp {
                                                         minerals,
                                                         trade,
                                                     );
-                                                }
-                                                if let (
-                                                    Some(crate::view::SelectedSurfaceEntity::Settlement(sid)),
-                                                    Some(atlas_doc),
-                                                ) = (model.entity(), presentation.document().atlas())
-                                                {
-                                                    let active = self.city_plan_viewer.is_showing(
-                                                        atlas_doc.snapshot().fingerprint(),
-                                                        sid,
-                                                    );
-                                                    ui.add_space(6.0);
-                                                    if crate::ui::theme::soft_pill(
-                                                        ui,
-                                                        active,
-                                                        "查看局部城图（M6 地形适配）",
-                                                        crate::ui::theme::DomainAccent::Terrain,
-                                                    )
-                                                    .on_hover_text(
-                                                        "基于真值层 T 岸线、河道、入境干道与高程按需生成局部 2D 地形适配城图",
-                                                    )
-                                                    .clicked()
-                                                    {
-                                                        let anchor_override = atlas_doc
-                                                            .human_geometry()
-                                                            .settlements()
-                                                            .iter()
-                                                            .find(|s| s.id == sid)
-                                                            .map(|s| s.direction);
-                                                        self.city_plan_viewer.open_for_settlement(
-                                                            atlas_doc.snapshot(),
-                                                            atlas_doc.habitat(),
-                                                            atlas_doc.civilization(),
-                                                            atlas_doc.settlement_routes(),
-                                                            atlas_doc.toponymy(),
-                                                            sid,
-                                                            anchor_override,
-                                                        );
-                                                    }
                                                 }
                                                 if let Some(pick) = derived_pick(
                                                     &self.spherical_canvas_state,
@@ -4879,6 +5248,14 @@ impl eframe::App for TemplateApp {
                                                 .selected_entity(),
                                         );
                                     });
+                                    if let Some(sid) = inspector_outcome.select_settlement {
+                                        self.select_and_pin_settlement(sid);
+                                        ctx.request_repaint();
+                                    }
+                                    if let Some(sid) = inspector_outcome.open_city_plan {
+                                        self.open_city_plan_for_settlement(sid);
+                                        ctx.request_repaint();
+                                    }
                                 }
                             }
                         });
@@ -4915,6 +5292,7 @@ impl eframe::App for TemplateApp {
         self.try_start_pending_rebuild();
 
         self.show_about_dialog(ctx, &mut spherical_actions);
+        self.show_place_dialogs(ctx, &mut spherical_actions);
         self.show_city_plan_dialog(ctx);
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
@@ -5091,6 +5469,136 @@ impl TemplateApp {
         if !open {
             self.show_about_window = false;
             self.about_attribution_copied = false;
+        }
+    }
+
+    fn open_city_plan_for_settlement(&mut self, sid: crate::world::human::SettlementId) {
+        self.spherical_presentation.read_resource(|current| {
+            let Some(atlas_doc) = current.as_ref().and_then(|pres| pres.document().atlas()) else {
+                return;
+            };
+            let anchor_override = atlas_doc
+                .human_geometry()
+                .settlements()
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.direction);
+            self.city_plan_viewer.open_for_settlement(
+                atlas_doc.snapshot(),
+                atlas_doc.habitat(),
+                atlas_doc.civilization(),
+                atlas_doc.settlement_routes(),
+                atlas_doc.toponymy(),
+                sid,
+                anchor_override,
+            );
+        });
+    }
+
+    fn select_and_pin_settlement(&mut self, sid: crate::world::human::SettlementId) {
+        let target = self.spherical_presentation.read_resource(|current| {
+            let pres = current.as_ref()?;
+            let atlas_doc = pres.document().atlas()?;
+            let settlement = atlas_doc.settlement_routes().settlement(sid)?;
+            let dir = atlas_doc
+                .human_geometry()
+                .settlements()
+                .iter()
+                .find(|s| s.id == sid)
+                .map(|s| s.direction)
+                .or_else(|| {
+                    pres.document()
+                        .surface_for_ui()
+                        .cells()
+                        .get(settlement.cell.raw() as usize)
+                        .map(|c| c.centroid)
+                })?;
+            Some((settlement.cell, dir))
+        });
+        if let Some((cell, dir)) = target {
+            self.spherical_canvas_state
+                .set_pinned_probe(Some((cell, dir)));
+            self.apply_spherical_action(SphericalCanvasAction::SelectEntity(Some(
+                crate::view::SelectedSurfaceEntity::Settlement(sid),
+            )));
+            self.apply_spherical_action(SphericalCanvasAction::SetPickDirection(Some(dir)));
+            let canvas_size = self.build_canvas_size;
+            if canvas_size[0] > 0.0 && canvas_size[1] > 0.0 {
+                self.apply_spherical_action(SphericalCanvasAction::FocusDirection {
+                    direction: dir,
+                    canvas_size,
+                    min_zoom: 2.6,
+                });
+            }
+        }
+    }
+
+    fn show_place_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        // The dialog runs before the canvas. Publish current mineral edits before either read.
+        if self.wonders.open {
+            self.sync_mineral_layer();
+        }
+        let (output, search) = self.spherical_presentation.read_resource(|current| {
+            let doc = current.as_ref().map(|pres| pres.document());
+            let search = self.place_search.show_window(ctx, doc);
+            let atlas = doc.and_then(SphericalWorldFieldDocument::atlas);
+            let source = atlas.and_then(|doc| {
+                wonder_source(
+                    doc,
+                    self.published_minerals.as_ref(),
+                    self.resource_trade.as_ref(),
+                    self.preview_minerals.is_some(),
+                    &self.authoring,
+                )
+            });
+            (self.wonders.show(ctx, source), search)
+        });
+        if let Some(edit) = output.rule_edit {
+            let mut after = self.authoring.draft().clone();
+            after.world_rules = edit.rules;
+            match self.authoring.commit(edit.label, after) {
+                Ok(changed) => {
+                    if let Some(pending) = &mut self.input_edit {
+                        pending
+                            .world_rules
+                            .clone_from(&self.authoring.draft().world_rules);
+                    }
+                    self.wonders.committed(edit.focus_key, changed);
+                    ctx.request_repaint();
+                }
+                Err(err) => self.wonders.set_error(err.to_string()),
+            }
+        }
+        let jump = output.jump.or(search);
+        if let Some(target) = jump {
+            self.spherical_canvas_state
+                .set_pinned_probe(Some((target.cell, target.direction)));
+            let entity = target.settlement.map_or(
+                crate::view::SelectedSurfaceEntity::Cell(target.cell),
+                crate::view::SelectedSurfaceEntity::Settlement,
+            );
+            spherical_actions.push(SphericalCanvasAction::SelectEntity(Some(entity)));
+            spherical_actions.push(SphericalCanvasAction::SetPickDirection(Some(
+                target.direction,
+            )));
+            let canvas_size = self.build_canvas_size;
+            if canvas_size[0] > 0.0 && canvas_size[1] > 0.0 {
+                spherical_actions.push(SphericalCanvasAction::FocusDirection {
+                    direction: target.direction,
+                    canvas_size,
+                    min_zoom: target.focus_min_zoom,
+                });
+            }
+            if target.open_city_plan {
+                if let Some(sid) = target.settlement {
+                    self.open_city_plan_for_settlement(sid);
+                }
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -5377,6 +5885,7 @@ impl TemplateApp {
                 title: "SEKAI WORLD ATLAS".to_owned(),
                 subtitle,
                 show_graticule: state.show_graticule(),
+                show_hillshade: state.show_smooth_relief(),
                 show_rivers: state.show_rivers(),
                 show_borders: has_civ && state.show_borders(),
                 show_roads: state.show_roads(),
@@ -5654,7 +6163,7 @@ fn activity_label(activity: TectonicActivity) -> &'static str {
 fn legacy_pipeline_label(pipeline: WorldPipeline) -> Option<&'static str> {
     use crate::ui::field::localization as text;
     match pipeline {
-        WorldPipeline::CivAtlas => None,
+        WorldPipeline::SekaiAtlas => None,
         WorldPipeline::Formation => Some(text::FORMATION_SOURCE_LABEL),
         WorldPipeline::LegacyFoundation => Some(text::FOUNDATION_SOURCE_LABEL),
     }
@@ -5662,7 +6171,7 @@ fn legacy_pipeline_label(pipeline: WorldPipeline) -> Option<&'static str> {
 
 fn show_spherical_area_summary(ui: &mut egui::Ui, document: &SphericalWorldFieldDocument) {
     match document.area_summary() {
-        SphericalWorldAreaSummary::CivAtlas => {
+        SphericalWorldAreaSummary::SekaiAtlas => {
             if let Some(atlas) = document.atlas() {
                 atlas_display::show_summary(ui, atlas);
             }
@@ -5832,7 +6341,7 @@ fn procedural_coast_unsupported(
     profile: crate::world::natural::NaturalQualityProfile,
 ) -> bool {
     preset == WorldFormationPreset::ProceduralContinents
-        && pipeline != WorldPipeline::CivAtlas
+        && pipeline != WorldPipeline::SekaiAtlas
         && (pipeline != WorldPipeline::Formation || !profile.supports_procedural_coast())
 }
 
@@ -6870,6 +7379,23 @@ mod natural_app_tests {
         // A recipe serialized at the root is the legacy flat input layout.
         // Reuse its production fields to exercise every nested strict decoder in RON.
         let inputs = imported.authoring.draft().clone();
+        eframe::set_value(&mut storage, eframe::APP_KEY, &imported);
+        let current: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert_eq!(current.authoring.draft(), &inputs);
+        // Session autosaves before the rules field must also survive the RON migration.
+        eframe::set_value(&mut storage, "rules_fixture", &inputs.world_rules);
+        let rules = eframe::Storage::get_string(&storage, "rules_fixture").unwrap();
+        let session = eframe::Storage::get_string(&storage, eframe::APP_KEY).unwrap();
+        let legacy_session = session
+            .replace(
+                &format!("schema_version:{}", super::APP_AUTOSAVE_SCHEMA_VERSION),
+                "schema_version:2",
+            )
+            .replace(&format!(",world_rules:{rules}"), "");
+        assert!(!legacy_session.contains("world_rules:"));
+        eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy_session);
+        let migrated: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
+        assert_eq!(migrated.authoring.draft(), &inputs);
         eframe::set_value(&mut storage, eframe::APP_KEY, &inputs);
         // Historical flat RON predates atlas_shape, mineral_catalog, and human_mode. Remove all
         // newer fields through the same production serializer instead of duplicating old schemas.
@@ -6888,8 +7414,14 @@ mod natural_app_tests {
         assert_ne!(without_shape, current);
         let without_catalog = without_shape.replace(&format!(",mineral_catalog:{catalog}"), "");
         assert_ne!(without_catalog, without_shape);
-        let legacy = without_catalog.replace(&format!(",human_mode:{human_mode}"), "");
-        assert_ne!(legacy, without_catalog);
+        let without_mode = without_catalog.replace(&format!(",human_mode:{human_mode}"), "");
+        assert_ne!(without_mode, without_catalog);
+        let without_rules = without_mode.replace(&format!(",world_rules:{rules}"), "");
+        assert_ne!(without_rules, without_mode);
+        eframe::set_value(&mut storage, "edits_fixture", &inputs.terrain_edits);
+        let edits = eframe::Storage::get_string(&storage, "edits_fixture").unwrap();
+        let legacy = without_rules.replace(&format!(",terrain_edits:{edits}"), "");
+        assert_ne!(legacy, without_rules);
         eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
         let fully_imported: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!(fully_imported.authoring.draft(), &inputs);
@@ -8045,7 +8577,7 @@ mod natural_app_tests {
         let published = MemoryStageCache::with_max_entries(3).unwrap();
         let (_, receiver) = std::sync::mpsc::channel();
         let (working, pending) = prepare_pending_world_build(
-            WorldPipeline::CivAtlas,
+            WorldPipeline::SekaiAtlas,
             published,
             receiver,
             (authoring.begin_build(), BuildCancellation::new()),
@@ -8058,11 +8590,490 @@ mod natural_app_tests {
         assert_eq!(rolled_back.max_entries(), 3);
     }
 
+    // A minimal published fixture exercises actual window invalidation without needing
+    // viable transport links. The ignored Draft test covers the routes themselves.
+    #[test]
+    fn wonders_dialog_reuses_sites_for_presentation_edits() {
+        use crate::rules::{
+            WonderDefinition, WonderExtremum, WonderPlacementRule, WonderSurfaceDomain,
+            WorldSettingPreset,
+        };
+        let mut app = TemplateApp::default();
+        edit_inputs(&mut app, |inputs| {
+            inputs.world_pipeline = WorldPipeline::SekaiAtlas;
+            inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
+            inputs.atlas_shape.cells = *civ_atlas_terrain::TerrainShape::CELLS_RANGE.start();
+        });
+        let candidate = app.build_atlas_candidate_sync().unwrap();
+        let published =
+            PublishedSphericalPresentation::try_new_without_gpu_for_test(candidate).unwrap();
+        app.spherical_presentation
+            .with_resource(|p| *p = Some(published));
+        app.wonders.open = true;
+        let ctx = egui::Context::default();
+        let builds = |app: &mut TemplateApp| {
+            app.sync_mineral_layer();
+            let _ = ctx.run(Default::default(), |ctx| {
+                app.show_place_dialogs(ctx, &mut Vec::new())
+            });
+            app.wonders.atlas_build_count
+        };
+        let resolution = app
+            .authoring
+            .draft()
+            .world_rules
+            .validate_and_resolve()
+            .unwrap();
+        let mut data = resolution
+            .definitions()
+            .iter()
+            .find(|d| {
+                matches!(
+                    d.definition.placement(),
+                    WonderPlacementRule::TerrainExtremum { .. }
+                )
+            })
+            .unwrap()
+            .definition
+            .clone()
+            .into_data();
+        let save = |app: &mut TemplateApp, data| {
+            edit_inputs(app, |inputs| {
+                inputs
+                    .world_rules
+                    .upsert_custom_wonder(WonderDefinition::new(data).unwrap())
+                    .unwrap();
+            })
+        };
+        save(&mut app, data.clone());
+        assert_eq!(builds(&mut app), 1);
+        data.name_en.push_str(" II");
+        data.summary_zh = "简介".into();
+        save(&mut app, data.clone());
+        assert_eq!(builds(&mut app), 1);
+        data.placement = WonderPlacementRule::TerrainExtremum {
+            surface: WonderSurfaceDomain::Ocean,
+            extremum: WonderExtremum::HighestMeanBed,
+        };
+        save(&mut app, data);
+        assert_eq!(builds(&mut app), 2);
+        edit_inputs(&mut app, |inputs| {
+            inputs
+                .world_rules
+                .apply_preset(WorldSettingPreset::RealisticNoMagic)
+                .unwrap()
+        });
+        assert_eq!(builds(&mut app), 3);
+    }
+
+    // Exercise the actual dialog on a single published atlas. A graph fixture cannot
+    // catch a stale itinerary painted after switching back to a natural site.
+    #[test]
+    #[ignore = "offline UI smoke test with one complete Draft world"]
+    fn wonders_dialog_switches_corridors_gates_and_natural_sites() {
+        use egui::{Event, PointerButton, RawInput, Rect, Shape};
+        let mut app = TemplateApp::default();
+        edit_inputs(&mut app, |inputs| {
+            inputs.world_pipeline = WorldPipeline::SekaiAtlas;
+            inputs.world_seed = 42;
+            inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
+        });
+        let candidate = app.build_atlas_candidate_sync().expect("Draft atlas");
+        let published = PublishedSphericalPresentation::try_new_without_gpu_for_test(candidate)
+            .expect("published");
+        app.spherical_presentation
+            .with_resource(|p| *p = Some(published));
+        app.sync_mineral_layer();
+        app.wonders.open = true;
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let frame = |app: &mut TemplateApp, events| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 2000.0));
+            let mut canvas_clip = Rect::NOTHING;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.sync_mineral_layer();
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        canvas_clip = ui.clip_rect().intersect(screen);
+                        app.spherical_presentation.read_resource(|p| {
+                            let doc = p
+                                .as_ref()
+                                .expect("published")
+                                .document()
+                                .atlas()
+                                .expect("atlas");
+                            app.wonders.paint(
+                                ui,
+                                &app.spherical_canvas_state,
+                                screen,
+                                super::wonder_source(
+                                    doc,
+                                    app.published_minerals.as_ref(),
+                                    app.resource_trade.as_ref(),
+                                    app.preview_minerals.is_some(),
+                                    &app.authoring,
+                                )
+                                .unwrap(),
+                                true,
+                            );
+                        });
+                    });
+                    app.show_place_dialogs(ctx, &mut Vec::new());
+                },
+            );
+            let mut texts = Vec::new();
+            let mut pins = Vec::new();
+            let mut links = 0;
+            let mut segments = 0;
+            let route_color =
+                crate::ui::theme::DomainAccent::Ok.color(crate::ui::theme::palette_for_ctx(&ctx));
+            for shape in output.shapes {
+                match shape.shape {
+                    Shape::Text(t) if shape.clip_rect == canvas_clip => pins.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    Shape::Text(t) => texts.push((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    Shape::LineSegment { stroke, .. } if stroke.color == route_color => {
+                        segments += 1;
+                    }
+                    Shape::LineSegment { .. } if shape.clip_rect == canvas_clip => links += 1,
+                    _ => {}
+                }
+            }
+            (texts, segments, pins, links)
+        };
+        frame(&mut app, vec![]);
+        let click_at = |app: &mut TemplateApp, pos| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(app, vec![Event::PointerMoved(pos)]);
+            frame(app, vec![button(true)]);
+            frame(app, vec![button(false)]);
+            frame(app, vec![])
+        };
+        let position = |app: &mut TemplateApp, name: &str| {
+            let (texts, ..) = frame(app, vec![]);
+            texts
+                .iter()
+                .find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("missing {name} in {texts:?}"))
+                .1
+        };
+        let click = |app: &mut TemplateApp, name: &str| {
+            let pos = position(app, name);
+            click_at(app, pos)
+        };
+        let enter = |app: &mut TemplateApp, field: &str, value: &str| {
+            let mut pos = position(app, field);
+            if field.ends_with('*') || field == "英文名" {
+                pos.x += 90.;
+            }
+            click_at(app, pos);
+            frame(
+                app,
+                vec![
+                    Event::Key {
+                        key: egui::Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::COMMAND,
+                    },
+                    Event::Text(value.into()),
+                ],
+            );
+        };
+        let endpoints = |app: &mut TemplateApp| {
+            frame(app, vec![])
+                .0
+                .into_iter()
+                .filter_map(|(s, _)| (s.starts_with("A  ") || s.starts_with("B  ")).then_some(s))
+                .collect::<Vec<_>>()
+        };
+        let world = |app: &TemplateApp| {
+            app.spherical_presentation.read_resource(|p| {
+                let doc = p.as_ref().unwrap().document().atlas().unwrap();
+                (
+                    std::ptr::from_ref(doc.snapshot()),
+                    *doc.snapshot().fingerprint(),
+                    std::ptr::from_ref(doc.settlement_routes()),
+                    *doc.settlement_routes().fingerprint(),
+                )
+            })
+        };
+        let original = world(&app);
+        let terrain = app.authoring.terrain_recipe_id();
+        let trade = Arc::clone(&app.resource_trade.as_ref().unwrap().snapshot);
+        let minerals = app.active_mineral_layer_arc().unwrap();
+        let gate = "同源星门 · 以太晶石";
+        app.wonders.open = false;
+        let (_, _, pins, fantasy_links) = frame(&mut app, vec![]);
+        assert!(pins.iter().any(|(s, _)| s == "天穹之巅"));
+        let gate_pos = pins.iter().find(|(s, _)| s == gate).expect("gate label").1;
+        app.apply_spherical_action(SphericalCanvasAction::SetViewMode(
+            crate::view::SphericalViewMode::Globe,
+        ));
+        let (_, _, globe_pins, _) = frame(&mut app, vec![]);
+        assert!(!globe_pins.is_empty());
+        app.apply_spherical_action(SphericalCanvasAction::SetViewMode(
+            crate::view::SphericalViewMode::Map,
+        ));
+        app.wonders.show_on_map = false;
+        let (_, _, pins, links) = frame(&mut app, vec![]);
+        assert!(pins.is_empty() && links == 0);
+        app.wonders.show_on_map = true;
+        frame(&mut app, vec![]);
+        click_at(&mut app, gate_pos);
+        assert!(app.wonders.open);
+        let labels = frame(&mut app, vec![]).0;
+        assert!(labels
+            .iter()
+            .any(|(s, _)| s.starts_with("来源：同源星门包")));
+        assert!(!labels
+            .iter()
+            .any(|(s, _)| s.contains("sekai.builtin.wonders.") || s.contains("item_id")));
+        assert!(click(&mut app, "灯塔航线").1 > 0);
+        click(&mut app, "停运本段，寻找替代线路");
+        assert_eq!(click(&mut app, "天穹之巅").1, 0);
+        click(&mut app, gate);
+        let original_pair = endpoints(&mut app);
+        let enable = "接通全部星门";
+        let via = |app: &mut TemplateApp| {
+            frame(app, vec![])
+                .0
+                .iter()
+                .any(|(s, _)| s.contains("经过星门"))
+        };
+        click(&mut app, enable);
+        assert!(via(&mut app));
+        let before = app.authoring.draft().world_rules.clone();
+        click(&mut app, "规则包 (3/3)");
+        let duplicate = before
+            .export_rule_pack_json(before.packs.packs()[0].manifest().id())
+            .unwrap();
+        enter(&mut app, "粘贴规则包配置…", &duplicate);
+        click(&mut app, "导入规则包");
+        position(&mut app, "未应用修改");
+        assert_eq!(app.authoring.draft().world_rules, before);
+        click(&mut app, "关闭");
+        click(&mut app, "规则包 (3/3)");
+        assert!(via(&mut app));
+        let realistic = "写实（无魔法）";
+        let labels = click(&mut app, realistic).0;
+        app.wonders.open = false;
+        let (_, _, pins, real_links) = frame(&mut app, vec![]);
+        assert!(!pins.iter().any(|(s, _)| s.contains("星门")));
+        assert!(real_links < fantasy_links);
+        app.wonders.open = true;
+        assert_eq!(world(&app), original);
+        assert!(Arc::ptr_eq(
+            &trade,
+            &app.resource_trade.as_ref().unwrap().snapshot
+        ));
+        assert!(Arc::ptr_eq(
+            &minerals,
+            &app.active_mineral_layer_arc().unwrap()
+        ));
+        assert!(!labels
+            .iter()
+            .any(|(s, _)| s == gate || s == enable || s.contains("经过星门")));
+        assert!(app.authoring.undo());
+        assert!(frame(&mut app, vec![]).0.iter().any(|(s, _)| s == gate));
+        assert!(app.authoring.redo());
+        assert!(!frame(&mut app, vec![]).0.iter().any(|(s, _)| s == gate));
+        click(&mut app, "幻想世界观");
+        app.wonders.open = false;
+        let (_, _, pins, links) = frame(&mut app, vec![]);
+        assert!(pins.iter().any(|(s, _)| s == gate));
+        assert_eq!(links, fantasy_links);
+        app.wonders.open = true;
+        frame(&mut app, vec![]);
+        click(&mut app, gate);
+        assert_eq!(endpoints(&mut app), original_pair);
+        assert!(!via(&mut app));
+        click(&mut app, enable);
+        assert!(via(&mut app));
+
+        click(&mut app, "+ 新建奇观");
+        enter(&mut app, "奇观名称 *", "洞天阵门");
+        click(&mut app, "地形极值");
+        click(&mut app, "同矿双城");
+        click(&mut app, "指定矿种");
+        click(&mut app, "从当前目录选择");
+        click(&mut app, "铁矿");
+        click(&mut app, "保存奇观");
+        app.wonders.open = false;
+        let (_, _, pins, links) = frame(&mut app, vec![]);
+        assert!(pins.iter().any(|(s, _)| s == "洞天阵门"));
+        assert!(links > fantasy_links);
+        app.wonders.open = true;
+        frame(&mut app, vec![]);
+        position(&mut app, "洞天阵门");
+        let iron = endpoints(&mut app);
+        assert_eq!(iron.len(), 2);
+        assert!(!via(&mut app));
+        click(&mut app, enable);
+        assert!(via(&mut app));
+        let builds = app.wonders.atlas_build_count;
+        click(&mut app, "编辑");
+        click(&mut app, "高级选项（多语言与条目标识）");
+        enter(&mut app, "英文名", "Cavern Gate");
+        click(&mut app, "保存奇观");
+        assert_eq!(app.wonders.atlas_build_count, builds);
+        assert!(via(&mut app));
+        // Saving an unchanged draft after browsing another site must refocus the edited pair.
+        let revision = app.authoring.revision();
+        click(&mut app, "编辑");
+        click(&mut app, "天穹之巅");
+        click(&mut app, "保存奇观");
+        position(&mut app, "奇观未改动");
+        assert_eq!(app.authoring.revision(), revision);
+        assert_eq!(app.wonders.atlas_build_count, builds);
+        assert_eq!(iron, endpoints(&mut app));
+        for (i, label) in iron.iter().enumerate() {
+            click(&mut app, label);
+            let (cell, direction) = app.spherical_canvas_state.pinned_probe().unwrap();
+            let sid = app.spherical_presentation.read_resource(|p| {
+                let doc = p.as_ref().unwrap().document().atlas().unwrap();
+                let sid = doc
+                    .human_geometry()
+                    .settlements()
+                    .iter()
+                    .find(|s| s.cell == cell && s.direction == direction)
+                    .unwrap()
+                    .id;
+                assert!(label.ends_with(&doc.toponymy().settlement_name(sid).unwrap().zh));
+                sid
+            });
+            let pos = frame(&mut app, vec![])
+                .0
+                .iter()
+                .filter(|(s, _)| s == "城图")
+                .nth(i)
+                .unwrap()
+                .1;
+            click_at(&mut app, pos);
+            assert_eq!(
+                app.city_plan_viewer.active_settlement(&original.1),
+                Some(sid)
+            );
+        }
+        click(&mut app, "编辑");
+        enter(&mut app, "iron", "gold");
+        click(&mut app, "保存奇观");
+        let gold = endpoints(&mut app);
+        assert_eq!(gold.len(), 2);
+        assert_ne!(iron, gold);
+        assert!(!via(&mut app));
+        use super::project_file::{decode_project, encode_project, ProjectFile};
+        let saved =
+            encode_project(&ProjectFile::new(app.authoring.draft().clone()).unwrap()).unwrap();
+        click(&mut app, "编辑");
+        enter(&mut app, "gold", "void_jade");
+        let missing = |app: &mut TemplateApp| {
+            frame(app, vec![])
+                .0
+                .iter()
+                .any(|(s, _)| s.contains("不在当前矿物目录中") && s.contains("void_jade"))
+        };
+        assert!(missing(&mut app));
+        click(&mut app, "保存奇观");
+        assert!(missing(&mut app));
+        assert!(endpoints(&mut app).is_empty());
+        assert!(app.authoring.undo());
+        click(&mut app, "洞天阵门");
+        assert_eq!(gold, endpoints(&mut app));
+        assert!(app.authoring.redo());
+        assert!(missing(&mut app));
+        app.authoring
+            .reset_project(decode_project(&saved).unwrap().inputs, true)
+            .unwrap();
+        app.wonders = Default::default();
+        app.wonders.open = true;
+        click(&mut app, "洞天阵门");
+        assert_eq!(gold, endpoints(&mut app));
+        assert_eq!(app.authoring.terrain_recipe_id(), terrain);
+        assert_eq!(world(&app), original);
+        assert!(Arc::ptr_eq(
+            &trade,
+            &app.resource_trade.as_ref().unwrap().snapshot
+        ));
+        assert!(Arc::ptr_eq(
+            &minerals,
+            &app.active_mineral_layer_arc().unwrap()
+        ));
+        assert!(app.world_build.is_none());
+        // No-magic keeps author items. With their effect off, only base transport remains.
+        click(&mut app, realistic);
+        click(&mut app, "洞天阵门");
+        click(&mut app, "编辑");
+        click(&mut app, "启用零代价双向星门（瞬移）");
+        let labels = click(&mut app, "保存奇观").0;
+        assert!(!labels.iter().any(|(s, _)| s == enable));
+        assert!(labels.iter().any(|(s, _)| s.starts_with("原路网")));
+        assert_eq!(gold, endpoints(&mut app));
+        click(&mut app, "灯塔航线");
+        click(&mut app, "复制编辑");
+        click(&mut app, "允许停运试算");
+        let labels = click(&mut app, "保存奇观").0;
+        assert!(labels.iter().any(|(s, _)| s.starts_with("原路网")));
+        assert!(!labels.iter().any(|(s, _)| s == "停运本段，寻找替代线路"));
+        click(&mut app, "编辑");
+        app.wonders.set_error("stale error".into());
+        app.wonders.open = false;
+        frame(&mut app, vec![]);
+        app.wonders.open = true;
+        let labels = frame(&mut app, vec![]).0;
+        assert!(!labels
+            .iter()
+            .any(|(s, _)| s == "保存奇观" || s == "stale error"));
+        click(&mut app, "洞天阵门");
+        let builds = app.wonders.atlas_build_count;
+        let rename = |inputs: &mut super::AuthorInputs| {
+            inputs
+                .mineral_catalog
+                .species
+                .iter_mut()
+                .find(|s| s.id == "gold")
+                .unwrap()
+                .name = "金矿改名".into();
+        };
+        edit_inputs(&mut app, rename);
+        position(&mut app, "金矿改名");
+        assert_eq!(app.wonders.atlas_build_count, builds);
+        edit_inputs(&mut app, |inputs| {
+            inputs
+                .mineral_catalog
+                .species
+                .iter_mut()
+                .find(|s| s.id == "gold")
+                .unwrap()
+                .enabled = false;
+        });
+        assert!(frame(&mut app, vec![])
+            .0
+            .iter()
+            .any(|(s, _)| s.contains("矿种已停用") && s.contains("金矿改名")));
+    }
+
     #[test]
     fn mineral_cosmetic_edits_survive_stage_cache_and_redraws_share_snapshot_arc() {
         let mut app = TemplateApp::default();
         edit_inputs(&mut app, |inputs| {
-            inputs.world_pipeline = WorldPipeline::CivAtlas;
+            inputs.world_pipeline = WorldPipeline::SekaiAtlas;
             inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
             inputs.atlas_shape.cells = *civ_atlas_terrain::TerrainShape::CELLS_RANGE.start();
         });
@@ -8143,6 +9154,17 @@ mod natural_app_tests {
             committed_a.catalog().species[0].category,
             crate::world::natural::MineralCategory::Fantasy
         );
+        // A new project can reuse the same terrain and revision with different gate ores.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.authoring.mark_saved(app.authoring.capture_save());
+            app.dispatch_project_action(
+                super::project_ui::ProjectAction::New,
+                &egui::Context::default(),
+            );
+            assert!(app.active_mineral_layer_arc().is_none());
+            assert!(app.active_resource_trade_arc().is_none());
+        }
     }
 
     #[test]
@@ -9646,7 +10668,7 @@ mod natural_app_tests {
                         .show(ctx, |ui| {
                             app.spherical_presentation.read_resource(|current| {
                                 let presentation = current.as_ref().unwrap();
-                                super::show_spherical_hover_panel(
+                                crate::ui::spherical::show_spherical_hover_panel(
                                     ui,
                                     presentation,
                                     &app.spherical_canvas_state,

@@ -7,6 +7,7 @@ pub const UPSTREAM_PACKAGE_VERSION: &str = "1.5.0";
 pub const UPSTREAM_GENERATOR_VERSION: u32 = 57;
 
 mod creeks;
+mod edits;
 mod erosion;
 mod estuary;
 mod fine;
@@ -31,9 +32,18 @@ mod inland_sea;
 mod params;
 mod tectonics;
 mod util;
-pub use params::{TerrainParams, TerrainShape};
+pub use edits::{
+    BrushFalloff, ImportedMaskMode, ImportedTerrainMask, TerrainAuthorEdits, TerrainBrushOp,
+    TerrainBrushStroke, TerrainEditStage, BRUSH_RADIUS_RAD_RANGE, BRUSH_STRENGTH_RANGE,
+    FLATTEN_TARGET_ELEVATION_M_RANGE, IMPORTED_MASK_HEIGHT_RANGE,
+    IMPORTED_MASK_HEIGHT_SCALE_M_RANGE, IMPORTED_MASK_LON_OFFSET_DEG_RANGE,
+    IMPORTED_MASK_THRESHOLD_RANGE, IMPORTED_MASK_WIDTH_RANGE, MAX_AUTHORED_LAND_FRACTION,
+    MAX_IMPORTED_MASK_B64_BYTES, MAX_POINTS_PER_STROKE, MAX_TERRAIN_EDIT_STROKES,
+    MAX_TOTAL_STROKE_POINTS, MIN_AUTHORED_LAND_FRACTION,
+};
+pub use params::{LandmassStyle, TerrainParams, TerrainShape};
 mod terrain;
-pub use terrain::{generate_terrain, Terrain};
+pub use terrain::{generate_terrain, generate_terrain_with_edits, Terrain};
 #[cfg(test)]
 #[allow(dead_code)]
 mod terrain_reference {
@@ -65,6 +75,21 @@ pub enum TerrainError {
     InvalidOutput {
         /// Name of the invalid field.
         field: &'static str,
+    },
+    /// Authored terrain edits pushed realized land fraction outside the supported physical domain.
+    #[error(
+        "authored land fraction {:.1}% is outside the supported range {:.0}%..={:.0}%",
+        land_fraction * 100.0,
+        min_fraction * 100.0,
+        max_fraction * 100.0
+    )]
+    AuthoredLandFractionOutOfBounds {
+        /// Realized land fraction after applying authored terrain edits.
+        land_fraction: f64,
+        /// Minimum physically supported land fraction.
+        min_fraction: f64,
+        /// Maximum physically supported land fraction.
+        max_fraction: f64,
     },
 }
 #[cfg(test)]

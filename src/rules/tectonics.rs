@@ -269,6 +269,7 @@ impl TectonicRuleResolver {
                     }
                     CapabilityContribution::GeologicModel(_)
                     | CapabilityContribution::ClimateModel(_)
+                    | CapabilityContribution::WonderDefinition(_)
                     | CapabilityContribution::HydroErosionModel(_) => {}
                     CapabilityContribution::TectonicConstraint(constraint) => {
                         constraints.push(SourcedConstraint {

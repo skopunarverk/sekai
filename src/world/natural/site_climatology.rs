@@ -145,8 +145,8 @@ impl SiteRegion {
 pub enum SiteTerrainSource {
     /// Sekai formation product.
     Formation,
-    /// Fixed-scale Civ Atlas terrain with current Sekai climate.
-    CivAtlas,
+    /// Fixed-scale Sekai Atlas terrain with current Sekai climate.
+    SekaiAtlas,
 }
 
 /// Identity of the published world the export was sampled from.

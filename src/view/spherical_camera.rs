@@ -212,6 +212,45 @@ impl MapCamera {
         true
     }
 
+    /// Centers `projection` on `point` and zooms to at least `min_zoom`, keeping
+    /// the target directly at screen center (`ndc = [0, 0]`).
+    ///
+    /// Returns `false` if `point`, `canvas_size`, or `min_zoom` is non-finite or invalid.
+    pub fn focus_projection_point(
+        &mut self,
+        projection: SphericalProjection,
+        point: ProjectionPoint,
+        canvas_size: [f64; 2],
+        min_zoom: f64,
+    ) -> bool {
+        if !point.x().is_finite()
+            || !point.y().is_finite()
+            || !min_zoom.is_finite()
+            || min_zoom <= 0.0
+        {
+            return false;
+        }
+        let Some(transform) = MapScreenTransform::new(projection, *self, canvas_size) else {
+            return false;
+        };
+        let state = self.state_mut(projection.kind());
+        let next_zoom = state
+            .zoom
+            .max(min_zoom)
+            .clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let bound = Self::MAX_ABS_PAN * next_zoom.max(1.0);
+        let pan_x = (-0.5 * (point.x() - transform.center[0]) * transform.fit[0] * next_zoom)
+            .clamp(-bound, bound);
+        let pan_y = (-0.5 * (point.y() - transform.center[1]) * transform.fit[1] * next_zoom)
+            .clamp(-bound, bound);
+        if !pan_x.is_finite() || !pan_y.is_finite() {
+            return false;
+        }
+        state.zoom = next_zoom;
+        state.pan = [pan_x, pan_y];
+        true
+    }
+
     /// Resets only `projection`, preserving the other map camera.
     pub fn reset(&mut self, projection: SphericalProjectionKind) {
         *self.state_mut(projection) = MapCameraState::default();
@@ -459,6 +498,48 @@ impl GlobeCamera {
             return false;
         }
         self.orthographic_scale = scale.clamp(Self::MIN_SCALE, Self::MAX_SCALE);
+        true
+    }
+
+    /// Rotates the globe so `direction` faces the viewer (`+Z`) with world north oriented
+    /// upward, and ensures orthographic scale is at least `min_scale`.
+    ///
+    /// Returns `false` if `min_scale` is non-finite or non-positive.
+    pub fn focus_direction(&mut self, direction: UnitVector3, min_scale: f64) -> bool {
+        if !min_scale.is_finite() || min_scale <= 0.0 {
+            return false;
+        }
+        let target = direction.components();
+        let Some(q_front) = Quaternion::shortest_rotation(target, [0.0, 0.0, 1.0]) else {
+            return false;
+        };
+        let north_world = if target[2].abs() < 0.999 {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let north_cam = q_front.rotate(north_world);
+        let oriented = if let Some(up_xy) = normalize([north_cam[0], north_cam[1], 0.0]) {
+            let roll_angle = up_xy[0].atan2(up_xy[1]);
+            let (sin_half, cos_half) = (roll_angle * 0.5).sin_cos();
+            let q_roll = Quaternion {
+                x: 0.0,
+                y: 0.0,
+                z: sin_half,
+                w: cos_half,
+            };
+            q_roll.multiply(q_front).normalized()
+        } else {
+            Some(q_front)
+        };
+        let Some(next) = oriented else {
+            return false;
+        };
+        self.orientation = next;
+        self.orthographic_scale = self
+            .orthographic_scale
+            .max(min_scale)
+            .clamp(Self::MIN_SCALE, Self::MAX_SCALE);
         true
     }
 
@@ -787,5 +868,55 @@ mod point_projection_tests {
         assert!(cam
             .project_visible_point_to_screen([0.0, 0.0, 1.0], [0.0, 600.0])
             .is_none());
+    }
+
+    #[test]
+    fn focus_projection_point_and_globe_direction_center_target() {
+        let canvas = [960.0, 600.0];
+        let dir = UnitVector3::new(0.35, -0.78, 0.52).expect("valid unit direction");
+
+        for kind in [
+            SphericalProjectionKind::EqualEarth,
+            SphericalProjectionKind::Equirectangular,
+        ] {
+            let proj = SphericalProjection::new(kind, 0.0).expect("valid projection");
+            let pt = proj.forward(dir).expect("forward projection");
+            let mut map_cam = MapCamera::default();
+            assert!(map_cam.focus_projection_point(proj, pt, canvas, 3.0));
+            assert!(map_cam.zoom(kind) >= 3.0);
+            let transform = MapScreenTransform::new(proj, map_cam, canvas).expect("transform");
+            let [sx, sy] = transform.to_screen(pt);
+            assert!(
+                (sx - canvas[0] * 0.5).abs() < 1e-6 && (sy - canvas[1] * 0.5).abs() < 1e-6,
+                "{kind:?} focused point missed canvas center: got ({sx}, {sy})"
+            );
+        }
+
+        for raw_dir in [
+            [1.0, 0.0, 0.0],
+            [-0.4, 0.7, 0.55],
+            [0.2, -0.3, -0.93],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ] {
+            let target = UnitVector3::new(raw_dir[0], raw_dir[1], raw_dir[2]).expect("unit target");
+            let mut globe_cam = GlobeCamera::default();
+            assert!(globe_cam.focus_direction(target, 2.2));
+            assert!((globe_cam.orthographic_scale() - 2.2).abs() < 1e-9);
+            let [sx, sy] = globe_cam
+                .project_visible_point_to_screen(target.components(), canvas)
+                .expect("focused target must be front-facing");
+            assert!(
+                (sx - canvas[0] * 0.5).abs() < 1e-6 && (sy - canvas[1] * 0.5).abs() < 1e-6,
+                "globe focus missed canvas center for {raw_dir:?}: got ({sx}, {sy})"
+            );
+            if target.components()[2].abs() < 0.99 {
+                let north_cam = globe_cam.orientation.rotate([0.0, 0.0, 1.0]);
+                assert!(
+                    north_cam[0].abs() < 1e-6 && north_cam[1] > 0.0,
+                    "world north must point screen-up for {raw_dir:?}, got {north_cam:?}"
+                );
+            }
+        }
     }
 }

@@ -144,7 +144,7 @@ fn source(world: &SphericalWorldFieldDocument) -> SiteClimatologySource {
         climate_profile: climate.profile(),
         quality_profile: climate.checkpoint().quality_profile(),
         terrain_source: if world.atlas().is_some() {
-            crate::world::natural::SiteTerrainSource::CivAtlas
+            crate::world::natural::SiteTerrainSource::SekaiAtlas
         } else {
             crate::world::natural::SiteTerrainSource::Formation
         },
@@ -258,7 +258,7 @@ impl SiteClimatologyPanel {
                     );
                     return;
                 };
-                self.show_region_controls(ui, selection);
+                self.show_region_controls(ui, world, selection);
                 ui.add_space(4.0);
                 self.show_recommendations(ui, world);
                 let Some(region_inputs) = self.region_inputs() else {
@@ -292,6 +292,7 @@ impl SiteClimatologyPanel {
     fn show_region_controls(
         &mut self,
         ui: &mut egui::Ui,
+        world: &SphericalWorldFieldDocument,
         selection: Option<SelectedSurfaceEntity>,
     ) {
         egui::Grid::new("site_region")
@@ -352,6 +353,10 @@ impl SiteClimatologyPanel {
             });
         let selected_cell = match selection {
             Some(SelectedSurfaceEntity::Cell(cell)) => Some(cell),
+            Some(SelectedSurfaceEntity::Settlement(sid)) => world
+                .atlas()
+                .and_then(|doc| doc.settlement_routes().settlement(sid))
+                .map(|s| s.cell),
             _ => None,
         };
         ui.add_space(4.0);

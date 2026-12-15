@@ -6,7 +6,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::{
-    authoring::AuthorInputs,
+    authoring::{AuthorInputs, LANDMASS_STYLE_FORMAT_VERSION, WORLD_RULES_FORMAT_VERSION},
     pipeline::{WorldPipeline, PRODUCT_RECIPE_GENERATOR_VERSION},
     spherical_presentation::{
         build_spherical_external_artifacts, formation_authored_models, formation_implicit_models,
@@ -23,13 +23,14 @@ use crate::{
 };
 
 const PROJECT_MAGIC: &str = "sekai.recipe";
-/// Current project transport schema; the reader also verifies historical V1/V2/V3 checksums.
-pub(super) const PROJECT_FORMAT_VERSION: u16 = 4;
-// The full legacy graph and upgrade-source identities, all inputs/preferences and 8 KiB
-// of notes measured 13,755 bytes. Four times its next power of two leaves headroom.
+/// Current project transport schema; the reader also verifies historical V1–V6 checksums.
+pub(super) const PROJECT_FORMAT_VERSION: u16 = LANDMASS_STYLE_FORMAT_VERSION as u16;
+// Parameter-only V1–V4 recipes measured 13,755 bytes; V5 recipes may additionally embed a
+// compressed `<= 512 × 256` grayscale imported terrain mask (`<= 192 KiB` Base64) plus up to
+// 256 geodesic strokes and notes. 256 KiB leaves headroom while keeping parser memory bounded.
 // This is a file-parser resource budget, not a scientific or generation threshold.
 /// Maximum UTF-8 project file size accepted by the codec.
-pub(super) const MAX_PROJECT_FILE_BYTES: usize = 65_536;
+pub(super) const MAX_PROJECT_FILE_BYTES: usize = 262_144;
 
 /// Canvas preferences and the application's independent loading-motion preference.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -193,7 +194,7 @@ pub(super) fn current_generator_identity(
 ) -> Result<GeneratorIdentity, ProjectFileError> {
     inputs.validate().map_err(input_error)?;
     let graph = match inputs.world_pipeline {
-        WorldPipeline::CivAtlas => crate::generators::human::civ_atlas_world_graph(),
+        WorldPipeline::SekaiAtlas => crate::generators::human::sekai_atlas_world_graph(),
         WorldPipeline::Formation => causal_natural_formation_graph(),
         WorldPipeline::LegacyFoundation => spherical_natural_foundation_graph(),
     }
@@ -207,7 +208,7 @@ pub(super) fn current_generator_identity(
             version: stage.version(),
         })
         .collect();
-    if inputs.world_pipeline == WorldPipeline::CivAtlas {
+    if inputs.world_pipeline == WorldPipeline::SekaiAtlas {
         let mineral_graph =
             crate::generators::natural::atlas_minerals_graph().map_err(input_error)?;
         stages.extend(
@@ -223,8 +224,15 @@ pub(super) fn current_generator_identity(
     }
     let mut fixed_input_hashes = BTreeMap::new();
     let profile_plan = match inputs.world_pipeline {
-        WorldPipeline::CivAtlas => {
+        WorldPipeline::SekaiAtlas => {
             let request = inputs.atlas_request().map_err(input_error)?;
+            fixed_input_hashes.insert(
+                "atlas.wonder-rules-schema".into(),
+                serialized_hash(&(
+                    crate::rules::atlas_content_capability_registry().map_err(input_error)?,
+                    crate::rules::WONDER_RULE_RESOLUTION_SCHEMA_V1,
+                ))?,
+            );
             fixed_input_hashes.insert(
                 "atlas.current-models".into(),
                 serialized_hash(&(request.climate, request.hydrology, request.quality))?,
@@ -319,7 +327,7 @@ pub(super) fn current_generator_identity(
         stages,
         profile_plan,
         fixed_input_hashes,
-        atlas_source: (inputs.world_pipeline == WorldPipeline::CivAtlas)
+        atlas_source: (inputs.world_pipeline == WorldPipeline::SekaiAtlas)
             .then(|| Box::new(AtlasSourceIdentity::current())),
         float_platform_canary: float_platform_canary(),
     })
@@ -404,22 +412,91 @@ struct ChecksumPayload<'a> {
     upgraded_from: &'a Option<GeneratorIdentity>,
 }
 
+// Keep the historical input encoding identical for both spellings of the Atlas pipeline.
+fn checksum_inputs(file: &ProjectFile) -> Result<Vec<u8>, ProjectFileError> {
+    match file.format_version {
+        1 => file.inputs.legacy_canonical_bytes(),
+        2 => file.inputs.canonical_bytes_v2(),
+        3 => file.inputs.canonical_bytes_v3(),
+        4 => file.inputs.canonical_bytes_v4(),
+        5 => file.inputs.canonical_bytes_v5(),
+        6 => file.inputs.canonical_bytes_v6(),
+        _ => file.inputs.canonical_bytes(),
+    }
+    .map_err(input_error)
+}
+
 fn checksum(file: &ProjectFile) -> Result<[u8; 32], ProjectFileError> {
     serialized_hash(&ChecksumPayload {
         magic: PROJECT_MAGIC,
         format_version: file.format_version,
-        // T1 supplies the canonical field order, finite validation and negative-zero policy.
-        inputs: match file.format_version {
-            1 => file.inputs.legacy_canonical_bytes(),
-            2 => file.inputs.canonical_bytes_v2(),
-            3 => file.inputs.canonical_bytes_v3(),
-            _ => file.inputs.canonical_bytes(),
-        }
-        .map_err(input_error)?,
+        inputs: checksum_inputs(file)?,
         generator: &file.generator,
         view: &file.view,
         extensions: &file.extensions,
         upgraded_from: &file.upgraded_from,
+    })
+}
+
+#[derive(Serialize)]
+struct LegacyGeneratorIdentity<'a> {
+    pipeline: &'static str,
+    product_recipe_version: u32,
+    stages: &'a [GeneratorStage],
+    profile_plan: &'a Option<GeneratorProfilePlan>,
+    fixed_input_hashes: &'a BTreeMap<String, [u8; 32]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    atlas_source: &'a Option<Box<AtlasSourceIdentity>>,
+    float_platform_canary: [u8; 32],
+}
+
+impl<'a> LegacyGeneratorIdentity<'a> {
+    fn from_current(id: &'a GeneratorIdentity, legacy_pipeline: bool) -> Self {
+        let pipeline = match id.pipeline {
+            WorldPipeline::SekaiAtlas if legacy_pipeline => "CivAtlas",
+            WorldPipeline::SekaiAtlas => "SekaiAtlas",
+            WorldPipeline::Formation => "Formation",
+            WorldPipeline::LegacyFoundation => "LegacyFoundation",
+        };
+        Self {
+            pipeline,
+            product_recipe_version: id.product_recipe_version,
+            stages: &id.stages,
+            profile_plan: &id.profile_plan,
+            fixed_input_hashes: &id.fixed_input_hashes,
+            atlas_source: &id.atlas_source,
+            float_platform_canary: id.float_platform_canary,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct LegacyChecksumPayload<'a> {
+    magic: &'static str,
+    format_version: u16,
+    inputs: Vec<u8>,
+    generator: LegacyGeneratorIdentity<'a>,
+    view: &'a ProjectView,
+    extensions: &'a BTreeMap<String, Value>,
+    upgraded_from: Option<LegacyGeneratorIdentity<'a>>,
+}
+
+fn legacy_civ_atlas_checksum(
+    file: &ProjectFile,
+    generator_is_legacy: bool,
+    upgraded_is_legacy: bool,
+) -> Result<[u8; 32], ProjectFileError> {
+    serialized_hash(&LegacyChecksumPayload {
+        magic: PROJECT_MAGIC,
+        format_version: file.format_version,
+        inputs: checksum_inputs(file)?,
+        generator: LegacyGeneratorIdentity::from_current(&file.generator, generator_is_legacy),
+        view: &file.view,
+        extensions: &file.extensions,
+        upgraded_from: file
+            .upgraded_from
+            .as_ref()
+            .map(|id| LegacyGeneratorIdentity::from_current(id, upgraded_is_legacy)),
     })
 }
 
@@ -430,7 +507,7 @@ fn validate_file(file: &ProjectFile) -> Result<(), ProjectFileError> {
             file.format_version
         )));
     }
-    if file.format_version == 1 && file.inputs.world_pipeline == WorldPipeline::CivAtlas {
+    if file.format_version == 1 && file.inputs.world_pipeline == WorldPipeline::SekaiAtlas {
         return Err(ProjectFileError::UnsupportedSchema(
             "Atlas requires recipe V2".into(),
         ));
@@ -440,6 +517,25 @@ fn validate_file(file: &ProjectFile) -> Result<(), ProjectFileError> {
     {
         return Err(ProjectFileError::UnsupportedSchema(
             "V1 has no authored Atlas controls".into(),
+        ));
+    }
+    if file.format_version < u16::from(LANDMASS_STYLE_FORMAT_VERSION)
+        && !file.inputs.atlas_shape.landmass_style.is_default()
+    {
+        return Err(ProjectFileError::UnsupportedSchema(
+            "landmass_style requires recipe V7".into(),
+        ));
+    }
+    if file.format_version < u16::from(WORLD_RULES_FORMAT_VERSION)
+        && file.inputs.world_rules != Default::default()
+    {
+        return Err(ProjectFileError::UnsupportedSchema(
+            "world_rules requires recipe V6".into(),
+        ));
+    }
+    if file.format_version < 5 && !file.inputs.terrain_edits.is_empty() {
+        return Err(ProjectFileError::UnsupportedSchema(
+            "terrain_edits requires recipe V5".into(),
         ));
     }
     file.inputs.validate().map_err(input_error)?;
@@ -581,6 +677,26 @@ pub(super) fn decode_project(bytes: &[u8]) -> Result<ProjectFile, ProjectFileErr
             "V4 recipe requires human_mode".into(),
         ));
     }
+    if format_ver.is_some_and(|v| v >= 5)
+        && object
+            .get("inputs")
+            .and_then(Value::as_object)
+            .is_some_and(|inputs| !inputs.contains_key("terrain_edits"))
+    {
+        return Err(ProjectFileError::Format(
+            "V5 recipe requires terrain_edits".into(),
+        ));
+    }
+    if format_ver.is_some_and(|v| v >= u64::from(WORLD_RULES_FORMAT_VERSION))
+        && object
+            .get("inputs")
+            .and_then(Value::as_object)
+            .is_none_or(|inputs| !inputs.contains_key("world_rules"))
+    {
+        return Err(ProjectFileError::Format(
+            "V6 recipe requires world_rules".into(),
+        ));
+    }
     // Serde normally allows absent Option fields. V1 deliberately requires them explicitly.
     for required in [
         "upgraded_from",
@@ -596,6 +712,16 @@ pub(super) fn decode_project(bytes: &[u8]) -> Result<ProjectFile, ProjectFileErr
             )));
         }
     }
+    let generator_used_legacy_name = object
+        .get("generator")
+        .and_then(|g| g.get("pipeline"))
+        .and_then(Value::as_str)
+        == Some("CivAtlas");
+    let upgraded_used_legacy_name = object
+        .get("upgraded_from")
+        .and_then(|g| g.get("pipeline"))
+        .and_then(Value::as_str)
+        == Some("CivAtlas");
     drop(strict);
     let wire: ProjectWire = serde_json::from_slice(bytes).map_err(parse_error)?;
     let file = ProjectFile {
@@ -607,7 +733,12 @@ pub(super) fn decode_project(bytes: &[u8]) -> Result<ProjectFile, ProjectFileErr
         upgraded_from: wire.upgraded_from,
     };
     validate_file(&file)?;
-    if checksum(&file)? != wire.checksum {
+    let expected_checksum = if generator_used_legacy_name || upgraded_used_legacy_name {
+        legacy_civ_atlas_checksum(&file, generator_used_legacy_name, upgraded_used_legacy_name)?
+    } else {
+        checksum(&file)?
+    };
+    if expected_checksum != wire.checksum {
         return Err(ProjectFileError::Checksum);
     }
     Ok(file)
@@ -736,7 +867,7 @@ mod tests {
     #[test]
     fn atlas_v1_identity_correction_requires_an_upgrade_without_changing_inputs() {
         use crate::engine::Stage;
-        let mut old = project(WorldPipeline::CivAtlas);
+        let mut old = project(WorldPipeline::SekaiAtlas);
         let source = old.generator.atlas_source.as_mut().unwrap();
         source.upstream_generator_version = 7;
         source.terrain_model_version = 1;
@@ -763,7 +894,7 @@ mod tests {
 
     #[test]
     fn atlas_recipe_records_source_versions_and_legacy_v1_keeps_its_source() {
-        let atlas = project(WorldPipeline::CivAtlas);
+        let atlas = project(WorldPipeline::SekaiAtlas);
         let decoded = decode_project(&encode_project(&atlas).unwrap()).unwrap();
         assert_eq!(decoded, atlas);
         assert_eq!(
@@ -1334,21 +1465,21 @@ mod tests {
     }
 
     #[test]
-    fn adding_human_habitat_stage_upgrades_old_civ_atlas_recipes_without_touching_formation() {
-        let mut old_civ_atlas = project(WorldPipeline::CivAtlas);
-        old_civ_atlas
+    fn adding_human_habitat_stage_upgrades_old_sekai_atlas_recipes_without_touching_formation() {
+        let mut old_atlas = project(WorldPipeline::SekaiAtlas);
+        old_atlas
             .generator
             .stages
             .retain(|stage| stage.namespace != "sekai.human");
-        let current_civ_atlas = current_generator_identity(&old_civ_atlas.inputs).unwrap();
-        let compat = compare_generator(&old_civ_atlas.generator, &current_civ_atlas);
+        let current_atlas = current_generator_identity(&old_atlas.inputs).unwrap();
+        let compat = compare_generator(&old_atlas.generator, &current_atlas);
         assert!(
             matches!(
                 &compat,
                 Compatibility::UpgradeRequired(reasons)
                     if reasons.iter().any(|reason| reason == "stage namespace/id/version")
             ),
-            "old CivAtlas recipe without HabitatStage must require stage upgrade, got {compat:?}"
+            "old SekaiAtlas recipe without HabitatStage must require stage upgrade, got {compat:?}"
         );
 
         let formation = project(WorldPipeline::Formation);
@@ -1356,21 +1487,153 @@ mod tests {
         assert_eq!(
             compare_generator(&formation.generator, &current_formation),
             Compatibility::Exact,
-            "Formation recipes must stay Exact when CivAtlas adds human stages"
+            "Formation recipes must stay Exact when SekaiAtlas adds human stages"
         );
     }
 
     #[test]
-    fn v4_checksum_is_unconditional_and_v2_v3_projects_remain_decodable() {
-        // V4 project with default mineral catalog & human_mode round-trips cleanly.
-        let mut default_file = project(WorldPipeline::CivAtlas);
-        assert_eq!(default_file.format_version, 4);
-        let default_bytes = encode_project(&default_file).unwrap();
-        let decoded_default = decode_project(&default_bytes).unwrap();
-        assert_eq!(decoded_default.inputs, default_file.inputs);
+    fn v5_defaults_rules_then_requires_an_explicit_epoch_upgrade() {
+        let mut file = project(WorldPipeline::SekaiAtlas);
+        let current = file.generator.clone();
+        file.format_version = 5;
+        file.generator.product_recipe_version = 2;
+        assert!(file
+            .generator
+            .fixed_input_hashes
+            .remove("atlas.wonder-rules-schema")
+            .is_some());
+        let legacy = mutate_json(&file, |wire| {
+            wire["inputs"]
+                .as_object_mut()
+                .unwrap()
+                .remove("world_rules");
+        });
+        let decoded = decode_project(&legacy).unwrap();
+        assert_eq!(decoded.inputs.world_rules, Default::default());
+        assert!(matches!(
+            compare_generator(&decoded.generator, &current),
+            Compatibility::UpgradeRequired(_)
+        ));
+        let upgraded = upgrade_copy(&decoded, current);
+        assert_eq!(upgraded.format_version, PROJECT_FORMAT_VERSION);
+        assert_eq!(
+            decode_project(&encode_project(&upgraded).unwrap()).unwrap(),
+            upgraded
+        );
+        file.inputs
+            .world_rules
+            .apply_preset(crate::rules::WorldSettingPreset::RealisticNoMagic)
+            .unwrap();
+        assert!(matches!(
+            encode_project(&file),
+            Err(ProjectFileError::UnsupportedSchema(_))
+        ));
+    }
 
-        // GeneratorIdentity for CivAtlas includes natural, metallogenic, minerals, and M1-M4 human stages.
-        let stage_ids: Vec<&str> = decoded_default
+    #[test]
+    fn v6_embeds_custom_definitions_and_protects_both_pack_and_switches() {
+        let mut file = project(WorldPipeline::SekaiAtlas);
+        let rules = &mut file.inputs.world_rules;
+        let mut data = rules.validate_and_resolve().unwrap().definitions()[0]
+            .definition
+            .clone()
+            .into_data();
+        data.name_zh = "洞天阵门".into();
+        data.placement = crate::rules::WonderPlacementRule::TwinResourceCities {
+            selector: crate::rules::WonderResourceSelector::SpeciesId("iron".into()),
+        };
+        data.effect = crate::rules::WonderEffect::InstantPortal;
+        let key = rules
+            .upsert_custom_wonder(crate::rules::WonderDefinition::new(data).unwrap())
+            .unwrap();
+        let mut file = ProjectFile::new(file.inputs).unwrap();
+        let reordered = mutate_json(&file, |wire| {
+            let packs = wire["inputs"]["world_rules"]["packs"]["packs"]
+                .as_array_mut()
+                .unwrap();
+            packs.reverse();
+            for pack in packs {
+                pack["contributions"].as_array_mut().unwrap().reverse();
+            }
+        });
+        let decoded = decode_project(&reordered).unwrap();
+        assert_eq!(decoded, file);
+        assert_eq!(
+            compare_generator(
+                &decoded.generator,
+                &current_generator_identity(&decoded.inputs).unwrap()
+            ),
+            Compatibility::Exact
+        );
+        let original = file.inputs.world_rules.validate_and_resolve().unwrap();
+        let restored = decoded.inputs.world_rules.validate_and_resolve().unwrap();
+        assert_eq!(original.selection_digest(), restored.selection_digest());
+        assert_eq!(original.display_digest(), restored.display_digest());
+        file.inputs
+            .world_rules
+            .set_item_enabled(&key, false)
+            .unwrap();
+        assert_eq!(
+            decode_project(&encode_project(&file).unwrap()).unwrap(),
+            file
+        );
+        let missing = mutate_json(&file, |wire| {
+            wire["inputs"]
+                .as_object_mut()
+                .unwrap()
+                .remove("world_rules");
+        });
+        assert!(matches!(
+            decode_project(&missing),
+            Err(ProjectFileError::Format(_))
+        ));
+        let changed = mutate_json(&file, |wire| {
+            wire["inputs"]["world_rules"]["disabled_items"] = serde_json::json!([])
+        });
+        assert!(matches!(
+            decode_project(&changed),
+            Err(ProjectFileError::Checksum)
+        ));
+        let altered = mutate_json(&file, |wire| {
+            let packs = wire["inputs"]["world_rules"]["packs"]["packs"]
+                .as_array_mut()
+                .unwrap();
+            let custom = packs
+                .iter_mut()
+                .find(|p| p["manifest"]["id"] == key.pack_id.as_str())
+                .unwrap();
+            custom["contributions"][0]["WonderDefinition"]["name_zh"] = "modified".into();
+        });
+        assert!(matches!(
+            decode_project(&altered),
+            Err(ProjectFileError::Input(_))
+        ));
+    }
+
+    #[test]
+    fn v5_checksum_includes_terrain_edits_and_v2_v3_v4_projects_remain_decodable() {
+        // V5 project with terrain brush edits round-trips cleanly.
+        let mut sculpted_file = project(WorldPipeline::SekaiAtlas);
+        sculpted_file.format_version = 5;
+        sculpted_file
+            .inputs
+            .terrain_edits
+            .strokes
+            .push(civ_atlas_terrain::TerrainBrushStroke {
+                op: civ_atlas_terrain::TerrainBrushOp::RaiseLand,
+                stage: civ_atlas_terrain::TerrainEditStage::PreErosion,
+                path: vec![[1.0, 0.0, 0.0]],
+                radius_rad: 0.12,
+                strength: 0.75,
+                target_elevation_m: None,
+                falloff: civ_atlas_terrain::BrushFalloff::WendlandC2,
+            });
+        let sculpted_bytes = encode_project(&sculpted_file).unwrap();
+        let decoded_sculpted = decode_project(&sculpted_bytes).unwrap();
+        assert_eq!(decoded_sculpted.inputs, sculpted_file.inputs);
+
+        // GeneratorIdentity for SekaiAtlas includes natural, metallogenic, minerals, and M1-M4 human stages.
+        let stage_ids: Vec<&str> = decoded_sculpted
             .generator
             .stages
             .iter()
@@ -1382,14 +1645,27 @@ mod tests {
         assert!(stage_ids.contains(&"human.civilization-current"));
         assert!(stage_ids.contains(&"human.settlement-routes-current"));
 
-        // Historical V3 project (no human_mode field on wire) still decodes cleanly.
+        // Historical V4 project (no terrain_edits field on wire) still decodes cleanly.
+        let mut default_file = project(WorldPipeline::SekaiAtlas);
+        default_file.format_version = 4;
+        let v4_bytes = encode_project(&default_file).unwrap();
+        let mut v4_wire: Value = serde_json::from_slice(&v4_bytes).unwrap();
+        v4_wire["inputs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("terrain_edits");
+        let v4_without_field = serde_json::to_vec(&v4_wire).unwrap();
+        let decoded_v4 = decode_project(&v4_without_field).unwrap();
+        assert_eq!(decoded_v4.format_version, 4);
+        assert!(decoded_v4.inputs.terrain_edits.is_empty());
+
+        // Historical V3 project (no human_mode or terrain_edits field on wire) still decodes cleanly.
         default_file.format_version = 3;
         let v3_bytes = encode_project(&default_file).unwrap();
         let mut v3_wire: Value = serde_json::from_slice(&v3_bytes).unwrap();
-        v3_wire["inputs"]
-            .as_object_mut()
-            .unwrap()
-            .remove("human_mode");
+        let v3_inputs = v3_wire["inputs"].as_object_mut().unwrap();
+        v3_inputs.remove("human_mode");
+        v3_inputs.remove("terrain_edits");
         let v3_without_field = serde_json::to_vec(&v3_wire).unwrap();
         let decoded_v3 = decode_project(&v3_without_field).unwrap();
         assert_eq!(decoded_v3.format_version, 3);
@@ -1398,13 +1674,14 @@ mod tests {
             crate::world::human::HumanGeographyMode::default()
         );
 
-        // Historical V2 project (no mineral_catalog or human_mode field on wire) still decodes.
+        // Historical V2 project (no mineral_catalog, human_mode, or terrain_edits on wire) still decodes.
         default_file.format_version = 2;
         let v2_bytes = encode_project(&default_file).unwrap();
         let mut v2_wire: Value = serde_json::from_slice(&v2_bytes).unwrap();
         let v2_inputs = v2_wire["inputs"].as_object_mut().unwrap();
         v2_inputs.remove("mineral_catalog");
         v2_inputs.remove("human_mode");
+        v2_inputs.remove("terrain_edits");
         let v2_without_field = serde_json::to_vec(&v2_wire).unwrap();
         let decoded_v2 = decode_project(&v2_without_field).unwrap();
         assert_eq!(decoded_v2.format_version, 2);
@@ -1412,5 +1689,80 @@ mod tests {
             decoded_v2.inputs.mineral_catalog,
             crate::world::natural::MineralCatalogSpec::default()
         );
+    }
+
+    #[test]
+    fn legacy_civ_atlas_wire_tag_decodes_into_sekai_atlas() {
+        let file = project(WorldPipeline::SekaiAtlas);
+        let legacy_sum = legacy_civ_atlas_checksum(&file, true, false).unwrap();
+        let bytes = encode_project(&file).unwrap();
+        let mut wire: Value = serde_json::from_slice(&bytes).unwrap();
+        wire["inputs"]["world_pipeline"] = Value::String("CivAtlas".into());
+        wire["generator"]["pipeline"] = Value::String("CivAtlas".into());
+        wire["checksum"] = serde_json::to_value(legacy_sum).unwrap();
+        let legacy_bytes = serde_json::to_vec(&wire).unwrap();
+
+        let decoded = decode_project(&legacy_bytes).unwrap();
+        assert_eq!(decoded.inputs.world_pipeline, WorldPipeline::SekaiAtlas);
+        assert_eq!(decoded.generator.pipeline, WorldPipeline::SekaiAtlas);
+    }
+
+    #[test]
+    fn v5_embedded_512x256_imported_mask_fits_budget_and_roundtrips_cleanly() {
+        let mut file = project(WorldPipeline::SekaiAtlas);
+        let (w, h) = (512usize, 256usize);
+        let mut gray = vec![0u8; w * h];
+        for y in 0..h {
+            let lat = (y as f64 / h as f64 - 0.5) * std::f64::consts::PI;
+            for x in 0..w {
+                let lon = (x as f64 / w as f64) * std::f64::consts::TAU;
+                let wave = 0.5 + 0.35 * (lat.cos() * (2.0 * lon).sin()) + 0.15 * (3.0 * lat).cos();
+                gray[y * w + x] = (wave.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+        let mask = civ_atlas_terrain::ImportedTerrainMask::from_gray8(
+            w as u16,
+            h as u16,
+            &gray,
+            civ_atlas_terrain::ImportedMaskMode::Heightmap,
+        )
+        .expect("512x256 heightmap mask");
+        file.inputs.terrain_edits.imported_mask = Some(mask.clone());
+
+        let bytes = encode_project(&file).expect("encode V5 with 512x256 mask");
+        assert!(
+            bytes.len() < MAX_PROJECT_FILE_BYTES,
+            "512x256 embedded heightmap recipe ({} bytes) must fit inside MAX_PROJECT_FILE_BYTES ({MAX_PROJECT_FILE_BYTES})",
+            bytes.len()
+        );
+        let decoded = decode_project(&bytes).expect("decode V5 with embedded mask");
+        assert_eq!(decoded.inputs.terrain_edits.imported_mask, Some(mask));
+
+        // Historical V4 must reject non-empty imported_mask.
+        let mut bad_v4 = file;
+        bad_v4.format_version = 4;
+        assert!(matches!(
+            encode_project(&bad_v4),
+            Err(ProjectFileError::UnsupportedSchema(_))
+        ));
+    }
+
+    #[test]
+    fn v7_landmass_style_roundtrips_and_v6_rejects_archipelago() {
+        let mut file = project(WorldPipeline::SekaiAtlas);
+        file.inputs.atlas_shape.landmass_style = civ_atlas_terrain::LandmassStyle::Archipelago;
+        let bytes = encode_project(&file).expect("encode V7 with archipelago landmass_style");
+        let decoded = decode_project(&bytes).expect("decode V7 with archipelago landmass_style");
+        assert_eq!(
+            decoded.inputs.atlas_shape.landmass_style,
+            civ_atlas_terrain::LandmassStyle::Archipelago
+        );
+
+        let mut bad_v6 = file;
+        bad_v6.format_version = 6;
+        assert!(matches!(
+            encode_project(&bad_v6),
+            Err(ProjectFileError::UnsupportedSchema(_))
+        ));
     }
 }

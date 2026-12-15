@@ -19,3 +19,6 @@ thiserror = "2.0.17"
 serde = { version = "1", features = ["derive"] }
 # Independent raster rows share the bounded worker pool (native and atomic wasm32).
 rayon = "1.10"
+# Bounded pure-Rust zlib compression for portable embedded imported terrain masks in recipes;
+# already present in the workspace build graph.
+miniz_oxide = "0.8"

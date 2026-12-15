@@ -353,51 +353,23 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                     .size(11.5),
             );
             ui.end_row();
-            label_col(ui, tr("格元数量", "Cells"));
+            label_col(ui, tr("格元 / 板块", "Cells / Plates"));
             ui.label(
-                egui::RichText::new(if is_english() {
-                    format!(
-                        "{} (req. {})",
-                        document.surface().cells().len(),
-                        params.cells
-                    )
-                } else {
-                    format!(
-                        "{}（请求 {}）",
-                        document.surface().cells().len(),
-                        params.cells
-                    )
-                })
+                egui::RichText::new(format!(
+                    "{} / {}",
+                    document.surface().cells().len(),
+                    snapshot.tectonics().plate_count(),
+                ))
                 .monospace()
                 .size(11.5),
             );
             ui.end_row();
-            label_col(ui, tr("气候求解", "Climate"));
+            label_col(ui, tr("生成档位", "Quality Tier"));
             ui.label(
-                egui::RichText::new(text::atlas_climate_quality_label(
+                egui::RichText::new(text::atlas_quality_tier_short_label(
                     document.quality_profile(),
-                    document.climate_face_resolution(),
                 ))
                 .size(11.0),
-            );
-            ui.end_row();
-            label_col(ui, tr("板块数量", "Plates"));
-            ui.label(
-                egui::RichText::new(if is_english() {
-                    format!(
-                        "{} (req. {})",
-                        snapshot.tectonics().plate_count(),
-                        params.plates
-                    )
-                } else {
-                    format!(
-                        "{}（请求 {}）",
-                        snapshot.tectonics().plate_count(),
-                        params.plates
-                    )
-                })
-                .monospace()
-                .size(11.5),
             );
             ui.end_row();
             label_col(ui, tr("河段 / 湖泊", "Rivers / Lakes"));
@@ -444,120 +416,158 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
         });
     ui.add_space(2.0);
     ui.collapsing(
-        tr(text::ATLAS_SOURCE_DETAILS_LABEL, "Source, Scale & Scope"),
+        tr("科学诊断与收支", "Scientific Diagnostics & Budgets"),
         |ui| {
-            ui.label(text::atlas_source_version(
-                civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
-                civ_atlas_terrain::UPSTREAM_REVISION,
-            ));
-            let climate_resolution = document.climate_face_resolution();
-            let climate_spacing_m =
-                climate_resolution.map_or(document.source_cell_spacing_m(), |face_resolution| {
-                    crate::generators::natural::climate_grid_spacing_m(
-                        document.surface().radius().get(),
-                        face_resolution,
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{}",
+                    tr("求解器", "Solver"),
+                    text::atlas_climate_quality_label(
+                        document.quality_profile(),
+                        document.climate_face_resolution(),
                     )
-                });
-            ui.label(text::atlas_source_scales(
-                crate::world::natural::ATLAS_FINE_SCALE.pixels_per_unit(),
-                document.source_cell_spacing_m(),
-                climate_resolution,
-                climate_spacing_m,
-            ));
-            ui.weak(tr(
-                text::ATLAS_DISPLAY_LOD_HINT,
-                "Elevation & coastlines refine continuously on zoom; wind and biome follow source cells.",
-            ));
-            ui.label(text::atlas_source_water(
-                snapshot.rivers().len(),
-                snapshot.lakes().len(),
-                snapshot.initial_water_inventory_m3(),
-            ));
-            if let Some((min, max)) = document.river_flow_range {
-                ui.label(text::atlas_current_flow_range(min, max));
-            }
-            ui.weak(tr(
-                text::ATLAS_HYDROLOGY_HINT,
-                "Coastlines & lakes use fine-bed connectivity; lakes deduct Priestley-Taylor evaporation.",
-            ));
-        },
-    );
-    ui.collapsing(
-        tr(
-            text::ATLAS_MONTHLY_RUNOFF_LABEL,
-            "Global Monthly Runoff (m³/s)",
-        ),
-        |ui| {
-            let id = ui.make_persistent_id("atlas_budget_month");
-            let mut month = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or(1);
-            if ui
-                .add(
-                    egui::Slider::new(&mut month, 1..=crate::world::natural::CLIMATE_MONTH_COUNT)
-                        .text(tr(text::ATLAS_BUDGET_MONTH_LABEL, "Month")),
-                )
-                .changed()
-            {
-                ui.data_mut(|data| data.insert_temp(id, month));
-            }
-            let rates = snapshot.runoff_budget().monthly_terms_m3_s(month - 1);
-            let en_terms = [
-                "Land runoff",
-                "Lake precip.",
-                "Ocean outflow",
-                "Lake evap.",
-                "Lake storage",
-                "Endorheic sink",
-            ];
-            egui::Grid::new("atlas_monthly_runoff").show(ui, |ui| {
-                for ((zh_label, en_label), rate) in text::ATLAS_RUNOFF_TERMS
-                    .into_iter()
-                    .zip(en_terms)
-                    .zip(rates)
-                {
-                    ui.label(tr(zh_label, en_label));
-                    ui.monospace(format!("{rate:.2}"));
-                    ui.end_row();
-                }
-            });
-            ui.weak(tr(
-                text::ATLAS_MONTHLY_RUNOFF_HINT,
-                "Monthly mean flow rates; lakes deduct Priestley-Taylor evaporation.",
-            ));
-        },
-    );
-    ui.collapsing(
-        tr(text::P4_WATER_ENERGY_BUDGET_LABEL, "Water & Energy Budget"),
-        |ui| {
-            let budget = snapshot.climate().budget_report();
-            ui.label(format!(
-                "{}：{} {:.3} {}｜{} {:.3} {}",
-                text::P4_PRECIPITATION_REFERENCE_LABEL,
-                text::P4_GLOBAL_DAILY_MEAN_LABEL,
-                budget.precipitation_global_mean_mm_day(),
-                text::P4_WATER_FLUX_UNIT,
-                text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
-                budget.evaporation_global_mean_mm_day() - budget.precipitation_global_mean_mm_day(),
-                text::P4_WATER_FLUX_UNIT,
-            ));
-            ui.label(format!(
-                "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
-                text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
-                budget.evaporation_precipitation_relative_imbalance(),
-                text::P4_ASR_LABEL,
-                budget.absorbed_shortwave_global_mean_w_m2(),
-                text::P4_RADIATIVE_FLUX_UNIT,
-                text::P4_OLR_LABEL,
-                budget.outgoing_longwave_global_mean_w_m2(),
-                text::P4_RADIATIVE_FLUX_UNIT,
-            ));
-            ui.label(format!(
-                "{}：{:+.3} {}｜{}：{:.3}",
-                text::P4_TOA_NET_LABEL,
-                budget.toa_net_radiation_global_mean_w_m2(),
-                text::P4_RADIATIVE_FLUX_UNIT,
-                text::P4_PLANETARY_ALBEDO_LABEL,
-                budget.planetary_albedo_global_mean(),
-            ));
+                ))
+                .size(11.0)
+                .color(crate::ui::theme::rgb(p.ink_secondary)),
+            );
+            ui.label(
+                egui::RichText::new(if is_english() {
+                    format!(
+                        "Requested cells {} · Requested plates {}",
+                        params.cells, params.plates
+                    )
+                } else {
+                    format!(
+                        "请求格数 {} · 请求板块 {}",
+                        params.cells, params.plates
+                    )
+                })
+                .size(11.0)
+                .color(crate::ui::theme::rgb(p.ink_secondary)),
+            );
+            ui.collapsing(
+                tr(text::ATLAS_SOURCE_DETAILS_LABEL, "Source, Scale & Scope"),
+                |ui| {
+                    ui.label(text::atlas_source_version(
+                        civ_atlas_terrain::UPSTREAM_PACKAGE_VERSION,
+                        civ_atlas_terrain::UPSTREAM_REVISION,
+                    ));
+                    let climate_resolution = document.climate_face_resolution();
+                    let climate_spacing_m = climate_resolution.map_or(
+                        document.source_cell_spacing_m(),
+                        |face_resolution| {
+                            crate::generators::natural::climate_grid_spacing_m(
+                                document.surface().radius().get(),
+                                face_resolution,
+                            )
+                        },
+                    );
+                    ui.label(text::atlas_source_scales(
+                        crate::world::natural::ATLAS_FINE_SCALE.pixels_per_unit(),
+                        document.source_cell_spacing_m(),
+                        climate_resolution,
+                        climate_spacing_m,
+                    ));
+                    ui.weak(tr(
+                        text::ATLAS_DISPLAY_LOD_HINT,
+                        "Elevation & coastlines refine continuously on zoom; wind and biome follow source cells.",
+                    ));
+                    ui.label(text::atlas_source_water(
+                        snapshot.rivers().len(),
+                        snapshot.lakes().len(),
+                        snapshot.initial_water_inventory_m3(),
+                    ));
+                    if let Some((min, max)) = document.river_flow_range {
+                        ui.label(text::atlas_current_flow_range(min, max));
+                    }
+                    ui.weak(tr(
+                        text::ATLAS_HYDROLOGY_HINT,
+                        "Coastlines & lakes use fine-bed connectivity; lakes deduct Priestley-Taylor evaporation.",
+                    ));
+                },
+            );
+            ui.collapsing(
+                tr(
+                    text::ATLAS_MONTHLY_RUNOFF_LABEL,
+                    "Global Monthly Runoff (m³/s)",
+                ),
+                |ui| {
+                    let id = ui.make_persistent_id("atlas_budget_month");
+                    let mut month = ui.data(|data| data.get_temp::<usize>(id)).unwrap_or(1);
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut month,
+                                1..=crate::world::natural::CLIMATE_MONTH_COUNT,
+                            )
+                            .text(tr(text::ATLAS_BUDGET_MONTH_LABEL, "Month")),
+                        )
+                        .changed()
+                    {
+                        ui.data_mut(|data| data.insert_temp(id, month));
+                    }
+                    let rates = snapshot.runoff_budget().monthly_terms_m3_s(month - 1);
+                    let en_terms = [
+                        "Land runoff",
+                        "Lake precip.",
+                        "Ocean outflow",
+                        "Lake evap.",
+                        "Lake storage",
+                        "Endorheic sink",
+                    ];
+                    egui::Grid::new("atlas_monthly_runoff").show(ui, |ui| {
+                        for ((zh_label, en_label), rate) in text::ATLAS_RUNOFF_TERMS
+                            .into_iter()
+                            .zip(en_terms)
+                            .zip(rates)
+                        {
+                            ui.label(tr(zh_label, en_label));
+                            ui.monospace(format!("{rate:.2}"));
+                            ui.end_row();
+                        }
+                    });
+                    ui.weak(tr(
+                        text::ATLAS_MONTHLY_RUNOFF_HINT,
+                        "Monthly mean flow rates; lakes deduct Priestley-Taylor evaporation.",
+                    ));
+                },
+            );
+            ui.collapsing(
+                tr("水热收支账本", "Water & Energy Budget"),
+                |ui| {
+                    let budget = snapshot.climate().budget_report();
+                    ui.label(format!(
+                        "{}：{} {:.3} {}｜{} {:.3} {}",
+                        text::P4_PRECIPITATION_REFERENCE_LABEL,
+                        text::P4_GLOBAL_DAILY_MEAN_LABEL,
+                        budget.precipitation_global_mean_mm_day(),
+                        text::P4_WATER_FLUX_UNIT,
+                        text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
+                        budget.evaporation_global_mean_mm_day()
+                            - budget.precipitation_global_mean_mm_day(),
+                        text::P4_WATER_FLUX_UNIT,
+                    ));
+                    ui.label(format!(
+                        "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
+                        text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
+                        budget.evaporation_precipitation_relative_imbalance(),
+                        text::P4_ASR_LABEL,
+                        budget.absorbed_shortwave_global_mean_w_m2(),
+                        text::P4_RADIATIVE_FLUX_UNIT,
+                        text::P4_OLR_LABEL,
+                        budget.outgoing_longwave_global_mean_w_m2(),
+                        text::P4_RADIATIVE_FLUX_UNIT,
+                    ));
+                    ui.label(format!(
+                        "{}：{:+.3} {}｜{}：{:.3}",
+                        text::P4_TOA_NET_LABEL,
+                        budget.toa_net_radiation_global_mean_w_m2(),
+                        text::P4_RADIATIVE_FLUX_UNIT,
+                        text::P4_PLANETARY_ALBEDO_LABEL,
+                        budget.planetary_albedo_global_mean(),
+                    ));
+                },
+            );
         },
     );
     for metric in snapshot.climate_quality().metrics() {
@@ -570,6 +580,169 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
     }
 }
 
+/// Author-facing world shape preset mapping to validated [`civ_atlas_terrain::TerrainShape`]
+/// tectonic priors and published [`crate::world::natural::ClimateSpec`] offsets without
+/// mutating mesh cell budget (`cells`).
+#[derive(Debug, Clone, Copy)]
+struct WorldStyleArchetype {
+    label_zh: &'static str,
+    label_en: &'static str,
+    hint_zh: &'static str,
+    hint_en: &'static str,
+    plates: usize,
+    land_fraction: f64,
+    continents: usize,
+    mountains: f64,
+    gather: f64,
+    rugged: f64,
+    hardness: f64,
+    rainfall: f64,
+    temperature: f64,
+    north: f64,
+    landmass_style: civ_atlas_terrain::LandmassStyle,
+}
+
+const WORLD_STYLE_ARCHETYPES: [WorldStyleArchetype; 6] = [
+    WorldStyleArchetype {
+        label_zh: "均衡大陆",
+        label_en: "Balanced",
+        hint_zh: "地球参考比例（陆地 33%，多大陆与温和造山，标准气候）",
+        hint_en: "Earth-like default (33% land, balanced continents, standard climate)",
+        plates: 30,
+        land_fraction: 0.33,
+        continents: 0,
+        mountains: 1.0,
+        gather: 0.0,
+        rugged: 1.0,
+        hardness: 1.0,
+        rainfall: 1.0,
+        temperature: 0.0,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Continental,
+    },
+    WorldStyleArchetype {
+        label_zh: "超大陆",
+        label_en: "Pangaea",
+        hint_zh: "单块聚合巨型大陆（陆地 38%，单大陆核高聚集）",
+        hint_en: "Single gathered supercontinent (38% land, single gathered craton)",
+        plates: 30,
+        land_fraction: 0.38,
+        continents: 1,
+        mountains: 1.15,
+        gather: 0.85,
+        rugged: 0.85,
+        hardness: 1.0,
+        rainfall: 0.95,
+        temperature: 0.0,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Continental,
+    },
+    WorldStyleArchetype {
+        label_zh: "群岛海",
+        label_en: "Archipelago",
+        hint_zh: "破碎微陆与弧后岛链海域（陆地 24%，无巨型大陆核，52 板块高破碎）",
+        hint_en: "Fragmented microcontinents and island arcs (24% land, 52 plates, archipelago mode)",
+        plates: 52,
+        land_fraction: 0.24,
+        continents: 0,
+        mountains: 1.05,
+        gather: 0.0,
+        rugged: 1.85,
+        hardness: 0.95,
+        rainfall: 1.15,
+        temperature: 0.5,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Archipelago,
+    },
+    WorldStyleArchetype {
+        label_zh: "山岳陆",
+        label_en: "Highland",
+        hint_zh: "高耸造山带与宽广高原（陆地 38%，4 大陆强造山、易隆升软地壳）",
+        hint_en: "Lofty mountain belts and plateaus (38% land, 4 continents, peak orogeny & deformable crust)",
+        plates: 44,
+        land_fraction: 0.38,
+        continents: 4,
+        mountains: 2.00,
+        gather: 0.0,
+        rugged: 1.15,
+        hardness: 0.45,
+        rainfall: 1.0,
+        temperature: 0.0,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Continental,
+    },
+    WorldStyleArchetype {
+        label_zh: "海洋星",
+        label_en: "Oceanic",
+        hint_zh: "辽阔大洋与稀疏火山岛链（陆地 14%，群岛微陆构造）",
+        hint_en: "Vast oceans dotted with sparse volcanic island chains (14% land, archipelago mode)",
+        plates: 46,
+        land_fraction: 0.14,
+        continents: 0,
+        mountains: 0.90,
+        gather: 0.0,
+        rugged: 1.60,
+        hardness: 0.95,
+        rainfall: 1.25,
+        temperature: 1.0,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Archipelago,
+    },
+    WorldStyleArchetype {
+        label_zh: "干旱洲",
+        label_en: "Arid",
+        hint_zh: "广袤炙热大陆与稀疏降水（陆地 44%，全球 +7.5 °C，降水倍率 0.40）",
+        hint_en: "Broad warm dry continents (44% land, +7.5 °C global offset, 0.40x moisture)",
+        plates: 34,
+        land_fraction: 0.44,
+        continents: 3,
+        mountains: 1.20,
+        gather: 0.0,
+        rugged: 0.85,
+        hardness: 1.10,
+        rainfall: 0.40,
+        temperature: 7.5,
+        north: 0.0,
+        landmass_style: civ_atlas_terrain::LandmassStyle::Continental,
+    },
+];
+
+fn archetype_matches(
+    shape: &civ_atlas_terrain::TerrainShape,
+    preset: &WorldStyleArchetype,
+) -> bool {
+    const EPS: f64 = 1e-4;
+    shape.plates == preset.plates
+        && shape.continents == preset.continents
+        && shape.landmass_style == preset.landmass_style
+        && (shape.land_fraction - preset.land_fraction).abs() <= EPS
+        && (shape.mountains - preset.mountains).abs() <= EPS
+        && (shape.gather - preset.gather).abs() <= EPS
+        && (shape.rugged - preset.rugged).abs() <= EPS
+        && (shape.hardness - preset.hardness).abs() <= EPS
+        && (shape.rainfall - preset.rainfall).abs() <= EPS
+        && (shape.temperature - preset.temperature).abs() <= EPS
+        && (shape.north - preset.north).abs() <= EPS
+}
+
+fn apply_world_archetype(
+    shape: &mut civ_atlas_terrain::TerrainShape,
+    preset: &WorldStyleArchetype,
+) {
+    shape.plates = preset.plates;
+    shape.land_fraction = preset.land_fraction;
+    shape.landmass_style = preset.landmass_style;
+    let max_continents = civ_atlas_terrain::TerrainShape::MAX_CONTINENTS.min(shape.continent_cap());
+    shape.continents = preset.continents.min(max_continents);
+    shape.mountains = preset.mountains;
+    shape.gather = preset.gather;
+    shape.rugged = preset.rugged;
+    shape.hardness = preset.hardness;
+    shape.rainfall = preset.rainfall;
+    shape.temperature = preset.temperature;
+    shape.north = preset.north;
+}
+
 pub(super) fn show_author_controls(
     ui: &mut egui::Ui,
     inputs: &mut super::authoring::AuthorInputs,
@@ -577,50 +750,50 @@ pub(super) fn show_author_controls(
     use crate::ui::i18n::tr;
     use civ_atlas_terrain::TerrainShape;
     let mut focused = false;
+    let p_theme = crate::ui::theme::palette(ui);
+
+    // Quick author-judgable world archetype strip (mutates TerrainShape priors only).
     ui.horizontal(|ui| {
-        ui.label(tr(text::ATLAS_INTEGER_LABELS[0], "Source Cell Count"));
-        focused |= ui
-            .add(
-                egui::DragValue::new(&mut inputs.atlas_shape.cells)
-                    .range(TerrainShape::CELLS_RANGE)
-                    .speed(100.0)
-                    .update_while_editing(false),
-            )
-            .has_focus();
+        ui.label(
+            egui::RichText::new(tr("世界形态", "World Style"))
+                .size(11.0)
+                .color(crate::ui::theme::rgb(p_theme.ink_secondary)),
+        );
+        if !WORLD_STYLE_ARCHETYPES
+            .iter()
+            .any(|preset| archetype_matches(&inputs.atlas_shape, preset))
+        {
+            ui.label(
+                egui::RichText::new(tr("· 自定义", "· Custom"))
+                    .size(10.5)
+                    .color(crate::ui::theme::rgb(p_theme.ink_muted)),
+            );
+        }
     });
-    let requested_face_resolution = |profile: NaturalQualityProfile| {
-        (atlas_climate_model_profile(profile) == ClimateModelProfile::C2LayeredV1)
-            .then(|| atlas_climate_face_resolution(profile))
-    };
-    egui::ComboBox::from_label(tr(text::ATLAS_QUALITY_LABEL, "Quality"))
-        .width(156.0)
-        .selected_text(text::atlas_climate_quality_label(
-            inputs.formation_quality_profile,
-            requested_face_resolution(inputs.formation_quality_profile),
-        ))
-        .show_ui(ui, |ui| {
-            for profile in [
-                NaturalQualityProfile::Draft,
-                NaturalQualityProfile::Standard,
-                NaturalQualityProfile::High,
-            ] {
-                ui.selectable_value(
-                    &mut inputs.formation_quality_profile,
-                    profile,
-                    text::atlas_climate_quality_label(profile, requested_face_resolution(profile)),
-                );
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
+        for preset in &WORLD_STYLE_ARCHETYPES {
+            let active = archetype_matches(&inputs.atlas_shape, preset);
+            if crate::ui::theme::soft_pill(
+                ui,
+                active,
+                tr(preset.label_zh, preset.label_en),
+                crate::ui::theme::DomainAccent::Terrain,
+            )
+            .on_hover_text(tr(preset.hint_zh, preset.hint_en))
+            .clicked()
+            {
+                apply_world_archetype(&mut inputs.atlas_shape, preset);
             }
-        })
-        .response
-        .on_hover_text(tr(
-            text::ATLAS_PERFORMANCE_HINT,
-            "Draft/Standard use fast diagnostic climate & tiered coast checks; High runs full coast checks & C2 fluid climate.",
-        ));
+        }
+    });
+    ui.add_space(4.0);
+
     let human_mode_label = |mode: HumanGeographyMode| match mode {
-        HumanGeographyMode::Civilization => tr("文明政权（M4）", "Civilizations (M4)"),
-        HumanGeographyMode::Geographic => tr("纯地理（M2/M3）", "Geographic Only"),
+        HumanGeographyMode::Civilization => tr("文明与国家", "Civilizations & States"),
+        HumanGeographyMode::Geographic => tr("纯自然地理", "Natural Geography"),
     };
-    egui::ComboBox::from_label(tr("人文模式", "Human Mode"))
+    egui::ComboBox::from_label(tr("世界内容", "World Scope"))
         .width(156.0)
         .selected_text(human_mode_label(inputs.human_mode))
         .show_ui(ui, |ui| {
@@ -633,18 +806,200 @@ pub(super) fn show_author_controls(
         })
         .response
         .on_hover_text(tr(
-            "文明政权模式先构自然州、气候约束文化圈与距都衰减政权，以无人荒野留白、国都主干官道与国界阻力驱动聚落和路网；纯地理模式仅依物理宜居度全域生成。",
-            "Civilizations mode generates regions, climate-constrained cultures, sovereign states & borders; Geographic mode distributes settlements purely by habitability.",
+            "文明与国家模式生成自然州、气候约束文化圈、主权政权、国都官道、地名与城图；纯自然地理模式仅依物理宜居度生成聚落与路网。",
+            "Civilizations mode generates states, cultures, borders, capitals, place names & city plans; Natural Geography mode distributes settlements purely by physical habitability.",
         ));
-    ui.collapsing(tr(text::ATLAS_AUTHOR_DETAILS_LABEL, "Terrain Shape (Initial Prior)"), |ui| {
+    egui::ComboBox::from_label(tr(text::ATLAS_QUALITY_LABEL, "Quality"))
+        .width(156.0)
+        .selected_text(text::atlas_quality_tier_short_label(
+            inputs.formation_quality_profile,
+        ))
+        .show_ui(ui, |ui| {
+            for profile in [
+                NaturalQualityProfile::Draft,
+                NaturalQualityProfile::Standard,
+                NaturalQualityProfile::High,
+            ] {
+                ui.selectable_value(
+                    &mut inputs.formation_quality_profile,
+                    profile,
+                    text::atlas_quality_tier_short_label(profile),
+                );
+            }
+        })
+        .response
+        .on_hover_text(tr(
+            text::ATLAS_PERFORMANCE_HINT,
+            "Draft/Standard use fast diagnostic climate & tiered coast checks; High runs full coast checks & full fluid climate.",
+        ));
+
+    ui.add_space(4.0);
+    // Author-judgable world traits right on the primary surface (no solver jargon).
+    {
+        let p = &mut inputs.atlas_shape;
+        let max_continents = TerrainShape::MAX_CONTINENTS.min(p.continent_cap());
+        if p.continents > max_continents {
+            p.continents = max_continents;
+        }
+        egui::Grid::new("atlas_primary_shape_controls")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(tr("陆地占比", "Land Fraction"));
+                focused |= ui
+                    .add(
+                        egui::Slider::new(&mut p.land_fraction, TerrainShape::LAND_FRACTION_RANGE)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                            .custom_parser(|s| {
+                                let trimmed = s.trim().trim_end_matches('%').trim();
+                                let raw = trimmed.parse::<f64>().ok()?;
+                                Some(if raw > 1.0 { raw / 100.0 } else { raw })
+                            }),
+                    )
+                    .has_focus();
+                ui.end_row();
+
+                ui.label(tr("陆块构造", "Landmass Style")).on_hover_text(tr(
+                    "大陆板块形成多板块大陆；群岛微陆抑制巨型大陆核并强化弧后与热点岛链。",
+                    "Continental forms multi-plate continents; Archipelago suppresses giant cratons in favor of scattered microcontinents and island arcs.",
+                ));
+                crate::ui::theme::segmented_group(ui, |ui| {
+                    for (style, zh, en) in [
+                        (
+                            civ_atlas_terrain::LandmassStyle::Continental,
+                            "大陆板块",
+                            "Continents",
+                        ),
+                        (
+                            civ_atlas_terrain::LandmassStyle::Archipelago,
+                            "群岛微陆",
+                            "Archipelago",
+                        ),
+                    ] {
+                        if crate::ui::theme::segmented_tab(
+                            ui,
+                            p.landmass_style == style,
+                            tr(zh, en),
+                            crate::ui::theme::DomainAccent::Terrain,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            p.landmass_style = style;
+                        }
+                    }
+                });
+                ui.end_row();
+
+                ui.label(tr("大陆数量", "Continents")).on_hover_text(tr(
+                    "0 表示由种子自动决定大陆数（仅大陆板块模式生效）",
+                    "0 lets the seed pick automatically (Continental mode only)",
+                ));
+                if p.landmass_style == civ_atlas_terrain::LandmassStyle::Archipelago {
+                    ui.label(
+                        egui::RichText::new(tr("群岛模式（分散岛链）", "Archipelago (scattered)"))
+                            .size(11.0)
+                            .color(crate::ui::theme::rgb(p_theme.ink_muted)),
+                    );
+                } else {
+                    focused |= ui
+                        .add(
+                            egui::DragValue::new(&mut p.continents)
+                                .range(0..=max_continents)
+                                .custom_formatter(|v, _| {
+                                    if v.round() as usize == 0 {
+                                        tr("自动 (0)", "Auto (0)").to_owned()
+                                    } else {
+                                        format!("{}", v.round() as usize)
+                                    }
+                                })
+                                .update_while_editing(false),
+                        )
+                        .has_focus();
+                }
+                ui.end_row();
+
+                ui.label(tr("山脉起伏", "Mountains"));
+                focused |= ui
+                    .add(
+                        egui::Slider::new(&mut p.mountains, TerrainShape::MOUNTAINS_RANGE)
+                            .fixed_decimals(2),
+                    )
+                    .has_focus();
+                ui.end_row();
+            });
+    }
+
+    if !inputs.terrain_edits.is_empty() {
+        let count = inputs.terrain_edits.len();
+        let mask_info = inputs
+            .terrain_edits
+            .imported_mask
+            .as_ref()
+            .map(|m| (m.width, m.height));
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            let summary = match (mask_info, count) {
+                (Some((w, h)), 0) => {
+                    if crate::ui::i18n::is_english() {
+                        format!("Imported Mask {w}×{h}")
+                    } else {
+                        format!("已导入轮廓图 {w}×{h}")
+                    }
+                }
+                (Some((w, h)), n) => {
+                    if crate::ui::i18n::is_english() {
+                        format!("Mask {w}×{h} + {n} stroke(s)")
+                    } else {
+                        format!("轮廓图 {w}×{h} + 塑形 {n} 笔")
+                    }
+                }
+                (None, n) => {
+                    if crate::ui::i18n::is_english() {
+                        format!("Sculpted: {n} stroke(s)")
+                    } else {
+                        format!("地形塑形：已记录 {n} 笔")
+                    }
+                }
+            };
+            crate::ui::theme::status_pill(ui, &summary, crate::ui::theme::DomainAccent::Terrain);
+            if ui
+                .small_button(tr("清空", "Clear"))
+                .on_hover_text(tr(
+                    "移除配方中的导入轮廓图与全部地形塑形笔刷",
+                    "Clear imported mask and all sculpted terrain strokes from the recipe",
+                ))
+                .clicked()
+            {
+                inputs.terrain_edits.imported_mask = None;
+                inputs.terrain_edits.strokes.clear();
+            }
+        });
+    }
+
+    ui.add_space(2.0);
+    ui.collapsing(
+        tr(text::ATLAS_AUTHOR_DETAILS_LABEL, "Advanced & Solver Settings"),
+        |ui| {
         ui.weak(tr(
             text::ATLAS_AUTHOR_HINT,
-            "Initial terrain priors (rebuild required); temperature/rainfall only bias initial relief.",
+            "Initial terrain & climate priors (rebuild required); temperature offset and moisture scale shape both relief and published climate.",
         ));
         let p = &mut inputs.atlas_shape;
         egui::Grid::new("atlas_author_controls")
             .num_columns(2)
+            .spacing([8.0, 4.0])
             .show(ui, |ui| {
+                ui.label(tr(text::ATLAS_INTEGER_LABELS[0], "Source Cell Count"));
+                focused |= ui
+                    .add(
+                        egui::DragValue::new(&mut p.cells)
+                            .range(TerrainShape::CELLS_RANGE)
+                            .speed(100.0)
+                            .update_while_editing(false),
+                    )
+                    .has_focus();
+                ui.end_row();
                 ui.label(tr(text::ATLAS_INTEGER_LABELS[1], "Plate Count"));
                 focused |= ui
                     .add(
@@ -654,44 +1009,7 @@ pub(super) fn show_author_controls(
                     )
                     .has_focus();
                 ui.end_row();
-                let max_continents = TerrainShape::MAX_CONTINENTS.min(p.continent_cap());
-                if p.continents > max_continents {
-                    p.continents = max_continents;
-                }
-                ui.label(tr(text::ATLAS_INTEGER_LABELS[2], "Continents (0 = Auto)"));
-                focused |= ui
-                    .add(
-                        egui::DragValue::new(&mut p.continents)
-                            .range(0..=max_continents)
-                            .update_while_editing(false),
-                    )
-                    .has_focus();
-                ui.end_row();
                 for (label_zh, label_en, value, range) in [
-                    (
-                        text::ATLAS_SHAPE_LABELS[0],
-                        "Initial Land Fraction",
-                        &mut p.land_fraction,
-                        TerrainShape::LAND_FRACTION_RANGE,
-                    ),
-                    (
-                        text::ATLAS_SHAPE_LABELS[1],
-                        "Mountain Strength",
-                        &mut p.mountains,
-                        TerrainShape::MOUNTAINS_RANGE,
-                    ),
-                    (
-                        text::ATLAS_SHAPE_LABELS[2],
-                        "Initial Temp Offset °C",
-                        &mut p.temperature,
-                        TerrainShape::TEMPERATURE_RANGE,
-                    ),
-                    (
-                        text::ATLAS_SHAPE_LABELS[3],
-                        "Initial Rain Multiplier",
-                        &mut p.rainfall,
-                        TerrainShape::RAINFALL_RANGE,
-                    ),
                     (
                         text::ATLAS_SHAPE_LABELS[4],
                         "Continent Gathering",
@@ -706,7 +1024,7 @@ pub(super) fn show_author_controls(
                     ),
                     (
                         text::ATLAS_SHAPE_LABELS[6],
-                        "Terrain Hardness",
+                        "Crustal Rigidity",
                         &mut p.hardness,
                         TerrainShape::HARDNESS_RANGE,
                     ),
@@ -715,6 +1033,18 @@ pub(super) fn show_author_controls(
                         "North / South Bias",
                         &mut p.north,
                         TerrainShape::NORTH_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[2],
+                        "Global Temp Offset °C",
+                        &mut p.temperature,
+                        TerrainShape::TEMPERATURE_RANGE,
+                    ),
+                    (
+                        text::ATLAS_SHAPE_LABELS[3],
+                        "Global Moisture Scale",
+                        &mut p.rainfall,
+                        TerrainShape::RAINFALL_RANGE,
                     ),
                 ] {
                     ui.label(tr(label_zh, label_en));
@@ -729,10 +1059,70 @@ pub(super) fn show_author_controls(
                     ui.end_row();
                 }
             });
+        let requested_face_resolution = |profile: NaturalQualityProfile| {
+            (atlas_climate_model_profile(profile) == ClimateModelProfile::C2LayeredV1)
+                .then(|| atlas_climate_face_resolution(profile))
+        };
+        ui.weak(text::atlas_climate_quality_label(
+            inputs.formation_quality_profile,
+            requested_face_resolution(inputs.formation_quality_profile),
+        ));
         ui.weak(tr(
             text::ATLAS_SCOPE_HINT,
             "Terrain uses Earth reference radius; climate quality tier keeps the same source cell count.",
         ));
     });
     focused
+}
+
+#[cfg(test)]
+mod archetype_tests {
+    use super::*;
+    use civ_atlas_terrain::TerrainShape;
+
+    #[test]
+    fn world_style_archetypes_validate_preserve_mesh_budget_and_roundtrip_match() {
+        let default_shape = TerrainShape::default();
+        assert!(
+            archetype_matches(&default_shape, &WORLD_STYLE_ARCHETYPES[0]),
+            "first archetype must match TerrainShape::default()"
+        );
+
+        for (idx, preset) in WORLD_STYLE_ARCHETYPES.iter().enumerate() {
+            let mut shape = TerrainShape {
+                cells: 48_000,
+                plates: 22,
+                ..TerrainShape::default()
+            };
+            apply_world_archetype(&mut shape, preset);
+            assert_eq!(shape.cells, 48_000, "archetype must not overwrite cells");
+            assert_eq!(
+                shape.plates, preset.plates,
+                "archetype must apply its tectonic plate count"
+            );
+            assert_eq!(
+                shape.landmass_style, preset.landmass_style,
+                "archetype must apply its landmass style"
+            );
+            shape
+                .validate()
+                .unwrap_or_else(|e| panic!("archetype {} failed validation: {e}", preset.label_en));
+            assert!(archetype_matches(&shape, preset));
+            for (other_idx, other) in WORLD_STYLE_ARCHETYPES.iter().enumerate() {
+                if other_idx != idx {
+                    assert!(
+                        !archetype_matches(&shape, other),
+                        "archetypes {} and {} collide",
+                        preset.label_en,
+                        other.label_en
+                    );
+                }
+            }
+            shape.land_fraction = (shape.land_fraction + 0.05).min(0.6);
+            assert!(
+                !archetype_matches(&shape, preset),
+                "manual edit must leave archetype state"
+            );
+        }
+    }
 }

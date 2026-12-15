@@ -135,7 +135,19 @@ fn builtin_capability_contracts_are_exact() {
     assert_eq!(controls.cardinality(), CapabilityCardinality::Merge);
     assert_eq!(controls.minimum_pack_kind(), RulePackKind::Ordinary);
     assert!(controls.author_allowed());
-    assert_eq!(registry.len(), 5);
+    let id = sekai::rules::wonder_definitions_capability_id();
+    assert_eq!(
+        (id.namespace(), id.name(), id.version()),
+        ("sekai.core.atlas", "wonder-definitions", 1)
+    );
+    let wonders = registry.get(&id).unwrap();
+    assert_eq!(wonders.cardinality(), CapabilityCardinality::Merge);
+    assert_eq!(wonders.minimum_pack_kind(), RulePackKind::Ordinary);
+    assert!(wonders.author_allowed());
+    let atlas = sekai::rules::atlas_content_capability_registry().unwrap();
+    assert_eq!(atlas.len(), 1);
+    assert_eq!(atlas.get(&id), Some(wonders));
+    assert_eq!(registry.len(), 6);
 }
 
 #[test]

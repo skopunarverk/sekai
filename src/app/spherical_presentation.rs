@@ -60,8 +60,8 @@ use crate::world::{RootSeed, SphericalSpaceSpec, SphericalSpecError};
 /// carries the legacy foundation, formation product (P2v5→P5), or Atlas current state.
 #[derive(Clone)]
 pub enum SphericalWorldFieldDocument {
-    /// Civ Atlas current terrain, water and climate.
-    CivAtlas(Arc<super::atlas_display::AtlasFieldDocument>),
+    /// Sekai Atlas current terrain, water and climate.
+    SekaiAtlas(Arc<super::atlas_display::AtlasFieldDocument>),
     /// Legacy spherical natural-foundation chain document.
     NaturalFoundation(Arc<SphericalNaturalFieldDocument>),
     /// Formation-product chain (P2v5→P5) document.
@@ -71,20 +71,20 @@ pub enum SphericalWorldFieldDocument {
 impl SphericalWorldFieldDocument {
     /// Returns the current Atlas source when active.
     pub fn atlas(&self) -> Option<&super::atlas_display::AtlasFieldDocument> {
-        if let Self::CivAtlas(document) = self {
+        if let Self::SekaiAtlas(document) = self {
             Some(document)
         } else {
             None
         }
     }
 
-    /// Returns the published M1 human-geography base snapshot when active (Civ Atlas worlds).
+    /// Returns the published M1 human-geography base snapshot when active (Sekai Atlas worlds).
     pub fn habitat(&self) -> Option<&crate::world::human::HabitatSnapshot> {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::habitat)
     }
 
-    /// Returns the published M4 civilization snapshot when active (Civ Atlas worlds).
+    /// Returns the published M4 civilization snapshot when active (Sekai Atlas worlds).
     pub fn civilization(&self) -> Option<&crate::world::human::CivilizationSnapshot> {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::civilization)
@@ -95,7 +95,7 @@ impl SphericalWorldFieldDocument {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::settlement_routes)
     }
-    /// Returns the published M5 place-name snapshot when active (Civ Atlas worlds).
+    /// Returns the published M5 place-name snapshot when active (Sekai Atlas worlds).
     pub fn toponymy(&self) -> Option<&crate::world::human::ToponymySnapshot> {
         self.atlas()
             .map(super::atlas_display::AtlasFieldDocument::toponymy)
@@ -105,7 +105,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.presentation_source(),
             Self::Formation(document) => document.presentation_source(),
-            Self::CivAtlas(document) => document.presentation_source(),
+            Self::SekaiAtlas(document) => document.presentation_source(),
         }
     }
 
@@ -114,7 +114,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.surface(),
             Self::Formation(document) => document.surface(),
-            Self::CivAtlas(document) => document.surface(),
+            Self::SekaiAtlas(document) => document.surface(),
         }
     }
 
@@ -122,14 +122,14 @@ impl SphericalWorldFieldDocument {
     pub fn natural_foundation(&self) -> Option<&SphericalNaturalFieldDocument> {
         match self {
             Self::NaturalFoundation(document) => Some(document),
-            Self::Formation(_) | Self::CivAtlas(_) => None,
+            Self::Formation(_) | Self::SekaiAtlas(_) => None,
         }
     }
 
     /// Returns the formation-product document when it is active.
     pub fn formation(&self) -> Option<&SphericalFormationFieldDocument> {
         match self {
-            Self::NaturalFoundation(_) | Self::CivAtlas(_) => None,
+            Self::NaturalFoundation(_) | Self::SekaiAtlas(_) => None,
             Self::Formation(document) => Some(document),
         }
     }
@@ -144,7 +144,7 @@ impl SphericalWorldFieldDocument {
     /// Borrows the published 12-month circulation snapshot when available.
     pub fn climate_snapshot(&self) -> Option<&crate::world::natural::GlobalCirculationSnapshot> {
         match self {
-            Self::CivAtlas(document) => Some(document.snapshot().climate()),
+            Self::SekaiAtlas(document) => Some(document.snapshot().climate()),
             Self::Formation(document) => Some(document.formation_climate()),
             Self::NaturalFoundation(_) => None,
         }
@@ -155,7 +155,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.catalog(),
             Self::Formation(document) => document.catalog(),
-            Self::CivAtlas(document) => document.catalog(),
+            Self::SekaiAtlas(document) => document.catalog(),
         }
     }
 
@@ -164,7 +164,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.diagnostics(),
             Self::Formation(document) => document.diagnostics(),
-            Self::CivAtlas(document) => document.diagnostics(),
+            Self::SekaiAtlas(document) => document.diagnostics(),
         }
     }
 
@@ -173,7 +173,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.preferred_field(),
             Self::Formation(document) => document.preferred_field(),
-            Self::CivAtlas(document) => document.preferred_field(),
+            Self::SekaiAtlas(document) => document.preferred_field(),
         }
     }
 
@@ -185,7 +185,7 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.preferred_range(field),
             Self::Formation(document) => document.preferred_range(field),
-            Self::CivAtlas(document) => document.preferred_range(field),
+            Self::SekaiAtlas(document) => document.preferred_range(field),
         }
     }
 
@@ -211,14 +211,14 @@ impl SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(_) => None,
             Self::Formation(document) => Some(document.quality_profile()),
-            Self::CivAtlas(document) => Some(document.quality_profile()),
+            Self::SekaiAtlas(document) => Some(document.quality_profile()),
         }
     }
 
     /// Returns the build-time authoring-compliance summary for product panels.
     pub fn area_summary(&self) -> SphericalWorldAreaSummary {
         match self {
-            Self::CivAtlas(_) => SphericalWorldAreaSummary::CivAtlas,
+            Self::SekaiAtlas(_) => SphericalWorldAreaSummary::SekaiAtlas,
             Self::NaturalFoundation(document) => {
                 SphericalWorldAreaSummary::NaturalFoundation(*document.area_summary())
             }
@@ -233,7 +233,7 @@ impl SphericalWorldFieldDocument {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SphericalWorldAreaSummary {
     /// Independent Atlas summary is read directly from its published snapshot.
-    CivAtlas,
+    SekaiAtlas,
     /// Legacy natural-foundation compliance (land target driven).
     NaturalFoundation(super::spherical_natural_display::SphericalNaturalAreaSummary),
     /// Formation-product compliance (selected sea-level driver, conserved crust).
@@ -245,7 +245,7 @@ impl FieldDocument for SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.catalog(),
             Self::Formation(document) => document.catalog(),
-            Self::CivAtlas(document) => document.catalog(),
+            Self::SekaiAtlas(document) => document.catalog(),
         }
     }
 
@@ -253,7 +253,7 @@ impl FieldDocument for SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.diagnostics(),
             Self::Formation(document) => document.diagnostics(),
-            Self::CivAtlas(document) => document.diagnostics(),
+            Self::SekaiAtlas(document) => document.diagnostics(),
         }
     }
 
@@ -261,7 +261,7 @@ impl FieldDocument for SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.preferred_field(),
             Self::Formation(document) => document.preferred_field(),
-            Self::CivAtlas(document) => document.preferred_field(),
+            Self::SekaiAtlas(document) => document.preferred_field(),
         }
     }
 
@@ -272,7 +272,7 @@ impl FieldDocument for SphericalWorldFieldDocument {
         match self {
             Self::NaturalFoundation(document) => document.preferred_range(field),
             Self::Formation(document) => document.preferred_range(field),
-            Self::CivAtlas(document) => document.preferred_range(field),
+            Self::SekaiAtlas(document) => document.preferred_range(field),
         }
     }
 }
@@ -1851,7 +1851,7 @@ pub struct SphericalWorldBuildRequest {
 /// Chain selection for one world-build request.
 pub enum SphericalWorldBuildTarget {
     /// Fully authored Atlas request, including the checked root seed and M4 human mode.
-    CivAtlas {
+    SekaiAtlas {
         /// Authored terrain, water, and climate request.
         terrain: crate::generators::natural::AtlasTerrainRequest,
         /// M4 human-geography driver mode (`Civilization` vs `Geographic`).
@@ -1911,11 +1911,13 @@ pub(super) fn run_spherical_world_build_observed(
         ),
     };
     match request.target {
-        SphericalWorldBuildTarget::CivAtlas {
+        SphericalWorldBuildTarget::SekaiAtlas {
             terrain: atlas,
             human_mode,
         } => {
-            use crate::generators::human::{civ_atlas_world_graph, HumanGeographyRequestArtifact};
+            use crate::generators::human::{
+                sekai_atlas_world_graph, HumanGeographyRequestArtifact,
+            };
             use crate::generators::natural::AtlasTerrainRequestArtifact;
             let mut external = ExternalArtifacts::new();
             external.insert(
@@ -1925,10 +1927,10 @@ pub(super) fn run_spherical_world_build_observed(
             external.insert(HumanGeographyRequestArtifact::new(human_mode))?;
             WorldBuildPhase::Graph.enter(phase);
             let graph_timing = observation.map(|o| o.span(BuildPhase::Graph, Some(1)));
-            // Keep enough entries for 5-stage Civ Atlas graphs (AtlasTerrain + MetallogenicEnv + Habitat + Civilization + M2/M3/M4).
+            // Keep enough entries for 6-stage Sekai Atlas graphs (AtlasTerrain + MetallogenicEnv + Habitat + Civilization + SettlementRoute + Toponymy).
             let mut private_cache =
                 MemoryStageCache::with_max_entries(6).expect("six cache entries are valid");
-            let outcome = BuildEngine::new(civ_atlas_world_graph()?).build_with_cancellation(
+            let outcome = BuildEngine::new(sekai_atlas_world_graph()?).build_with_cancellation(
                 request.root_seed,
                 external,
                 &mut private_cache,
@@ -1940,7 +1942,7 @@ pub(super) fn run_spherical_world_build_observed(
             let document = super::atlas_display::AtlasFieldDocument::from_build_outcome(&outcome)
                 .map_err(SphericalPresentationError::Atlas)?;
             assemble_spherical_candidate(
-                Arc::new(SphericalWorldFieldDocument::CivAtlas(Arc::new(document))),
+                Arc::new(SphericalWorldFieldDocument::SekaiAtlas(Arc::new(document))),
                 outcome.report,
                 request.view_state,
                 &request.requested_state,

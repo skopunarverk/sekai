@@ -797,7 +797,7 @@ fn persisted_origin_defaults_new_apps_and_missing_tags_to_spherical() {
 
     assert_eq!(app.world_origin(), PersistedWorldOrigin::SphericalV1);
     // New interactive worlds use Atlas; old persisted files below retain their old source.
-    assert_eq!(app.runtime_graph(), AppRuntimeGraph::CivAtlas);
+    assert_eq!(app.runtime_graph(), AppRuntimeGraph::SekaiAtlas);
     assert_eq!(
         encoded["inputs"]["atlas_shape"]["cells"],
         civ_atlas_terrain::TerrainShape::default().cells

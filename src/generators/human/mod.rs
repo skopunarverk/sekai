@@ -9,6 +9,7 @@ mod habitat;
 mod resource_trade;
 mod routing;
 mod settlements;
+pub mod sovereignty_partition;
 mod toponymy;
 mod water_routing;
 
@@ -42,6 +43,7 @@ pub use city_plan::{
 pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};
+pub(crate) use resource_trade::wonders::WonderAtlas;
 pub use resource_trade::{ResourceTradeGenerationError, ResourceTradeGenerator};
 pub use routing::{build_route_network, RouteBuildError};
 pub use toponymy::{ToponymyGenerationError, ToponymyGenerator};
@@ -707,7 +709,7 @@ impl Stage for ToponymyStage {
     }
 }
 
-/// Composed Civ Atlas world graph combining untouched natural stages
+/// Composed Sekai Atlas world graph combining untouched natural stages
 /// with the parallel M1 (`HabitatStage`), M4 (`CivilizationStage`),
 /// M2/M3a/M4 (`SettlementRouteStage`), and M5 (`ToponymyStage`) stages.
 ///
@@ -717,7 +719,7 @@ impl Stage for ToponymyStage {
 /// # Errors
 ///
 /// Returns [`GraphError`] if static stage declarations are inconsistent.
-pub fn civ_atlas_world_graph() -> Result<StageGraph, GraphError> {
+pub fn sekai_atlas_world_graph() -> Result<StageGraph, GraphError> {
     StageGraphBuilder::new()
         .external::<AtlasTerrainRequestArtifact>()
         .external::<HumanGeographyRequestArtifact>()
@@ -735,15 +737,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civ_atlas_world_graph_contains_natural_and_human_m1_to_m5_stages() {
-        let graph = civ_atlas_world_graph().expect("composed Civ Atlas graph");
+    fn sekai_atlas_world_graph_contains_natural_and_human_m1_to_m5_stages() {
+        let graph = sekai_atlas_world_graph().expect("composed Sekai Atlas graph");
         let stages: Vec<(&str, &str, u32)> = graph
             .descriptors()
             .iter()
             .map(|d| (d.namespace(), d.id().as_str(), d.version()))
             .collect();
         assert_eq!(stages.len(), 6);
-        assert_eq!(stages[0].0, "sekai.civ-atlas");
+        assert_eq!(stages[0].0, "sekai.atlas");
         assert_eq!(stages[0].1, "natural.atlas-terrain-current");
         assert!(stages.contains(&(
             "sekai.human",

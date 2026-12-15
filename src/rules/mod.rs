@@ -11,17 +11,29 @@ mod manifest;
 mod registry;
 mod resolution;
 mod tectonics;
+mod wonders;
+
+pub(crate) use wonders::is_builtin_wonder_pack;
+pub use wonders::{
+    ResolvedWonderDefinition, WonderAccent, WonderCategory, WonderDefinition, WonderDefinitionData,
+    WonderDefinitionKey, WonderEffect, WonderExtremum, WonderPlacementRule, WonderResourceSelector,
+    WonderRuleError, WonderRuleResolution, WonderSurfaceDomain, WonderTransportMode,
+    WorldRuleSettings, WorldSettingPreset, AUTHOR_CUSTOM_WONDERS_PACK_ID,
+    BUILTIN_WONDERS_FANTASY_GATES_PACK_ID, BUILTIN_WONDERS_NATURAL_PACK_ID,
+    BUILTIN_WONDERS_WORKS_PACK_ID, MAX_WONDER_NAME_CHARS, MAX_WONDER_PACK_BYTES,
+    MAX_WONDER_SUMMARY_CHARS, WONDER_RULE_RESOLUTION_SCHEMA_V1,
+};
 
 pub use builtin::{
-    core_capability_registry, default_rule_pack_set, earthlike_rule_pack, BuiltinRuleError,
-    EARTHLIKE_RULE_PACK_ID,
+    atlas_content_capability_registry, core_capability_registry, default_rule_pack_set,
+    earthlike_rule_pack, BuiltinRuleError, EARTHLIKE_RULE_PACK_ID,
 };
 pub use capability::{
     climate_model_capability_id, geologic_model_capability_id, hydro_erosion_model_capability_id,
-    tectonic_controls_capability_id, tectonic_model_capability_id, CapabilityCardinality,
-    CapabilityContribution, CapabilityDescriptor, CapabilityRegistry, CapabilityRegistryBuilder,
-    CapabilityRegistryError, ClimateModel, GeologicModel, HydroErosionModel, RulePackKind,
-    TectonicModel,
+    tectonic_controls_capability_id, tectonic_model_capability_id,
+    wonder_definitions_capability_id, CapabilityCardinality, CapabilityContribution,
+    CapabilityDescriptor, CapabilityRegistry, CapabilityRegistryBuilder, CapabilityRegistryError,
+    ClimateModel, GeologicModel, HydroErosionModel, RulePackKind, TectonicModel,
 };
 pub use climate::{
     ClimateRuleResolution, ClimateRuleResolutionError, ClimateRuleResolver,
