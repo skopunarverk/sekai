@@ -1077,8 +1077,8 @@ fn run() -> Result<(), String> {
         let hierarchy = sovereignty_partition::partition(cells, args.partition, &atlas_id, args.seed)
             .map_err(|e| e.to_string())?;
         publish_json(&args.out_dir, HIERARCHY_FILE, &hierarchy)?;
-        let [l1, l2, l3] = hierarchy.counts();
-        println!("主权分区 L1/L2/L3 = {l1}/{l2}/{l3}");
+        let [l1, l2, l3, l4, l5] = hierarchy.counts();
+        println!("主权五级分区 outpost/territory/district/sector/region = {l1}/{l2}/{l3}/{l4}/{l5}");
         Some(HIERARCHY_FILE.to_owned())
     } else {
         None

@@ -147,23 +147,23 @@ pub enum PartitionError {
     Cell(i32, i32),
     /// 对应层级无可分配编号。
     #[error("主权分区数量 {0} 超过编号范围 {1}..={2}")]
-    Capacity(usize, u32, u32),
+    Capacity(usize, u16, u16),
     /// 生成的分区不连通。
     #[error("主权分区 {0} 不连通")]
-    Disconnected(u32),
+    Disconnected(u16),
     /// 全区没有可用的实测干地。
     #[error("主权分区 {0} 无干地锚点")]
-    NoDryAnchor(u32),
+    NoDryAnchor(u16),
 }
 
 #[derive(Debug, Serialize)]
 struct Zone {
-    zone_id: u32,
+    zone_id: u16,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    parent_zone_id: Option<u32>,
+    parent_zone_id: Option<u16>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    child_zone_ids: Vec<u32>,
+    child_zone_ids: Vec<u16>,
     security_tier: &'static str,
     tax_bps: u16,
     land_policy: BTreeMap<String, ()>,
@@ -994,46 +994,47 @@ impl Work {
 
 #[derive(Clone, Copy)]
 struct Level {
-    first: u32,
-    last: u32,
+    first: u16,
+    last: u16,
     suffix: &'static str,
 }
 
-const OUTPOST: Level = Level {
-    first: 100_001,
-    last: 299_999,
-    suffix: "聚落",
-};
+// 全部五级严格落在 u16 (1..=65535) 内，与服务端/线协议 zone_id 一致，1..=999 保留给手工城市。
 const TERRITORY: Level = Level {
     first: 1_001,
-    last: 29_999,
+    last: 19_999,
     suffix: "",
 };
+const OUTPOST: Level = Level {
+    first: 20_001,
+    last: 55_999,
+    suffix: "聚落",
+};
 const DISTRICT: Level = Level {
-    first: 30_001,
-    last: 49_999,
+    first: 56_001,
+    last: 61_999,
     suffix: "管区",
 };
 const SECTOR: Level = Level {
-    first: 70_001,
-    last: 89_999,
+    first: 62_001,
+    last: 64_499,
     suffix: "辖区",
 };
 const REGION: Level = Level {
-    first: 50_001,
-    last: 69_999,
+    first: 64_501,
+    last: u16::MAX,
     suffix: "大区",
 };
 
 impl Level {
     fn check(self, count: usize) -> Result<(), PartitionError> {
-        if count > (self.last - self.first) as usize + 1 {
+        if count > usize::from(self.last - self.first) + 1 {
             return Err(PartitionError::Capacity(count, self.first, self.last));
         }
         Ok(())
     }
 
-    fn name(self, seed: u32, id: u32, biome: u8, mean: f64) -> String {
+    fn name(self, seed: u32, id: u16, biome: u8, mean: f64) -> String {
         let hash = blake3::hash(format!("{seed}/{}/{id}/{biome}/{mean}", self.first).as_bytes());
         let prefix = [
             "青", "白", "苍", "霜", "云", "月", "暮", "寒", "金", "赤", "松", "银", "星", "晴",
@@ -1085,7 +1086,7 @@ impl Grid {
         let mut zones = Vec::with_capacity(regions.len());
         let mut names = BTreeMap::new();
         for (idx, r) in regions.iter_mut().enumerate() {
-            let zone_id = level.first + idx as u32;
+            let zone_id = level.first + idx as u16;
             r.sort_unstable();
             let suggested_hub_anchor = self.pick_hub_anchor(r, &labels, &mut depth, zone_id)?;
             let mut biomes = [0usize; 256];
@@ -1140,7 +1141,7 @@ impl Grid {
         r: &Region,
         labels: &[usize],
         depth: &mut [usize],
-        zone_id: u32,
+        zone_id: u16,
     ) -> Result<[i32; 3], PartitionError> {
         let start = r[0];
         let mut queue = VecDeque::from([start]);
@@ -1673,7 +1674,7 @@ mod tests {
     #[test]
     fn id_ranges_reject_excess_without_wrapping() {
         for level in [OUTPOST, TERRITORY, DISTRICT, SECTOR, REGION] {
-            let capacity = (level.last - level.first) as usize + 1;
+            let capacity = usize::from(level.last - level.first) + 1;
             assert!(level.check(capacity).is_ok());
             assert!(matches!(
                 level.check(capacity + 1),
