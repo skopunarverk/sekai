@@ -264,9 +264,9 @@ fn validate_cell(c: &UnitCellSample) -> bool {
         && (i32::MIN as f64..=i32::MAX as f64).contains(&f64::from(c.bed_m.round()))
         && c.zx.checked_mul(UNIT_M).is_some()
         && c.zz.checked_mul(UNIT_M).is_some()
-        && !c.anchor_pos.is_some_and(|[x, _, z]| {
-            x.div_euclid(UNIT_M) != c.zx || z.div_euclid(UNIT_M) != c.zz
-        })
+        && !c
+            .anchor_pos
+            .is_some_and(|[x, _, z]| x.div_euclid(UNIT_M) != c.zx || z.div_euclid(UNIT_M) != c.zz)
 }
 
 /// 填平完全被陆地包围且不超过 `max_hole` 格的内陆针孔（如 1–4 格细溪/道路坑）。
@@ -335,7 +335,10 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(mut cells: Vec<UnitCellSample>, config: PartitionConfig) -> Result<Self, PartitionError> {
+    fn new(
+        mut cells: Vec<UnitCellSample>,
+        config: PartitionConfig,
+    ) -> Result<Self, PartitionError> {
         cells.sort_unstable_by_key(|c| (c.zx, c.zz));
         for pair in cells.windows(2) {
             if (pair[0].zx, pair[0].zz) == (pair[1].zx, pair[1].zz) {
@@ -1413,11 +1416,9 @@ mod tests {
             .flat_map(|x| (0..12).map(move |z| land(x, z)))
             .collect();
         for c in &mut cells {
-            if matches!((c.zx, c.zz), (3, 3) | (4, 3)) {
-                *c = water(c.zx, c.zz);
-            } else if (7..10).contains(&c.zx) && (7..10).contains(&c.zz) {
-                *c = water(c.zx, c.zz);
-            } else if matches!((c.zx, c.zz), (0, 5) | (1, 5)) {
+            let is_water = matches!((c.zx, c.zz), (3, 3) | (4, 3) | (0, 5) | (1, 5))
+                || ((7..10).contains(&c.zx) && (7..10).contains(&c.zz));
+            if is_water {
                 *c = water(c.zx, c.zz);
             }
         }

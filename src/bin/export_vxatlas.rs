@@ -57,10 +57,9 @@ use sekai::{
             site_climatology_fingerprint, AtlasMicroDetail, AtlasTerrainSnapshot,
             MineralCatalogSpec, MineralGenesis, MineralGrade, MineralLayerSnapshot,
             NaturalQualityProfile, SiteClimatologySource, SiteRegion, SiteTerrainSource,
-            SurfaceWaterKind, UnepAridityIndex, ATLAS_FINE_SCALE,
-            CONTINENTAL_SHELF_MAX_DEPTH_M, DEFAULT_SITE_CLIMATOLOGY_GRID_DIM,
-            EARTH_WATER_REFERENCE_RADIUS_M, MAX_SITE_CLIMATOLOGY_GRID_DIM,
-            MIN_SITE_CLIMATOLOGY_GRID_DIM,
+            SurfaceWaterKind, UnepAridityIndex, ATLAS_FINE_SCALE, CONTINENTAL_SHELF_MAX_DEPTH_M,
+            DEFAULT_SITE_CLIMATOLOGY_GRID_DIM, EARTH_WATER_REFERENCE_RADIUS_M,
+            MAX_SITE_CLIMATOLOGY_GRID_DIM, MIN_SITE_CLIMATOLOGY_GRID_DIM,
         },
         spatial::{gnomonic_forward, gnomonic_inverse, latitude_longitude_radians, UnitVector3},
         CellId,
@@ -659,7 +658,9 @@ fn world_bounds(args: &CliArgs) -> Result<[i32; 4], String> {
         }
         args.partition.validate().map_err(|e| e.to_string())?;
         if args.grid_step_m > UNIT_M {
-            return Err(format!("主权格采样间距不得超过 {UNIT_M} m，可用 --no-sovereignty 跳过"));
+            return Err(format!(
+                "主权格采样间距不得超过 {UNIT_M} m，可用 --no-sovereignty 跳过"
+            ));
         }
         for threshold in [args.water_threshold, args.road_threshold] {
             if !(0.0 < threshold && threshold <= 1.0) {
@@ -769,8 +770,9 @@ fn run() -> Result<(), String> {
             &cancel,
         )
         .map_err(|e| format!("SettlementRouteGenerator::generate failed: {e}"))?;
-        let toponymy = ToponymyGenerator::generate(snapshot, &civ, &sr, u64::from(args.seed), &cancel)
-            .map_err(|e| format!("ToponymyGenerator::generate failed: {e}"))?;
+        let toponymy =
+            ToponymyGenerator::generate(snapshot, &civ, &sr, u64::from(args.seed), &cancel)
+                .map_err(|e| format!("ToponymyGenerator::generate failed: {e}"))?;
         Some(HumanContext {
             habitat,
             civ,
@@ -897,7 +899,11 @@ fn run() -> Result<(), String> {
         );
         physics_report.erosion_mean_incision_m = erosion.mean_incision_m;
         physics_report.erosion_max_incision_m = erosion.max_incision_m;
-        calibrate_parent_cell_bias(&mut grid, args.sea_level_m as f32, 24.0 * args.vertical_scale as f32);
+        calibrate_parent_cell_bias(
+            &mut grid,
+            args.sea_level_m as f32,
+            24.0 * args.vertical_scale as f32,
+        );
     }
 
     // 阶段 2：主干河网单调不增水面曲线构造与河谷下切。
@@ -983,15 +989,7 @@ fn run() -> Result<(), String> {
         .par_iter()
         .map(|&(tx, tz)| {
             write_one_tile_v2(
-                &grid,
-                grid_w,
-                tx,
-                tz,
-                tx_min,
-                tz_min,
-                tile_cells,
-                side,
-                &tiles_dir,
+                &grid, grid_w, tx, tz, tx_min, tz_min, tile_cells, side, &tiles_dir,
             )
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1065,41 +1063,42 @@ fn run() -> Result<(), String> {
         .atlas_id
         .take()
         .unwrap_or_else(|| format!("sekai-v2-seed{}-{}", args.seed, &fp_hex[..12]));
-    let world_key = args
-        .world_key
-        .clone()
-        .unwrap_or_else(|| atlas_id.clone());
+    let world_key = args.world_key.clone().unwrap_or_else(|| atlas_id.clone());
     let anchor_cell = nearest_surface_cell(snapshot, anchor);
     let half_extent_m = args.half_tiles * args.tile_size_m;
 
     let sovereignty_hierarchy_file = if args.include_sovereignty {
         let cells = sovereignty_samples(&grid, grid_w, [bounds[0], bounds[1]], &args);
-        let hierarchy = sovereignty_partition::partition(cells, args.partition, &atlas_id, args.seed)
-            .map_err(|e| e.to_string())?;
+        let hierarchy =
+            sovereignty_partition::partition(cells, args.partition, &atlas_id, args.seed)
+                .map_err(|e| e.to_string())?;
         publish_json(&args.out_dir, HIERARCHY_FILE, &hierarchy)?;
         let [l1, l2, l3, l4, l5] = hierarchy.counts();
-        println!("主权五级分区 outpost/territory/district/sector/region = {l1}/{l2}/{l3}/{l4}/{l5}");
+        println!(
+            "主权五级分区 outpost/territory/district/sector/region = {l1}/{l2}/{l3}/{l4}/{l5}"
+        );
         Some(HIERARCHY_FILE.to_owned())
     } else {
         None
     };
 
-    let (site_climatology_file, site_climatology_blake3) = if let Some(grid_dim) = args.climatology_grid {
-        let (file, b3) = export_bundle_climatology(
-            &args.out_dir,
-            snapshot,
-            anchor_cell,
-            args.seed,
-            args.quality,
-            args.heading_deg,
-            args.horizontal_scale,
-            f64::from(half_extent_m),
-            grid_dim,
-        )?;
-        (Some(file), Some(b3))
-    } else {
-        (None, None)
-    };
+    let (site_climatology_file, site_climatology_blake3) =
+        if let Some(grid_dim) = args.climatology_grid {
+            let (file, b3) = export_bundle_climatology(
+                &args.out_dir,
+                snapshot,
+                anchor_cell,
+                args.seed,
+                args.quality,
+                args.heading_deg,
+                args.horizontal_scale,
+                f64::from(half_extent_m),
+                grid_dim,
+            )?;
+            (Some(file), Some(b3))
+        } else {
+            (None, None)
+        };
 
     let city_plans = if args.export_city_plans {
         if let Some(h) = human.as_ref() {
@@ -1303,8 +1302,7 @@ fn export_bundle_city_plans(
         return Ok(Vec::new());
     }
     let plans_dir = out_dir.join("city_plans");
-    fs::create_dir_all(&plans_dir)
-        .map_err(|e| format!("create {}: {e}", plans_dir.display()))?;
+    fs::create_dir_all(&plans_dir).map_err(|e| format!("create {}: {e}", plans_dir.display()))?;
     let mut entries = Vec::with_capacity(settlements.len());
     for s in settlements {
         let sid = SettlementId::new(s.id);
@@ -1420,7 +1418,9 @@ fn sample_planar_grid(
             let mut dirs = Vec::with_capacity(grid_w);
             for gx in 0..grid_w {
                 let wx = origin_wx + (gx as f64) * step_m;
-                dirs.push(game_to_sphere(anchor, wx, wz, scale_rad_per_m, heading_rad).components());
+                dirs.push(
+                    game_to_sphere(anchor, wx, wz, scale_rad_per_m, heading_rad).components(),
+                );
             }
 
             let mut row = Vec::with_capacity(grid_w);
@@ -1431,7 +1431,8 @@ fn sample_planar_grid(
                 for (gx, s) in refined.into_iter().enumerate() {
                     let wx = origin_wx + (gx as f64) * step_m;
                     let cell = s.source_cell;
-                    let bed_m = s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m);
+                    let bed_m =
+                        s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m);
                     let water_m = s
                         .water_surface_elevation_m
                         .map(|w| w * args.vertical_scale + f64::from(args.sea_level_m));
@@ -1484,7 +1485,8 @@ fn sample_planar_grid(
                         meta_env,
                         cell,
                     );
-                    let moisture = ((s.annual_precip_mm / 2400.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let moisture =
+                        ((s.annual_precip_mm / 2400.0).clamp(0.0, 1.0) * 255.0).round() as u8;
                     let forest = map_forest_density_v2(
                         s.water,
                         flags,
@@ -1536,7 +1538,8 @@ fn sample_planar_grid(
                 for (gx, s) in raw.into_iter().enumerate() {
                     let wx = origin_wx + (gx as f64) * step_m;
                     let cell = s.source_cell;
-                    let bed_m = s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m);
+                    let bed_m =
+                        s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m);
                     let water_m = s
                         .water_surface_elevation_m
                         .map(|w| w * args.vertical_scale + f64::from(args.sea_level_m));
@@ -1596,7 +1599,8 @@ fn sample_planar_grid(
                         meta_env,
                         cell,
                     );
-                    let moisture = ((annual_precip_mm / 2400.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    let moisture =
+                        ((annual_precip_mm / 2400.0).clamp(0.0, 1.0) * 255.0).round() as u8;
                     let forest = map_forest_density_v2(
                         s.water,
                         flags,
@@ -1677,7 +1681,8 @@ fn project_mineral_deposits(
             continue;
         }
         let spec = &catalog.species[dep.species_index];
-        let (mineral_class, base_boost) = map_mineral_species_to_class(&dep.species_id, dep.dominant_genesis);
+        let (mineral_class, base_boost) =
+            map_mineral_species_to_class(&dep.species_id, dep.dominant_genesis);
         let grade_boost: u8 = match dep.grade {
             MineralGrade::Poor => 4,
             MineralGrade::Moderate => 8,
@@ -1689,9 +1694,18 @@ fn project_mineral_deposits(
         let radius_m = (380.0 + f64::from(dep.size_index) * 11.0).clamp(400.0, 1500.0);
         let surface_y_m = if let Some(detail) = micro_detail {
             detail
-                .sample_refined_surface_batch(snapshot, &[dep.position.components()], leaf_edge_m, &|| false)
+                .sample_refined_surface_batch(
+                    snapshot,
+                    &[dep.position.components()],
+                    leaf_edge_m,
+                    &|| false,
+                )
                 .ok()
-                .and_then(|v| v.first().map(|s| s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m)))
+                .and_then(|v| {
+                    v.first().map(|s| {
+                        s.bed_elevation_m * args.vertical_scale + f64::from(args.sea_level_m)
+                    })
+                })
                 .unwrap_or(f64::from(args.sea_level_m))
         } else {
             snapshot
@@ -1776,13 +1790,19 @@ fn compute_mineral_pack(
 
     if let Some(env) = meta_env {
         let candidates: [(u8, f32); 7] = [
-            (MIN_CLASS_COAL, env.genesis_value(MineralGenesis::SedimentaryBasin, cell)),
+            (
+                MIN_CLASS_COAL,
+                env.genesis_value(MineralGenesis::SedimentaryBasin, cell),
+            ),
             (
                 MIN_CLASS_COPPER,
                 env.genesis_value(MineralGenesis::SubductionArc, cell)
                     .max(env.genesis_value(MineralGenesis::OceanicRidge, cell)),
             ),
-            (MIN_CLASS_IRON, env.genesis_value(MineralGenesis::CratonShield, cell)),
+            (
+                MIN_CLASS_IRON,
+                env.genesis_value(MineralGenesis::CratonShield, cell),
+            ),
             (
                 MIN_CLASS_GOLD,
                 env.genesis_value(MineralGenesis::CollisionOrogen, cell)
@@ -1795,7 +1815,8 @@ fn compute_mineral_pack(
             ),
             (
                 MIN_CLASS_VOLCANIC,
-                env.genesis_value(MineralGenesis::VolcanicHotspot, cell).max(volcanic * 0.9),
+                env.genesis_value(MineralGenesis::VolcanicHotspot, cell)
+                    .max(volcanic * 0.9),
             ),
             (MIN_CLASS_NONE, 0.0),
         ];
@@ -1856,14 +1877,15 @@ fn compute_subsurface_pack(
     let karst = (litho_base * wet_mod * perm_mod).round().clamp(1.0, 15.0) as u8;
 
     // 高 4 位：次瓦片微起伏权重（AtlasMicroDetail 开启时仅留 1..28m 精细粗糙度，避免重复叠大丘陵）。
-    let micro_weight = if water != SurfaceWaterKind::DryLand || flags & (FLAG_FLATTEN | FLAG_VALLEY) != 0 {
-        0u8
-    } else if micro_detail_enabled {
-        let t = (local_relief / 0.04).clamp(0.0, 1.0);
-        (4.0 + 11.0 * t).round().clamp(2.0, 15.0) as u8
-    } else {
-        12u8
-    };
+    let micro_weight =
+        if water != SurfaceWaterKind::DryLand || flags & (FLAG_FLATTEN | FLAG_VALLEY) != 0 {
+            0u8
+        } else if micro_detail_enabled {
+            let t = (local_relief / 0.04).clamp(0.0, 1.0);
+            (4.0 + 11.0 * t).round().clamp(2.0, 15.0) as u8
+        } else {
+            12u8
+        };
 
     ((micro_weight & 0x0F) << 4) | (karst & 0x0F)
 }
@@ -1893,17 +1915,23 @@ fn build_monotonic_rivers(
     let mut node_elev: HashMap<u32, f64> = HashMap::new();
     let mut pinned_nodes: HashMap<u32, f64> = HashMap::new();
     for seg in snapshot.rivers() {
-        for (cell_id, ep) in [(seg.from_cell, seg.endpoints[0]), (seg.to_cell, seg.endpoints[1])] {
+        for (cell_id, ep) in [
+            (seg.from_cell, seg.endpoints[0]),
+            (seg.to_cell, seg.endpoints[1]),
+        ] {
             node_elev.entry(cell_id).or_insert_with(|| {
                 let c = cell_id as usize;
-                let base_m = f64::from(fields.exposed_elevation_m()[c]) * args.vertical_scale + sea_m;
+                let base_m =
+                    f64::from(fields.exposed_elevation_m()[c]) * args.vertical_scale + sea_m;
                 if fields.ocean_fraction()[c] >= 0.5 && fields.dry_fraction()[c] <= 0.2 {
                     pinned_nodes.insert(cell_id, sea_m);
                     return sea_m;
                 }
                 if let Ok(dir) = UnitVector3::new(ep[0], ep[1], ep[2]) {
                     if let Some((wx, wz)) = sphere_to_game(anchor, dir, m_per_rad, heading_rad) {
-                        if let Some(cell_sample) = sample_grid_bilinear(grid, grid_w, grid_h, origin_wx, origin_wz, step_m, wx, wz) {
+                        if let Some(cell_sample) = sample_grid_bilinear(
+                            grid, grid_w, grid_h, origin_wx, origin_wz, step_m, wx, wz,
+                        ) {
                             if cell_sample.water_m.is_finite() {
                                 pinned_nodes.insert(cell_id, f64::from(cell_sample.water_m));
                                 return f64::from(cell_sample.water_m);
@@ -1945,10 +1973,18 @@ fn build_monotonic_rivers(
     let pad_box = 256.0;
 
     for seg in snapshot.rivers() {
-        let Ok(a_dir) = UnitVector3::new(seg.endpoints[0][0], seg.endpoints[0][1], seg.endpoints[0][2]) else {
+        let Ok(a_dir) = UnitVector3::new(
+            seg.endpoints[0][0],
+            seg.endpoints[0][1],
+            seg.endpoints[0][2],
+        ) else {
             continue;
         };
-        let Ok(b_dir) = UnitVector3::new(seg.endpoints[1][0], seg.endpoints[1][1], seg.endpoints[1][2]) else {
+        let Ok(b_dir) = UnitVector3::new(
+            seg.endpoints[1][0],
+            seg.endpoints[1][1],
+            seg.endpoints[1][2],
+        ) else {
             continue;
         };
         let (Some((ax, az)), Some((bx, bz))) = (
@@ -2924,7 +2960,11 @@ fn apply_human_geography(
     m_per_rad: f64,
     heading_rad: f64,
     args: &CliArgs,
-) -> (Vec<ProjectedSettlement>, Vec<ProjectedPass>, Vec<ProjectedRoadVector>) {
+) -> (
+    Vec<ProjectedSettlement>,
+    Vec<ProjectedPass>,
+    Vec<ProjectedRoadVector>,
+) {
     let step_m = f64::from(args.grid_step_m);
     let cells = snapshot.surface().cells();
 
@@ -2947,7 +2987,19 @@ fn apply_human_geography(
         {
             continue;
         }
-        let target_y_m = flatten_disk(grid, grid_w, grid_h, origin_wx, origin_wz, step_m, wx, wz, plateau_r, skirt_r, f64::from(args.sea_level_m));
+        let target_y_m = flatten_disk(
+            grid,
+            grid_w,
+            grid_h,
+            origin_wx,
+            origin_wz,
+            step_m,
+            wx,
+            wz,
+            plateau_r,
+            skirt_r,
+            f64::from(args.sea_level_m),
+        );
         let name = human.toponymy.settlement_name(s.id);
         let culture_zh = s
             .culture_id
@@ -3052,7 +3104,8 @@ fn apply_human_geography(
                 continue;
             }
             touches_window = true;
-            let seed_hash = (u64::from(edge[0].raw()) << 32) ^ u64::from(edge[1].raw()) ^ 0x524f_4144;
+            let seed_hash =
+                (u64::from(edge[0].raw()) << 32) ^ u64::from(edge[1].raw()) ^ 0x524f_4144;
             let wl = (len * 0.8).clamp(320.0, 1600.0);
             let amp = (0.06 * len).min(120.0);
             let pts = meander_polyline((ax, az), (bx, bz), wl, amp, seed_hash);
@@ -3084,7 +3137,15 @@ fn apply_human_geography(
         }
     }
 
-    grade_roads(grid, &road_subsegs, grid_w, grid_h, origin_wx, origin_wz, step_m);
+    grade_roads(
+        grid,
+        &road_subsegs,
+        grid_w,
+        grid_h,
+        origin_wx,
+        origin_wz,
+        step_m,
+    );
 
     (settlements, passes, road_vectors)
 }
@@ -3103,14 +3164,14 @@ fn flatten_disk(
     skirt_r: f64,
     sea_level_m: f64,
 ) -> f64 {
-    let gx0 = (((cx - skirt_r - origin_wx) / step_m).floor() as isize)
-        .clamp(0, grid_w as isize - 1) as usize;
-    let gx1 = (((cx + skirt_r - origin_wx) / step_m).ceil() as isize)
-        .clamp(0, grid_w as isize - 1) as usize;
-    let gz0 = (((cz - skirt_r - origin_wz) / step_m).floor() as isize)
-        .clamp(0, grid_h as isize - 1) as usize;
-    let gz1 = (((cz + skirt_r - origin_wz) / step_m).ceil() as isize)
-        .clamp(0, grid_h as isize - 1) as usize;
+    let gx0 = (((cx - skirt_r - origin_wx) / step_m).floor() as isize).clamp(0, grid_w as isize - 1)
+        as usize;
+    let gx1 = (((cx + skirt_r - origin_wx) / step_m).ceil() as isize).clamp(0, grid_w as isize - 1)
+        as usize;
+    let gz0 = (((cz - skirt_r - origin_wz) / step_m).floor() as isize).clamp(0, grid_h as isize - 1)
+        as usize;
+    let gz1 = (((cz + skirt_r - origin_wz) / step_m).ceil() as isize).clamp(0, grid_h as isize - 1)
+        as usize;
 
     // 取台地核心内干地高程中位数作为整平标高。
     let mut dry_heights = Vec::new();
@@ -3226,6 +3287,7 @@ fn grade_roads(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample_grid_bilinear(
     grid: &[GridCell],
     grid_w: usize,
@@ -3490,8 +3552,12 @@ fn write_vector_buckets(
     }
 
     for r in rivers {
-        let (mut min_x, mut max_x, mut min_z, mut max_z) =
-            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
         for p in &r.points {
             min_x = min_x.min(p[0]);
             max_x = max_x.max(p[0]);
@@ -3521,8 +3587,12 @@ fn write_vector_buckets(
     }
 
     for rd in roads {
-        let (mut min_x, mut max_x, mut min_z, mut max_z) =
-            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
         for p in &rd.points {
             min_x = min_x.min(p[0]);
             max_x = max_x.max(p[0]);
@@ -3549,8 +3619,12 @@ fn write_vector_buckets(
     }
 
     for cr in creeks {
-        let (mut min_x, mut max_x, mut min_z, mut max_z) =
-            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_x, mut max_x, mut min_z, mut max_z) = (
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        );
         for p in &cr.points {
             min_x = min_x.min(p[0]);
             max_x = max_x.max(p[0]);
@@ -3570,9 +3644,13 @@ fn write_vector_buckets(
     }
 
     for lk in lakes {
-        let Some((bx0, bx1, bz0, bz1)) =
-            bucket_range_for_bbox(lk.sample_x, lk.sample_x, lk.sample_z, lk.sample_z, world_bounds)
-        else {
+        let Some((bx0, bx1, bz0, bz1)) = bucket_range_for_bbox(
+            lk.sample_x,
+            lk.sample_x,
+            lk.sample_z,
+            lk.sample_z,
+            world_bounds,
+        ) else {
             continue;
         };
         for bz in bz0..=bz1 {
@@ -3618,13 +3696,14 @@ fn write_placement_buckets(
         bx: i32,
         bz: i32,
     ) -> &mut PlacementBucketPayload {
-        map.entry((bx, bz)).or_insert_with(|| PlacementBucketPayload {
-            bucket: [bx, bz],
-            bucket_size_m: VECTOR_BUCKET_M,
-            settlements: Vec::new(),
-            passes: Vec::new(),
-            mineral_deposits: Vec::new(),
-        })
+        map.entry((bx, bz))
+            .or_insert_with(|| PlacementBucketPayload {
+                bucket: [bx, bz],
+                bucket_size_m: VECTOR_BUCKET_M,
+                settlements: Vec::new(),
+                passes: Vec::new(),
+                mineral_deposits: Vec::new(),
+            })
     }
 
     for s in settlements {
@@ -3781,13 +3860,21 @@ fn resolve_anchor(
             .unwrap_or(0.0);
         let mineral_bonus = minerals
             .map(|m| {
-                let dep_b = if m.deposits_at_cell(cid).is_empty() { 0.0 } else { 1.2 };
+                let dep_b = if m.deposits_at_cell(cid).is_empty() {
+                    0.0
+                } else {
+                    1.2
+                };
                 let pot_b = f64::from(m.combined_potential()[idx]) * 0.5;
                 dep_b + pot_b
             })
             .unwrap_or(0.0);
-        let score =
-            temperate_bonus + coast_bonus + forest_bonus + relief_bonus + human_bonus + mineral_bonus;
+        let score = temperate_bonus
+            + coast_bonus
+            + forest_bonus
+            + relief_bonus
+            + human_bonus
+            + mineral_bonus;
         if best.is_none_or(|(b_score, _)| score > b_score) {
             best = Some((score, dir));
         }
@@ -3904,7 +3991,7 @@ fn map_biome_v2(
     if matches!(koppen, 8 | 9)
         && (12.0..=23.0).contains(&annual_temp_c)
         && annual_precip_mm >= 1000.0
-        && matches!(whittaker, 4 | 5 | 6)
+        && matches!(whittaker, 4..=6)
     {
         return 13; // 亚热带湿润竹/松/桃/柳林
     }
@@ -4205,10 +4292,16 @@ mod tests {
         args.half_tiles = 4;
         assert!(world_bounds(&args).is_err());
         args.include_sovereignty = false;
-        assert_eq!(world_bounds(&args).expect("兼容旧导出"), [-4000, -4000, 4000, 4000]);
+        assert_eq!(
+            world_bounds(&args).expect("兼容旧导出"),
+            [-4000, -4000, 4000, 4000]
+        );
         args.include_sovereignty = true;
         args.tile_size_m = UNIT_M;
-        assert_eq!(world_bounds(&args).expect("完整主权格"), [-128, -128, 128, 128]);
+        assert_eq!(
+            world_bounds(&args).expect("完整主权格"),
+            [-128, -128, 128, 128]
+        );
     }
 
     #[test]
@@ -4229,8 +4322,8 @@ mod tests {
         let cells = sovereignty_samples(&grid, 3, origin, &args);
         assert!(cells[0].land && cells[0].river_adjacent);
         assert_eq!(cells[0].anchor_pos, Some([-384, 346, -400]));
-        let hierarchy = sovereignty_partition::partition(cells, args.partition, "creek", 42)
-            .expect("存在干地");
+        let hierarchy =
+            sovereignty_partition::partition(cells, args.partition, "creek", 42).expect("存在干地");
         let json = serde_json::to_value(hierarchy).expect("有效层级");
         for level in ["outpost", "territory", "district", "sector", "region"] {
             assert_eq!(
@@ -4265,7 +4358,12 @@ mod tests {
             ..Default::default()
         };
         let mut grid = vec![dry_sample(); 25];
-        for (i, flag) in [(0, FLAG_OCEAN), (2, FLAG_LAKE), (10, FLAG_RIVER), (12, FLAG_ROAD)] {
+        for (i, flag) in [
+            (0, FLAG_OCEAN),
+            (2, FLAG_LAKE),
+            (10, FLAG_RIVER),
+            (12, FLAG_ROAD),
+        ] {
             grid[i].flags = flag;
             grid[i + 1].flags = flag;
         }
@@ -4280,7 +4378,9 @@ mod tests {
         args.water_threshold = 0.75;
         args.road_threshold = 0.75;
         let samples = sovereignty_samples(&grid, 5, origin, &args);
-        assert!(samples.iter().all(|c| c.land && c.mineral_class == MIN_CLASS_COPPER));
+        assert!(samples
+            .iter()
+            .all(|c| c.land && c.mineral_class == MIN_CLASS_COPPER));
         assert_eq!(unit_spans(-1, 1, 3), [(-1, 0..1), (0, 1..2)]);
     }
 
@@ -4378,7 +4478,12 @@ mod tests {
         let profile = enforce_monotonic_profile(&raw, 120.0, 64.0);
         assert_eq!(profile.len(), raw.len());
         for w in profile.windows(2) {
-            assert!(w[1] <= w[0] + 1e-9, "river water climbed uphill: {} -> {}", w[0], w[1]);
+            assert!(
+                w[1] <= w[0] + 1e-9,
+                "river water climbed uphill: {} -> {}",
+                w[0],
+                w[1]
+            );
         }
         assert!((profile[profile.len() - 1] - 64.0).abs() < 1e-6);
     }
@@ -4417,8 +4522,14 @@ mod tests {
         }
         let creeks = refine_planar_creeks(&mut grid, w, h, 0.0, 0.0, 8.0);
         let creek_cells = grid.iter().filter(|c| c.flags & FLAG_CREEK != 0).count();
-        assert!(creek_cells > 0, "expected refined tributary creek along V-valley floor");
-        assert!(!creeks.is_empty(), "expected extracted creek polyline vectors");
+        assert!(
+            creek_cells > 0,
+            "expected refined tributary creek along V-valley floor"
+        );
+        assert!(
+            !creeks.is_empty(),
+            "expected extracted creek polyline vectors"
+        );
         // 验证提取出的溪流折线高程沿下游单调不增。
         for cr in &creeks {
             for seg in cr.points.windows(2) {
@@ -4436,38 +4547,152 @@ mod tests {
     fn biome_v2_and_rock_v2_cover_extended_ecology_and_lithology() {
         // 极地冰川 EF -> 10
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::DryLand, 200.0, -10.0, -1.0, 400.0, 0, 14, 0.0, 0.0, 0.0, 1.0, 0.5, 0.0, false, UnepAridityIndex::Finite(1.0), 0.0),
+            map_biome_v2(
+                SurfaceWaterKind::DryLand,
+                200.0,
+                -10.0,
+                -1.0,
+                400.0,
+                0,
+                14,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.5,
+                0.0,
+                false,
+                UnepAridityIndex::Finite(1.0),
+                0.0
+            ),
             10
         );
         // 火山高地 -> 15
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::DryLand, 600.0, 10.0, 18.0, 800.0, 3, 9, 0.0, 0.0, 0.0, 1.0, 0.5, 0.65, false, UnepAridityIndex::Finite(1.0), 0.0),
+            map_biome_v2(
+                SurfaceWaterKind::DryLand,
+                600.0,
+                10.0,
+                18.0,
+                800.0,
+                3,
+                9,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.5,
+                0.65,
+                false,
+                UnepAridityIndex::Finite(1.0),
+                0.0
+            ),
             15
         );
         // 浅海大陆架 -> 14，深海 -> 0
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::Ocean, -50.0, 14.0, 20.0, 900.0, 4, 0, 1.0, 0.8, 0.0, 0.0, 0.5, 0.0, false, UnepAridityIndex::Finite(1.0), 0.0),
+            map_biome_v2(
+                SurfaceWaterKind::Ocean,
+                -50.0,
+                14.0,
+                20.0,
+                900.0,
+                4,
+                0,
+                1.0,
+                0.8,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                false,
+                UnepAridityIndex::Finite(1.0),
+                0.0
+            ),
             14
         );
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::Ocean, -2500.0, 14.0, 20.0, 900.0, 4, 0, 1.0, 0.0, 0.0, 0.0, 0.5, 0.0, false, UnepAridityIndex::Finite(1.0), 0.0),
+            map_biome_v2(
+                SurfaceWaterKind::Ocean,
+                -2500.0,
+                14.0,
+                20.0,
+                900.0,
+                4,
+                0,
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+                0.5,
+                0.0,
+                false,
+                UnepAridityIndex::Finite(1.0),
+                0.0
+            ),
             0
         );
         // 内流闭盆盐湖 -> 12
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::Lake, 120.0, 18.0, 28.0, 180.0, 8, 4, 0.0, 0.0, 0.6, 0.4, 0.5, 0.0, true, UnepAridityIndex::Finite(0.1), 0.6),
+            map_biome_v2(
+                SurfaceWaterKind::Lake,
+                120.0,
+                18.0,
+                28.0,
+                180.0,
+                8,
+                4,
+                0.0,
+                0.0,
+                0.6,
+                0.4,
+                0.5,
+                0.0,
+                true,
+                UnepAridityIndex::Finite(0.1),
+                0.6
+            ),
             12
         );
         // 亚热带湿润东方林 -> 13
         assert_eq!(
-            map_biome_v2(SurfaceWaterKind::DryLand, 180.0, 18.0, 27.0, 1500.0, 4, 9, 0.0, 0.0, 0.0, 1.0, 0.6, 0.0, false, UnepAridityIndex::Finite(1.5), 0.1),
+            map_biome_v2(
+                SurfaceWaterKind::DryLand,
+                180.0,
+                18.0,
+                27.0,
+                1500.0,
+                4,
+                9,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.6,
+                0.0,
+                false,
+                UnepAridityIndex::Finite(1.5),
+                0.1
+            ),
             13
         );
         // 石灰岩（大陆架邻近）与玄武岩/砂岩/花岗岩
-        assert_eq!(map_rock_province_v2(0.0, 0.0, 1, 0.25, 100.0, 7, None, 0), MAT_LIMESTONE);
-        assert_eq!(map_rock_province_v2(0.5, 0.0, 1, 0.0, 400.0, 15, None, 0), MAT_BASALT);
-        assert_eq!(map_rock_province_v2(0.0, 0.0, 1, 0.0, 200.0, 6, None, 0), MAT_SANDSTONE);
-        assert_eq!(map_rock_province_v2(0.0, 0.5, 1, 0.0, 500.0, 7, None, 0), MAT_GRANITE);
+        assert_eq!(
+            map_rock_province_v2(0.0, 0.0, 1, 0.25, 100.0, 7, None, 0),
+            MAT_LIMESTONE
+        );
+        assert_eq!(
+            map_rock_province_v2(0.5, 0.0, 1, 0.0, 400.0, 15, None, 0),
+            MAT_BASALT
+        );
+        assert_eq!(
+            map_rock_province_v2(0.0, 0.0, 1, 0.0, 200.0, 6, None, 0),
+            MAT_SANDSTONE
+        );
+        assert_eq!(
+            map_rock_province_v2(0.0, 0.5, 1, 0.0, 500.0, 7, None, 0),
+            MAT_GRANITE
+        );
     }
 
     #[test]
@@ -4515,9 +4740,18 @@ mod tests {
         }
 
         let stats = repair_planar_water_connectivity(&mut grid, w, h, sea, &[0.1], &[0.05]);
-        assert_eq!(stats.repaired_ocean_puddles, 2, "isolated ocean puddles must be cleared");
-        assert_eq!(stats.connected_bay_cells, 1, "connected low bay must be flooded");
-        assert_eq!(stats.repaired_lake_puddles, 2, "tiny isolated lake puddle must be cleared");
+        assert_eq!(
+            stats.repaired_ocean_puddles, 2,
+            "isolated ocean puddles must be cleared"
+        );
+        assert_eq!(
+            stats.connected_bay_cells, 1,
+            "connected low bay must be flooded"
+        );
+        assert_eq!(
+            stats.repaired_lake_puddles, 2,
+            "tiny isolated lake puddle must be cleared"
+        );
         assert_eq!(grid[bay_idx].flags & FLAG_OCEAN, FLAG_OCEAN);
         assert_eq!(grid[7 * w + 9].flags & FLAG_OCEAN, 0);
         assert!(grid[7 * w + 9].water_m.is_nan());
@@ -4552,13 +4786,23 @@ mod tests {
         grid[40 * w + 40].macro_bed_m = sea - 2.0;
         let before_valley = grid[24 * w + 24].bed_m;
         let stats = apply_stream_power_erosion(&mut grid, w, h, 8.0, sea, 1.0);
-        assert!(stats.mean_incision_m > 0.05, "expected real fluvial incision");
+        assert!(
+            stats.mean_incision_m > 0.05,
+            "expected real fluvial incision"
+        );
         assert!(stats.max_incision_m <= 28.5, "incision must remain bounded");
-        assert!(grid[24 * w + 24].bed_m < before_valley, "valley floor should incise");
+        assert!(
+            grid[24 * w + 24].bed_m < before_valley,
+            "valley floor should incise"
+        );
         // 所有原本高于海平面的干地格侵蚀后严格高于海平面，绝不误淹海岸。
         for (i, c) in grid.iter().enumerate() {
             if c.flags & FLAG_OCEAN == 0 && i != 40 * w + 40 {
-                assert!(c.bed_m >= sea + 0.09, "erosion undercut sea level: {}", c.bed_m);
+                assert!(
+                    c.bed_m >= sea + 0.09,
+                    "erosion undercut sea level: {}",
+                    c.bed_m
+                );
             }
         }
     }
@@ -4569,7 +4813,11 @@ mod tests {
         let mut grid = Vec::new();
         // 构造 200 格同一父格元：100 格高地被侵蚀下切了 -6m，100 格近岸低地（64.5m）不可移动。
         for i in 0..200 {
-            let (macro_h, eroded_h) = if i < 100 { (140.0, 134.0) } else { (64.5, 64.5) };
+            let (macro_h, eroded_h) = if i < 100 {
+                (140.0, 134.0)
+            } else {
+                (64.5, 64.5)
+            };
             let mut c = dry_sample();
             c.source_cell = 42;
             c.macro_bed_m = macro_h;
@@ -4581,7 +4829,10 @@ mod tests {
 
         calibrate_parent_cell_bias(&mut grid, sea, 20.0);
         let (_, bias_after, _) = measure_parent_cell_bias(&grid);
-        assert!(bias_after < 0.05, "calibration must drive parent-cell bias near zero, got {bias_after}");
+        assert!(
+            bias_after < 0.05,
+            "calibration must drive parent-cell bias near zero, got {bias_after}"
+        );
         // 近岸低地几乎保持静止（|Δ| < 0.02 m），不破坏海岸线。
         assert!((grid[150].bed_m - 64.5).abs() < 0.02);
     }
@@ -4598,17 +4849,22 @@ mod tests {
 
     #[test]
     fn bundle_cli_flags_and_flatten_clears_stale_creek() {
-        let bundle = parse_args(["--out", "dir", "--bundle", "--world-key", "ishas_main"].map(String::from))
-            .expect("bundle cli should parse");
+        let bundle =
+            parse_args(["--out", "dir", "--bundle", "--world-key", "ishas_main"].map(String::from))
+                .expect("bundle cli should parse");
         assert!(bundle.include_sovereignty);
         assert!(bundle.export_city_plans);
-        assert_eq!(bundle.climatology_grid, Some(DEFAULT_SITE_CLIMATOLOGY_GRID_DIM));
+        assert_eq!(
+            bundle.climatology_grid,
+            Some(DEFAULT_SITE_CLIMATOLOGY_GRID_DIM)
+        );
         assert_eq!(bundle.world_key.as_deref(), Some("ishas_main"));
 
         let no_clim = parse_args(["--out", "dir", "--no-climatology"].map(String::from)).unwrap();
         assert_eq!(no_clim.climatology_grid, None);
 
-        let grid5 = parse_args(["--out", "dir", "--climatology-grid", "5"].map(String::from)).unwrap();
+        let grid5 =
+            parse_args(["--out", "dir", "--climatology-grid", "5"].map(String::from)).unwrap();
         assert_eq!(grid5.climatology_grid, Some(5));
 
         // 压平聚落核心后必须清除原有 FLAG_CREEK 与低于地表的陈旧 water_m。
@@ -4622,7 +4878,9 @@ mod tests {
         grid[creek_idx].bed_m = 105.0;
         grid[creek_idx].water_m = 106.0;
         grid[creek_idx].flags = FLAG_CREEK | FLAG_VALLEY;
-        let target_y = flatten_disk(&mut grid, w, h, -80.0, -80.0, 8.0, 0.0, 0.0, 32.0, 64.0, 64.0);
+        let target_y = flatten_disk(
+            &mut grid, w, h, -80.0, -80.0, 8.0, 0.0, 0.0, 32.0, 64.0, 64.0,
+        );
         assert!((target_y - 120.0).abs() < 1e-3);
         assert_eq!(grid[creek_idx].flags & FLAG_CREEK, 0);
         assert!(grid[creek_idx].water_m.is_nan());
