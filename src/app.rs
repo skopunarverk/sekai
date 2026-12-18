@@ -31,6 +31,9 @@ mod spherical_formation_display;
 mod spherical_natural_display;
 mod spherical_presentation;
 mod terrain_mask_import;
+mod terrain_sculpt_preview;
+
+pub(crate) use terrain_mask_import::{DetectedImageKind, MaskImportInterpretation};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_io::show_fatal_error_dialog;
@@ -64,6 +67,10 @@ use crate::{
     engine::MemoryStageCache,
     resource::SphericalPresentationResource,
     ui::{
+        cartography::{
+            paint_cartography_canvas_overlay, show_cartography_window, CartographyOutcome,
+            CartographyUiState, RenameableEntity,
+        },
         field::localization::{
             localized_field_label, EARTH_REFERENCE_LABEL, P4_ASR_LABEL,
             P4_EVAPORATION_MINUS_PRECIPITATION_LABEL, P4_GLOBAL_DAILY_MEAN_LABEL,
@@ -1162,6 +1169,8 @@ pub struct TemplateApp {
     place_search: crate::ui::place_search::PlaceSearchState,
     wonders: crate::ui::wonders::WonderWindow,
     terrain_sculpt: TerrainSculptUiState,
+    cartography_ui: CartographyUiState,
+    terrain_sculpt_preview: terrain_sculpt_preview::TerrainSculptPreviewCache,
     published_terrain_edits: crate::world::natural::TerrainAuthorEdits,
     stage_cache: MemoryStageCache,
     frame_sampler: FrameSampler,
@@ -1287,6 +1296,7 @@ impl<'de> serde::Deserialize<'de> for TemplateApp {
                     mineral_catalog: defaults.mineral_catalog,
                     terrain_edits: defaults.terrain_edits,
                     world_rules: defaults.world_rules,
+                    cartography: defaults.cartography,
                 }
             }
             _ => {
@@ -1354,6 +1364,8 @@ impl Default for TemplateApp {
             place_search: crate::ui::place_search::PlaceSearchState::default(),
             wonders: crate::ui::wonders::WonderWindow::default(),
             terrain_sculpt: TerrainSculptUiState::default(),
+            cartography_ui: CartographyUiState::default(),
+            terrain_sculpt_preview: terrain_sculpt_preview::TerrainSculptPreviewCache::default(),
             published_terrain_edits: crate::world::natural::TerrainAuthorEdits::default(),
             stage_cache: MemoryStageCache::new(),
             frame_sampler: frame_stats::runtime_frame_sampler(),
@@ -2128,14 +2140,18 @@ impl TemplateApp {
             });
             let clean_base_map =
                 !self.spherical_canvas_state.thematic_fill_active() && !mute_mineral_backdrop;
-            if let Some(colors) = composite_overlay::build_composite_overlay_rgba(
+            let base_composite = composite_overlay::build_composite_overlay_rgba(
                 presentation,
                 clean_base_map,
                 &active_layers,
                 opacity,
                 selected_month,
                 mineral_overlay,
-            ) {
+            );
+            if let Some(colors) = self
+                .terrain_sculpt_preview
+                .merge_into_composite_rgba(base_composite)
+            {
                 renderer.set_composite_overlay_colors(
                     &render_state.device,
                     &render_state.queue,
@@ -2312,6 +2328,7 @@ impl TemplateApp {
                 human_mode,
                 terrain_edits: _,
                 world_rules: _,
+                cartography: _,
             } = inputs;
             let root_seed = RootSeed::new(world_seed);
             let mut stage_cache = stage_cache;
@@ -3557,6 +3574,9 @@ impl TemplateApp {
                     },
                 );
             }
+            SphericalCanvasAction::ExportLayeredPngZip => {
+                self.export_global_map(ctx, GlobalMapExportKind::LayeredPngZip);
+            }
             SphericalCanvasAction::ExportHeightmapBundle => {
                 self.export_global_map(ctx, GlobalMapExportKind::Heightmap16Bit);
             }
@@ -3675,10 +3695,14 @@ impl TemplateApp {
                     can_undo: self.authoring.can_undo(),
                     can_redo: self.authoring.can_redo(),
                     build_in_progress: self.world_build.is_some(),
+                    preview_summary: self.terrain_sculpt_preview.summary(),
+                    preview_coastline: self.terrain_sculpt_preview.coastline_segments(),
                 };
                 let canvas_state = &mut self.spherical_canvas_state;
                 let mineral_view = &mut self.mineral_view;
                 let terrain_sculpt = &mut self.terrain_sculpt;
+                let cartography_ui = &mut self.cartography_ui;
+                let cartography_count = self.authoring.draft().cartography.total_count();
                 let output = self.spherical_presentation.read_resource(|current| {
                     current.as_ref().map(|presentation| {
                         interact_spherical_canvas_with_sculpt(
@@ -3688,6 +3712,7 @@ impl TemplateApp {
                             mineral_layer.as_deref(),
                             Some(mineral_view),
                             is_atlas_pipeline.then_some((terrain_sculpt, sculpt_ctx)),
+                            Some((cartography_ui, cartography_count)),
                         )
                     })
                 });
@@ -3709,6 +3734,7 @@ impl TemplateApp {
                 for action in output.into_actions() {
                     self.dispatch_canvas_action(ctx, action);
                 }
+                self.sync_terrain_sculpt_preview();
                 self.sync_composite_overlay_if_needed();
                 self.schedule_amplified_detail(rect);
                 #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
@@ -3757,6 +3783,14 @@ impl TemplateApp {
                             presentation,
                             &self.spherical_canvas_state,
                             rect,
+                            Some(&self.authoring.draft().cartography.name_overrides),
+                        );
+                        paint_cartography_canvas_overlay(
+                            ui,
+                            &self.spherical_canvas_state,
+                            rect,
+                            &mut self.cartography_ui,
+                            &self.authoring.draft().cartography,
                         );
                         paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
                         if let Some(src) = presentation.document().atlas().and_then(|doc| {
@@ -3801,6 +3835,8 @@ impl TemplateApp {
                                 can_undo: self.authoring.can_undo(),
                                 can_redo: self.authoring.can_redo(),
                                 build_in_progress: self.world_build.is_some(),
+                                preview_summary: self.terrain_sculpt_preview.summary(),
+                                preview_coastline: self.terrain_sculpt_preview.coastline_segments(),
                             },
                         );
                         sculpt_outcome.merge(overlay_outcome);
@@ -3816,11 +3852,26 @@ impl TemplateApp {
                             can_undo: self.authoring.can_undo(),
                             can_redo: self.authoring.can_redo(),
                             build_in_progress: self.world_build.is_some(),
+                            preview_summary: self.terrain_sculpt_preview.summary(),
+                            preview_coastline: self.terrain_sculpt_preview.coastline_segments(),
                         },
                     );
                     sculpt_outcome.merge(mask_win_outcome);
                 }
                 self.handle_terrain_sculpt_outcome(ctx, sculpt_outcome);
+                if self.cartography_ui.open {
+                    let selected_entities = self.collect_selected_renameable_entities();
+                    let carto_outcome = show_cartography_window(
+                        ctx,
+                        &mut self.cartography_ui,
+                        &self.authoring.draft().cartography,
+                        &selected_entities,
+                    );
+                    self.handle_cartography_outcome(ctx, carto_outcome);
+                }
+                if self.sync_terrain_sculpt_preview() {
+                    ctx.request_repaint();
+                }
                 if queued
                     && self.build_observation.as_ref().is_some_and(|o| {
                         let metrics = o.metrics.lock().expect("timing lock");
@@ -3861,6 +3912,111 @@ impl TemplateApp {
             });
     }
 
+    /// Recomputes the Phase C transient GPU terrain preview when unapplied edits,
+    /// active drag points, imported mask sliders, or the preview toggle change.
+    ///
+    /// Returns `true` when the GPU composite overlay buffer was marked dirty.
+    fn sync_terrain_sculpt_preview(&mut self) -> bool {
+        let is_atlas = self.authoring.draft().world_pipeline == WorldPipeline::SekaiAtlas;
+        let preview_enabled = is_atlas && self.terrain_sculpt.live_preview_enabled;
+        let active_drag = self.terrain_sculpt.active_drag_stroke();
+        let mask_draft = self.terrain_sculpt.mask_draft_edit.as_ref();
+        let draft_edits = &self.authoring.draft().terrain_edits;
+        let published_edits = &self.published_terrain_edits;
+        let preview_cache = &mut self.terrain_sculpt_preview;
+        let changed = self.spherical_presentation.read_resource(|current| {
+            let Some(presentation) = current.as_ref() else {
+                let was_active = preview_cache.active_key().is_some();
+                preview_cache.clear();
+                return was_active;
+            };
+            preview_cache.sync(
+                presentation,
+                published_edits,
+                draft_edits,
+                mask_draft,
+                active_drag.as_ref(),
+                preview_enabled,
+            )
+        });
+        if changed {
+            self.spherical_canvas_state.mark_overlay_dirty();
+        }
+        changed
+    }
+
+    fn apply_imported_mask_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        bytes: Vec<u8>,
+        interpretation: terrain_mask_import::MaskImportInterpretation,
+        action_label: &str,
+    ) {
+        match terrain_mask_import::import_terrain_mask_from_bytes_with(&bytes, interpretation) {
+            Ok(loaded) => {
+                let mut next = self.authoring.draft().clone();
+                let w = loaded.mask.width;
+                let h = loaded.mask.height;
+                let kb = loaded.encoded_bytes as f64 / 1024.0;
+                let english = crate::ui::i18n::is_english();
+                let kind_label = loaded.detected_kind.label(english);
+                let extra = if loaded.denoised_ocean_text_pixels > 0 {
+                    if english {
+                        format!(
+                            ", denoised {} sea-text px",
+                            loaded.denoised_ocean_text_pixels
+                        )
+                    } else {
+                        format!("，滤除海上暗字 {} px", loaded.denoised_ocean_text_pixels)
+                    }
+                } else if loaded.paper_flooded_ocean_pixels > 0 {
+                    if english {
+                        ", exterior paper flooded to sea".to_owned()
+                    } else {
+                        "，已按外边界纸色泛洪判海".to_owned()
+                    }
+                } else {
+                    String::new()
+                };
+                next.terrain_edits.imported_mask = Some(loaded.mask);
+                match self.authoring.commit(action_label.to_owned(), next) {
+                    Ok(_) => {
+                        self.input_edit = None;
+                        self.spherical_runtime_error = None;
+                        self.terrain_sculpt.clear_transient_mask_edit();
+                        self.terrain_sculpt.mask_detected_kind = Some(loaded.detected_kind);
+                        self.terrain_sculpt.mask_source_bytes = Some(bytes);
+                        self.terrain_sculpt.mask_panel_open = true;
+                        self.terrain_sculpt.mask_status_message = Some((
+                            false,
+                            if english {
+                                format!(
+                                    "Imported {}×{} → {}×{} [{kind_label}{extra}] ({kb:.1} KiB)",
+                                    loaded.source_size[0], loaded.source_size[1], w, h
+                                )
+                            } else {
+                                format!(
+                                    "已导入 {}×{} → {}×{} [{kind_label}{extra}]（内嵌 {kb:.1} KiB）",
+                                    loaded.source_size[0], loaded.source_size[1], w, h
+                                )
+                            },
+                        ));
+                        self.cancel_world_build();
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        self.terrain_sculpt.mask_panel_open = true;
+                        self.terrain_sculpt.mask_status_message = Some((true, error.to_string()));
+                    }
+                }
+            }
+            Err(err) => {
+                self.terrain_sculpt.mask_panel_open = true;
+                self.terrain_sculpt.mask_status_message = Some((true, err.to_string()));
+            }
+        }
+    }
+
     fn handle_terrain_sculpt_outcome(
         &mut self,
         ctx: &egui::Context,
@@ -3871,50 +4027,15 @@ impl TemplateApp {
             #[cfg(not(target_arch = "wasm32"))]
             match native_io::pick_open_terrain_image_path() {
                 native_io::NativeDialogOutcome::Picked(path) => {
-                    match terrain_mask_import::import_terrain_mask_from_path(&path) {
-                        Ok(loaded) => {
-                            let mut next = self.authoring.draft().clone();
-                            let w = loaded.mask.width;
-                            let h = loaded.mask.height;
-                            let kb = loaded.encoded_bytes as f64 / 1024.0;
-                            next.terrain_edits.imported_mask = Some(loaded.mask);
-                            match self.authoring.commit("导入地形轮廓图".to_owned(), next) {
-                                Ok(_) => {
-                                    self.input_edit = None;
-                                    self.spherical_runtime_error = None;
-                                    self.terrain_sculpt.clear_transient_mask_edit();
-                                    self.terrain_sculpt.mask_panel_open = true;
-                                    self.terrain_sculpt.mask_status_message = Some((
-                                        false,
-                                        if crate::ui::i18n::is_english() {
-                                            format!(
-                                                "Imported {}×{} → {}×{} ({:.1} KiB embedded)",
-                                                loaded.source_size[0],
-                                                loaded.source_size[1],
-                                                w,
-                                                h,
-                                                kb
-                                            )
-                                        } else {
-                                            format!(
-                                                "已导入 {}×{} → {}×{}（已内嵌 {:.1} KiB）",
-                                                loaded.source_size[0],
-                                                loaded.source_size[1],
-                                                w,
-                                                h,
-                                                kb
-                                            )
-                                        },
-                                    ));
-                                    self.cancel_world_build();
-                                    ctx.request_repaint();
-                                }
-                                Err(error) => {
-                                    self.terrain_sculpt.mask_panel_open = true;
-                                    self.terrain_sculpt.mask_status_message =
-                                        Some((true, error.to_string()));
-                                }
-                            }
+                    match terrain_mask_import::read_terrain_image_bytes(&path) {
+                        Ok(bytes) => {
+                            let interpretation = self.terrain_sculpt.mask_import_interpretation;
+                            self.apply_imported_mask_bytes(
+                                ctx,
+                                bytes,
+                                interpretation,
+                                "导入地形轮廓图",
+                            );
                         }
                         Err(err) => {
                             self.terrain_sculpt.mask_panel_open = true;
@@ -3948,6 +4069,11 @@ impl TemplateApp {
                 ));
             }
         }
+        if let Some(interpretation) = outcome.reinterpret_mask {
+            if let Some(bytes) = self.terrain_sculpt.mask_source_bytes.clone() {
+                self.apply_imported_mask_bytes(ctx, bytes, interpretation, "切换导入图纸解析方式");
+            }
+        }
         if let Some(mask) = outcome.update_mask {
             let mut next = self.authoring.draft().clone();
             next.terrain_edits.imported_mask = Some(mask);
@@ -3965,9 +4091,7 @@ impl TemplateApp {
             }
         }
         if outcome.clear_mask && self.authoring.draft().terrain_edits.imported_mask.is_some() {
-            self.terrain_sculpt.clear_transient_mask_edit();
-            self.terrain_sculpt.mask_panel_open = false;
-            self.terrain_sculpt.mask_status_message = None;
+            self.terrain_sculpt.clear_imported_mask_session();
             let mut next = self.authoring.draft().clone();
             next.terrain_edits.imported_mask = None;
             if let Ok(true) = self.authoring.commit("移除导入地形图".to_owned(), next) {
@@ -4013,9 +4137,7 @@ impl TemplateApp {
         }
         if outcome.clear_all && !self.authoring.draft().terrain_edits.is_empty() {
             self.terrain_sculpt.cancel_active_stroke();
-            self.terrain_sculpt.clear_transient_mask_edit();
-            self.terrain_sculpt.mask_panel_open = false;
-            self.terrain_sculpt.mask_status_message = None;
+            self.terrain_sculpt.clear_imported_mask_session();
             let mut next = self.authoring.draft().clone();
             next.terrain_edits.imported_mask = None;
             next.terrain_edits.strokes.clear();
@@ -4047,6 +4169,183 @@ impl TemplateApp {
             self.spherical_runtime_error = None;
             self.request_spherical_world_build();
             ctx.request_repaint();
+        }
+    }
+
+    fn collect_selected_renameable_entities(&self) -> Vec<RenameableEntity> {
+        use crate::ui::i18n::{is_english, tr};
+        use crate::view::{GenericTerm, SelectedSurfaceEntity};
+        use crate::world::human::{
+            culture_override_key, polity_override_key, range_override_key, river_override_key,
+            settlement_override_key, water_body_override_key,
+        };
+
+        let english = is_english();
+        let selected = self.spherical_canvas_state.field_state().selected_entity();
+        let pinned_cell = self.spherical_canvas_state.pinned_probe().map(|(c, _)| c);
+
+        self.spherical_presentation
+            .read_resource(|current| {
+                let presentation = current.as_ref()?;
+                let atlas = presentation.document().atlas()?;
+                let civ = atlas.civilization();
+                let sr = atlas.settlement_routes();
+                let topo = atlas.toponymy();
+                let mut out = Vec::new();
+
+                let mut cell_opt = pinned_cell;
+                if let Some(SelectedSurfaceEntity::Settlement(sid)) = selected {
+                    if let Some(s) = sr.settlement(sid) {
+                        cell_opt = Some(s.cell);
+                    }
+                    if let Some(name) = topo.settlement_name(sid) {
+                        out.push(RenameableEntity {
+                            key: settlement_override_key(sid),
+                            kind_label: tr("聚落", "Settlement").to_owned(),
+                            original_name: if english {
+                                name.latin.clone()
+                            } else {
+                                name.zh.clone()
+                            },
+                        });
+                    }
+                } else if let Some(SelectedSurfaceEntity::Cell(c)) = selected {
+                    cell_opt = Some(c);
+                }
+
+                if let Some(cell) = cell_opt {
+                    if out.is_empty() {
+                        if let Some(s) = sr.settlements().iter().find(|s| s.cell == cell) {
+                            if let Some(name) = topo.settlement_name(s.id) {
+                                out.push(RenameableEntity {
+                                    key: settlement_override_key(s.id),
+                                    kind_label: tr("聚落", "Settlement").to_owned(),
+                                    original_name: if english {
+                                        name.latin.clone()
+                                    } else {
+                                        name.zh.clone()
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    let idx = cell.raw() as usize;
+                    if let Some(pid) = civ.cell_polity().get(idx).copied().flatten() {
+                        if let Some(name) = topo.polity_name(pid) {
+                            out.push(RenameableEntity {
+                                key: polity_override_key(pid),
+                                kind_label: tr("政权", "Polity").to_owned(),
+                                original_name: if english {
+                                    name.latin.clone()
+                                } else {
+                                    name.zh.clone()
+                                },
+                            });
+                        }
+                    }
+                    if let Some(cid) = civ.cell_culture().get(idx).copied().flatten() {
+                        if let Some(name) = topo.culture_name(cid) {
+                            out.push(RenameableEntity {
+                                key: culture_override_key(cid),
+                                kind_label: tr("文化", "Culture").to_owned(),
+                                original_name: if english {
+                                    GenericTerm::Culture.apply_latin(name)
+                                } else {
+                                    GenericTerm::Culture.apply(name)
+                                },
+                            });
+                        }
+                    }
+                    if let Some(river) = topo.river_at(cell) {
+                        if let Some(ri) = topo
+                            .tables()
+                            .rivers
+                            .iter()
+                            .position(|r| r.name == river.name)
+                        {
+                            out.push(RenameableEntity {
+                                key: river_override_key(ri),
+                                kind_label: tr("河流", "River").to_owned(),
+                                original_name: if english {
+                                    GenericTerm::River.apply_latin(&river.name)
+                                } else {
+                                    GenericTerm::River.apply(&river.name)
+                                },
+                            });
+                        }
+                    }
+                    if let Some(range) = topo.range_at(cell) {
+                        if let Some(ri) = topo
+                            .tables()
+                            .ranges
+                            .iter()
+                            .position(|r| r.name == range.name)
+                        {
+                            out.push(RenameableEntity {
+                                key: range_override_key(ri),
+                                kind_label: tr("山脉", "Range").to_owned(),
+                                original_name: if english {
+                                    GenericTerm::Range.apply_latin(&range.name)
+                                } else {
+                                    GenericTerm::Range.apply(&range.name)
+                                },
+                            });
+                        }
+                    }
+                    if let Some(wb) = topo.water_body_at(cell) {
+                        if let Some(wi) = topo
+                            .tables()
+                            .water_bodies
+                            .iter()
+                            .position(|w| w.name == wb.name)
+                        {
+                            let term = GenericTerm::water_body(wb.kind);
+                            out.push(RenameableEntity {
+                                key: water_body_override_key(wi),
+                                kind_label: tr("海域", "Water").to_owned(),
+                                original_name: if english {
+                                    term.apply_latin(&wb.name)
+                                } else {
+                                    term.apply(&wb.name)
+                                },
+                            });
+                        }
+                    }
+                }
+                Some(out)
+            })
+            .unwrap_or_default()
+    }
+
+    fn handle_cartography_outcome(&mut self, ctx: &egui::Context, outcome: CartographyOutcome) {
+        if self.cartography_ui.placing_points && self.terrain_sculpt.active {
+            self.terrain_sculpt.active = false;
+            self.terrain_sculpt.cancel_active_stroke();
+        }
+        if let Some((label, next_carto)) = outcome.commit_edits {
+            let mut next = self.authoring.draft().clone();
+            next.cartography = next_carto;
+            match self.authoring.commit(label, next) {
+                Ok(_) => {
+                    self.input_edit = None;
+                    self.spherical_runtime_error = None;
+                    ctx.request_repaint();
+                }
+                Err(error) => {
+                    self.spherical_runtime_error = Some(error.to_string());
+                }
+            }
+        }
+        if let Some((direction, min_zoom)) = outcome.focus_direction {
+            self.apply_spherical_action(SphericalCanvasAction::FocusDirection {
+                direction,
+                canvas_size: self.build_canvas_size,
+                min_zoom,
+            });
+            ctx.request_repaint();
+        }
+        if let Some(err) = outcome.error_message {
+            self.spherical_runtime_error = Some(err);
         }
     }
 
@@ -5618,11 +5917,11 @@ impl TemplateApp {
         use crate::ui::field::localization as text;
         use crate::ui::i18n::tr;
         use crate::view::{
-            category_color, render_global_heightmap_bundle, render_global_map_png,
-            render_global_map_svg, scalar_color, AreaLabelLayer, CompositeOverlayLayer,
-            GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope, HeightmapExportOptions,
-            HeightmapSourceInput, MapScreenTransform, PreparedFieldKind, SphericalProjectionKind,
-            HYPSOMETRIC_DISPLAY_RADIUS_M,
+            category_color, render_global_heightmap_bundle, render_global_layered_png_zip,
+            render_global_map_png, render_global_map_svg, scalar_color, AreaLabelLayer,
+            CompositeOverlayLayer, GlobalMapSvgInput, GlobalMapSvgOptions, GlobalMapSvgScope,
+            HeightmapExportOptions, HeightmapSourceInput, MapScreenTransform, PreparedFieldKind,
+            SphericalProjectionKind, HYPSOMETRIC_DISPLAY_RADIUS_M,
         };
         use crate::world::natural::SurfaceWaterKind;
 
@@ -5639,7 +5938,9 @@ impl TemplateApp {
         {
             if matches!(
                 kind,
-                GlobalMapExportKind::Png { .. } | GlobalMapExportKind::Heightmap16Bit
+                GlobalMapExportKind::Png { .. }
+                    | GlobalMapExportKind::LayeredPngZip
+                    | GlobalMapExportKind::Heightmap16Bit
             ) {
                 self.spherical_canvas_state
                     .set_global_export_status(Some(
@@ -5710,16 +6011,21 @@ impl TemplateApp {
 
         // Native: choose destination path & verify companion-file conflicts BEFORE rendering.
         #[cfg(not(target_arch = "wasm32"))]
-        let native_target =
-            match pick_global_export_target(kind, seed, projection.kind(), is_viewport) {
-                GlobalExportTargetChoice::Selected(target) => target,
-                GlobalExportTargetChoice::Cancelled => return,
-                GlobalExportTargetChoice::Error(msg) => {
-                    self.spherical_canvas_state
-                        .set_global_export_status(Some(msg));
-                    return;
-                }
-            };
+        let native_target = match pick_global_export_target(
+            kind,
+            seed,
+            projection.kind(),
+            projection.central_meridian().to_degrees(),
+            is_viewport,
+        ) {
+            GlobalExportTargetChoice::Selected(target) => target,
+            GlobalExportTargetChoice::Cancelled => return,
+            GlobalExportTargetChoice::Error(msg) => {
+                self.spherical_canvas_state
+                    .set_global_export_status(Some(msg));
+                return;
+            }
+        };
 
         let active_layers = state.composite_layers().to_vec();
         let opacity = state.composite_opacity();
@@ -5875,6 +6181,7 @@ impl TemplateApp {
                 GlobalMapExportKind::Png {
                     viewport_only: true,
                 } => 2_400,
+                GlobalMapExportKind::LayeredPngZip => 2_048,
                 _ => GlobalMapSvgOptions::default().raster_width_px,
             };
             let opts = GlobalMapSvgOptions {
@@ -5899,6 +6206,7 @@ impl TemplateApp {
                 area_label_layer,
                 focused_species_id: focused_species_id.clone(),
                 category_filter,
+                transparent_water: state.export_transparent_water(),
                 ..GlobalMapSvgOptions::default()
             };
             let input = GlobalMapSvgInput {
@@ -5916,6 +6224,7 @@ impl TemplateApp {
                 map_labels: atlas_doc.map(|a| a.map_labels()),
                 minerals: active_minerals.as_deref(),
                 resource_trade: active_trade.as_deref(),
+                cartography: Some(&self.authoring.draft().cartography),
                 attribution_text: text::SEKAI_RECOMMENDED_ATTRIBUTION,
             };
 
@@ -5925,6 +6234,9 @@ impl TemplateApp {
                 )),
                 GlobalMapExportKind::Png { .. } => Some(GlobalExportPayload::Png(
                     render_global_map_png(&input, &opts),
+                )),
+                GlobalMapExportKind::LayeredPngZip => Some(GlobalExportPayload::LayeredZip(
+                    render_global_layered_png_zip(&input, &opts),
                 )),
                 GlobalMapExportKind::Heightmap16Bit => unreachable!("handled above"),
             }
@@ -6409,6 +6721,7 @@ pub enum AppRuntimeError {
 enum GlobalMapExportKind {
     Svg { viewport_only: bool },
     Png { viewport_only: bool },
+    LayeredPngZip,
     Heightmap16Bit,
 }
 
@@ -6416,6 +6729,8 @@ enum GlobalExportPayload {
     Svg(String),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Png(crate::view::RasterPngExport),
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    LayeredZip(crate::view::LayeredPngZipExport),
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Heightmap(crate::view::HeightmapExportBundle),
     Error(String),
@@ -6447,17 +6762,34 @@ fn projection_slug(proj: crate::view::SphericalProjectionKind) -> &'static str {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn meridian_slug(central_meridian_deg: f64) -> String {
+    let rounded = central_meridian_deg.round() as i32;
+    if rounded == 0 {
+        String::new()
+    } else if rounded > 0 {
+        format!("-lonE{rounded}")
+    } else {
+        format!("-lonW{}", rounded.abs())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn pick_global_export_target(
     kind: GlobalMapExportKind,
     seed: u64,
     proj: crate::view::SphericalProjectionKind,
+    central_meridian_deg: f64,
     is_viewport: bool,
 ) -> GlobalExportTargetChoice {
     use crate::ui::i18n::{is_english, tr};
     let suffix = if is_viewport { "-view" } else { "" };
+    let lon_tag = meridian_slug(central_meridian_deg);
     match kind {
         GlobalMapExportKind::Svg { .. } => {
-            let filename = format!("sekai-seed{seed}-{}{suffix}.svg", projection_slug(proj));
+            let filename = format!(
+                "sekai-seed{seed}-{}{lon_tag}{suffix}.svg",
+                projection_slug(proj)
+            );
             match native_io::pick_save_export_path(
                 tr("导出矢量地图 SVG", "Export Vector Map SVG"),
                 "maps",
@@ -6476,7 +6808,10 @@ fn pick_global_export_target(
             }
         }
         GlobalMapExportKind::Png { .. } => {
-            let filename = format!("sekai-seed{seed}-{}{suffix}.png", projection_slug(proj));
+            let filename = format!(
+                "sekai-seed{seed}-{}{lon_tag}{suffix}.png",
+                projection_slug(proj)
+            );
             match native_io::pick_save_export_path(
                 tr("导出高清地图 PNG", "Export High-Res Map PNG"),
                 "maps",
@@ -6494,8 +6829,33 @@ fn pick_global_export_target(
                 )),
             }
         }
+        GlobalMapExportKind::LayeredPngZip => {
+            let filename = format!(
+                "sekai-seed{seed}-{}{lon_tag}-layers.zip",
+                projection_slug(proj)
+            );
+            match native_io::pick_save_export_path(
+                tr(
+                    "导出透明分层 PNG 压缩包",
+                    "Export Transparent PNG Layer Stack (ZIP)",
+                ),
+                "maps",
+                &filename,
+                tr("ZIP 压缩包 (*.zip)", "ZIP Archive (*.zip)"),
+                &["zip"],
+            ) {
+                Ok(Some(path)) => {
+                    GlobalExportTargetChoice::Selected(GlobalExportTarget::SingleFile(path))
+                }
+                Ok(None) => GlobalExportTargetChoice::Cancelled,
+                Err(err) => GlobalExportTargetChoice::Error(format!(
+                    "{}：{err}",
+                    tr("无法分配导出路径", "Export path error")
+                )),
+            }
+        }
         GlobalMapExportKind::Heightmap16Bit => {
-            let default_name = format!("sekai-seed{seed}-heightmap-16bit.png");
+            let default_name = format!("sekai-seed{seed}{lon_tag}-heightmap-16bit.png");
             let heightmap = match native_io::pick_save_export_path(
                 tr(
                     "导出 16-bit 高度图（同步生成水体遮罩与标定 JSON）",
@@ -6601,6 +6961,31 @@ fn commit_global_export_native(
                 }
                 Err(err) => (
                     format!("{}：{err}", tr("PNG 导出失败", "PNG export failed")),
+                    None,
+                ),
+            }
+        }
+        (GlobalExportTarget::SingleFile(path), GlobalExportPayload::LayeredZip(export)) => {
+            match native_io::write_files_staged(&[(path.clone(), export.zip_bytes.as_slice())]) {
+                Ok(()) => {
+                    let abs = std::path::absolute(&path).unwrap_or(path);
+                    let layer_count = export.layer_names.len().saturating_sub(1);
+                    (
+                        format!(
+                            "{} ({}×{}, {layer_count} PNG)：{}",
+                            tr("已导出分层 ZIP", "Exported Layered ZIP"),
+                            export.width_px,
+                            export.height_px,
+                            abs.display()
+                        ),
+                        Some(abs),
+                    )
+                }
+                Err(err) => (
+                    format!(
+                        "{}：{err}",
+                        tr("分层 ZIP 导出失败", "Layered ZIP export failed")
+                    ),
                     None,
                 ),
             }
@@ -7419,9 +7804,13 @@ mod natural_app_tests {
         let without_rules = without_mode.replace(&format!(",world_rules:{rules}"), "");
         assert_ne!(without_rules, without_mode);
         eframe::set_value(&mut storage, "edits_fixture", &inputs.terrain_edits);
+        eframe::set_value(&mut storage, "cartography_fixture", &inputs.cartography);
         let edits = eframe::Storage::get_string(&storage, "edits_fixture").unwrap();
-        let legacy = without_rules.replace(&format!(",terrain_edits:{edits}"), "");
-        assert_ne!(legacy, without_rules);
+        let cartography = eframe::Storage::get_string(&storage, "cartography_fixture").unwrap();
+        let without_edits = without_rules.replace(&format!(",terrain_edits:{edits}"), "");
+        assert_ne!(without_edits, without_rules);
+        let legacy = without_edits.replace(&format!(",cartography:{cartography}"), "");
+        assert_ne!(legacy, without_edits);
         eframe::Storage::set_string(&mut storage, eframe::APP_KEY, legacy);
         let fully_imported: TemplateApp = eframe::get_value(&storage, eframe::APP_KEY).unwrap();
         assert_eq!(fully_imported.authoring.draft(), &inputs);

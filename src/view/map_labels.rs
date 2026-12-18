@@ -149,6 +149,20 @@ pub enum MapLabelTarget {
     River(usize),
 }
 
+impl MapLabelTarget {
+    /// Returns the stable author-rename override key matching `world::human::cartography`.
+    pub fn override_key(self) -> String {
+        match self {
+            Self::Polity(id) => crate::world::human::polity_override_key(id),
+            Self::Culture(id) => crate::world::human::culture_override_key(id),
+            Self::Settlement(id) => crate::world::human::settlement_override_key(id),
+            Self::WaterBody(index) => crate::world::human::water_body_override_key(index),
+            Self::Range(index) => crate::world::human::range_override_key(index),
+            Self::River(index) => crate::world::human::river_override_key(index),
+        }
+    }
+}
+
 /// Cartographic typeface role of a map label (Imhof 1975; Brewer 2016).
 ///
 /// Renderer-neutral discriminator mapped to embedded SIL OFL 1.1 fonts in `app::setup_fonts`
@@ -581,6 +595,32 @@ impl PreparedMapLabels {
     /// Returns the candidate referenced by [`PlacedMapLabel::candidate`].
     pub fn candidate(&self, index: usize) -> Option<&MapLabelCandidate> {
         self.candidates.get(index)
+    }
+
+    /// Returns a cloned label set with matching author entity name overrides applied cleanly,
+    /// preserving original capitalization rules for uppercase cartographic classes.
+    pub fn with_name_overrides(
+        &self,
+        overrides: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        if overrides.is_empty() {
+            return cloned;
+        }
+        for candidate in &mut cloned.candidates {
+            let key = candidate.target.override_key();
+            if let Some(custom) = overrides.get(&key) {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    candidate.text = if candidate.style.is_uppercase() {
+                        trimmed.to_uppercase()
+                    } else {
+                        trimmed.to_owned()
+                    };
+                }
+            }
+        }
+        cloned
     }
 
     fn settlement_candidate(&self, id: SettlementId) -> Option<usize> {

@@ -1,7 +1,7 @@
 //! Validated input transactions; session history contains recipes, never world products.
 
 use crate::world::{
-    human::HumanGeographyMode,
+    human::{AuthorCartographyEdits, AuthorCartographyError, HumanGeographyMode},
     natural::{
         GeologicSpec, GeologicSpecError, MantleActivity, MineralCatalogSpec, MineralSpecError,
         NaturalQualityProfile, NaturalSpecError, ReliefSpec, ReliefSpecError, SeaLevelPolicy,
@@ -17,6 +17,8 @@ use super::pipeline::{default_spherical_space_spec, WorldPipeline, PRODUCT_DEFAU
 pub(super) const WORLD_RULES_FORMAT_VERSION: u8 = 6;
 /// First canonical recipe version covering `TerrainShape::landmass_style`.
 pub(super) const LANDMASS_STYLE_FORMAT_VERSION: u8 = 7;
+/// First canonical recipe version covering author entity name overrides and custom map inscriptions.
+pub(super) const CARTOGRAPHY_FORMAT_VERSION: u8 = 8;
 
 /// The interactive formation default, shared by new recipes and legacy imports.
 pub(super) fn default_formation_quality_profile() -> NaturalQualityProfile {
@@ -46,6 +48,8 @@ pub(super) struct AuthorInputs {
     pub terrain_edits: civ_atlas_terrain::TerrainAuthorEdits,
     #[serde(default)]
     pub world_rules: crate::rules::WorldRuleSettings,
+    #[serde(default)]
+    pub cartography: AuthorCartographyEdits,
 }
 
 impl Default for AuthorInputs {
@@ -64,6 +68,7 @@ impl Default for AuthorInputs {
             human_mode: HumanGeographyMode::default(),
             terrain_edits: civ_atlas_terrain::TerrainAuthorEdits::default(),
             world_rules: Default::default(),
+            cartography: AuthorCartographyEdits::default(),
         }
     }
 }
@@ -89,6 +94,8 @@ pub(super) enum AuthorInputError {
     Mineral(#[from] MineralSpecError),
     #[error(transparent)]
     WorldRules(#[from] crate::rules::WonderRuleError),
+    #[error(transparent)]
+    Cartography(#[from] AuthorCartographyError),
 }
 
 /// Input content identity; this does not replace the engine's artifact identity.
@@ -154,11 +161,17 @@ impl AuthorInputs {
         self.geologic_spec.validate()?;
         self.mineral_catalog.validate()?;
         self.world_rules.validate_and_resolve()?;
+        self.cartography.validate()?;
         Ok(())
     }
 
-    /// Returns the full V7 recipe including landmass style, embedded Atlas content, and edits.
+    /// Returns the full V8 recipe including cartography annotations, landmass style, and edits.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, AuthorInputError> {
+        self.encode_canonical(CARTOGRAPHY_FORMAT_VERSION)
+    }
+
+    /// Returns historical V7 bytes including `landmass_style` but pre-cartography annotations.
+    pub(super) fn canonical_bytes_v7(&self) -> Result<Vec<u8>, AuthorInputError> {
         self.encode_canonical(LANDMASS_STYLE_FORMAT_VERSION)
     }
 
@@ -284,10 +297,14 @@ impl AuthorInputs {
         if version >= LANDMASS_STYLE_FORMAT_VERSION {
             wire.push(self.atlas_shape.landmass_style.wire_tag());
         }
+        if version >= CARTOGRAPHY_FORMAT_VERSION {
+            self.cartography.encode_canonical(&mut wire);
+        }
         Ok(wire)
     }
 
-    /// Hashes the validated full V7 canonical recipe encoding (including world-data configs).
+    /// Hashes the validated full V8 canonical recipe encoding (including world-data configs and
+    /// author cartography annotations).
     pub fn recipe_id(&self) -> Result<RecipeId, AuthorInputError> {
         Ok(RecipeId(*blake3::hash(&self.canonical_bytes()?).as_bytes()))
     }

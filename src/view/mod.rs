@@ -1,5 +1,6 @@
 //! Renderer-neutral, read-only world presentation contracts.
 
+mod cartography;
 mod city_plan_svg;
 mod diagnostics;
 mod field;
@@ -20,6 +21,9 @@ mod spherical_source;
 mod state;
 mod svg_util;
 
+pub(crate) use cartography::{
+    inscription_colors, layout_map_inscription, zoom_tier_from_px_per_rad, PlacedInscription,
+};
 pub(crate) use city_plan_svg::{city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb};
 pub use city_plan_svg::{render_city_plan_svg, CityPlanSvgOptions};
 pub use diagnostics::{
@@ -106,10 +110,10 @@ pub(crate) use palette::{
 };
 pub use prepared::{DisplayRevision, DisplayRevisionClock};
 pub use raster_export::{
-    render_city_plan_png, render_global_heightmap_bundle, render_global_map_png,
-    HeightmapExportBundle, HeightmapExportError, HeightmapExportOptions, HeightmapMetadata,
-    HeightmapSourceInput, RasterPngExport, WatermaskLegend, WATERMASK_DRY_LAND, WATERMASK_LAKE,
-    WATERMASK_OCEAN,
+    render_city_plan_png, render_global_heightmap_bundle, render_global_layered_png_zip,
+    render_global_map_png, HeightmapExportBundle, HeightmapExportError, HeightmapExportOptions,
+    HeightmapMetadata, HeightmapSourceInput, LayeredPngZipExport, RasterPngExport, WatermaskLegend,
+    WATERMASK_DRY_LAND, WATERMASK_LAKE, WATERMASK_OCEAN,
 };
 pub use resident::ResidentBytesError;
 pub(crate) use river_selection::select_river_reaches;

@@ -6,7 +6,10 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::{
-    authoring::{AuthorInputs, LANDMASS_STYLE_FORMAT_VERSION, WORLD_RULES_FORMAT_VERSION},
+    authoring::{
+        AuthorInputs, CARTOGRAPHY_FORMAT_VERSION, LANDMASS_STYLE_FORMAT_VERSION,
+        WORLD_RULES_FORMAT_VERSION,
+    },
     pipeline::{WorldPipeline, PRODUCT_RECIPE_GENERATOR_VERSION},
     spherical_presentation::{
         build_spherical_external_artifacts, formation_authored_models, formation_implicit_models,
@@ -23,8 +26,8 @@ use crate::{
 };
 
 const PROJECT_MAGIC: &str = "sekai.recipe";
-/// Current project transport schema; the reader also verifies historical V1–V6 checksums.
-pub(super) const PROJECT_FORMAT_VERSION: u16 = LANDMASS_STYLE_FORMAT_VERSION as u16;
+/// Current project transport schema; the reader also verifies historical V1–V7 checksums.
+pub(super) const PROJECT_FORMAT_VERSION: u16 = CARTOGRAPHY_FORMAT_VERSION as u16;
 // Parameter-only V1–V4 recipes measured 13,755 bytes; V5 recipes may additionally embed a
 // compressed `<= 512 × 256` grayscale imported terrain mask (`<= 192 KiB` Base64) plus up to
 // 256 geodesic strokes and notes. 256 KiB leaves headroom while keeping parser memory bounded.
@@ -421,6 +424,7 @@ fn checksum_inputs(file: &ProjectFile) -> Result<Vec<u8>, ProjectFileError> {
         4 => file.inputs.canonical_bytes_v4(),
         5 => file.inputs.canonical_bytes_v5(),
         6 => file.inputs.canonical_bytes_v6(),
+        7 => file.inputs.canonical_bytes_v7(),
         _ => file.inputs.canonical_bytes(),
     }
     .map_err(input_error)
@@ -517,6 +521,13 @@ fn validate_file(file: &ProjectFile) -> Result<(), ProjectFileError> {
     {
         return Err(ProjectFileError::UnsupportedSchema(
             "V1 has no authored Atlas controls".into(),
+        ));
+    }
+    if file.format_version < u16::from(CARTOGRAPHY_FORMAT_VERSION)
+        && !file.inputs.cartography.is_empty()
+    {
+        return Err(ProjectFileError::UnsupportedSchema(
+            "cartography annotations require recipe V8".into(),
         ));
     }
     if file.format_version < u16::from(LANDMASS_STYLE_FORMAT_VERSION)
@@ -1762,6 +1773,49 @@ mod tests {
         bad_v6.format_version = 6;
         assert!(matches!(
             encode_project(&bad_v6),
+            Err(ProjectFileError::UnsupportedSchema(_))
+        ));
+    }
+
+    #[test]
+    fn v8_cartography_roundtrips_without_invalidating_terrain_recipe_id() {
+        let base = project(WorldPipeline::SekaiAtlas);
+        let base_terrain_id = base.inputs.terrain_recipe_id().expect("base terrain id");
+        let base_recipe_id = base.inputs.recipe_id().expect("base recipe id");
+
+        let mut file = base;
+        file.inputs
+            .cartography
+            .set_override("settlement:7".to_owned(), "新星港");
+        file.inputs.cartography.upsert_inscription(
+            crate::world::human::MapInscription::from_preset(
+                "ins_sea".to_owned(),
+                "无尽之海".to_owned(),
+                crate::world::human::InscriptionPreset::Ocean,
+                vec![[1.0, 0.0, 0.0], [0.866_025_4, 0.5, 0.0]],
+            ),
+        );
+
+        // Renames and custom inscriptions must NOT invalidate terrain_recipe_id, while changing recipe_id.
+        assert_eq!(
+            file.inputs.terrain_recipe_id().expect("after terrain id"),
+            base_terrain_id
+        );
+        assert_ne!(
+            file.inputs.recipe_id().expect("after recipe id"),
+            base_recipe_id
+        );
+
+        let bytes = encode_project(&file).expect("encode V8 with cartography");
+        let decoded = decode_project(&bytes).expect("decode V8 with cartography");
+        assert_eq!(decoded.format_version, PROJECT_FORMAT_VERSION);
+        assert_eq!(decoded.inputs.cartography, file.inputs.cartography);
+
+        // Historical V7 must reject non-empty cartography annotations.
+        let mut bad_v7 = file;
+        bad_v7.format_version = 7;
+        assert!(matches!(
+            encode_project(&bad_v7),
             Err(ProjectFileError::UnsupportedSchema(_))
         ));
     }

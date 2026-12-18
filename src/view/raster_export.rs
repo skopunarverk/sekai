@@ -19,7 +19,8 @@ use super::city_plan_svg::{
     city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb, CityPlanSvgOptions,
 };
 use super::global_map_svg::{
-    rasterize_global_backdrop, GlobalMapSvgInput, GlobalMapSvgOptions, MapLayout,
+    rasterize_global_backdrop, rasterize_global_backdrop_rgba, GlobalMapSvgInput,
+    GlobalMapSvgOptions, MapLayout,
 };
 use super::human_overlay::{
     project_spherical_arc_split_at_seam, HumanMapRoadSegment, HumanMarkerShape, HumanRoadLodTier,
@@ -34,7 +35,8 @@ use super::palette::{
 };
 use super::spherical_projection::{ProjectionPoint, SphericalProjection, SphericalProjectionKind};
 use super::svg_util::{
-    encode_gray16_png, encode_gray8_png, encode_stored_rgb_png, linear_to_srgb_u8,
+    encode_gray16_png_with_text, encode_gray8_png, encode_rgba_png, encode_stored_rgb_png,
+    encode_stored_zip, linear_to_srgb_u8,
 };
 use crate::world::human::{CityLandmarkKind, CityPoint2, CityRoadKind, LocalCityPlan};
 use crate::world::natural::{MineralGrade, SurfaceWaterKind};
@@ -70,6 +72,19 @@ pub struct RasterPngExport {
     pub height_px: u32,
     /// RFC 2083 PNG file bytes.
     pub png_bytes: Vec<u8>,
+}
+
+/// Output bundle for pixel-aligned transparent PNG layer stacks packed in a pure-store ZIP.
+#[derive(Debug, Clone)]
+pub struct LayeredPngZipExport {
+    /// Pixel width shared by every PNG layer in the archive.
+    pub width_px: u32,
+    /// Pixel height shared by every PNG layer in the archive.
+    pub height_px: u32,
+    /// Ordered filenames included in the ZIP archive (bottom-to-top stacking order + `README.txt`).
+    pub layer_names: Vec<String>,
+    /// Deterministic pure-store ZIP archive bytes ready to write to disk.
+    pub zip_bytes: Vec<u8>,
 }
 
 /// Authoritative physical inputs for heightmap export (strictly independent of display theme/fill).
@@ -191,19 +206,24 @@ pub struct HeightmapExportBundle {
 /// combining fine-bed shaded relief, active 4-slot composite overlays, and antialiased vector
 /// features (rivers, borders, roads, waterways, trade corridors, settlements, passes, minerals).
 ///
-/// Note: text labels, graticule hairlines, and archival cartouche margins remain exclusive to the
-/// vector SVG exporter (`render_global_map_svg`) so PNG exports stay clean and ready for VTT/GIS
-/// overlays.
+/// When `opts.transparent_water` is `true`, emits a straight-alpha RGBA PNG with oceans, lakes,
+/// and pixels outside the projection outline set to `alpha = 0`.
 pub fn render_global_map_png(
     input: &GlobalMapSvgInput<'_>,
     opts: &GlobalMapSvgOptions,
 ) -> RasterPngExport {
     let layout = MapLayout::from_options(opts);
-    let (rw, rh, mut rgb) = rasterize_global_backdrop(input, opts, &layout);
-    let mut canvas = RgbCanvas {
-        width: rw as usize,
-        height: rh as usize,
-        rgb: &mut rgb,
+    let (rw, rh, mut pixels, is_rgba) = if opts.transparent_water {
+        let (rw, rh, rgba) = rasterize_global_backdrop_rgba(input, opts, &layout);
+        (rw, rh, rgba, true)
+    } else {
+        let (rw, rh, rgb) = rasterize_global_backdrop(input, opts, &layout);
+        (rw, rh, rgb, false)
+    };
+    let mut canvas = if is_rgba {
+        RgbCanvas::rgba(rw as usize, rh as usize, &mut pixels)
+    } else {
+        RgbCanvas::rgb(rw as usize, rh as usize, &mut pixels)
     };
 
     let span_x = (layout.view_max_x - layout.view_min_x).max(1.0e-6);
@@ -214,112 +234,301 @@ pub fn render_global_map_png(
         ((u * f64::from(rw)) as f32, (v * f64::from(rh)) as f32)
     };
     let stroke_scale = (rw as f32 / 2_048.0).clamp(0.75, 2.2);
+    let px_per_rad = f64::from(rw) * layout.zoom_factor / (2.0 * std::f64::consts::PI);
+    let projected_human = input
+        .human_geometry
+        .map(|human| human.project_for_view(opts.projection));
 
-    // 1. Rivers.
-    if opts.show_rivers && !input.rivers.is_empty() {
-        let col = GLOBAL_MAP_EXPORT_PALETTE.river_ink;
-        let widths = [
-            0.70 * stroke_scale,
-            1.10 * stroke_scale,
-            1.65 * stroke_scale,
-        ];
-        for seg in input.rivers {
-            let (Ok(a), Ok(b)) = (
-                UnitVector3::new(seg.start[0], seg.start[1], seg.start[2]),
-                UnitVector3::new(seg.end[0], seg.end[1], seg.end[2]),
-            ) else {
-                continue;
-            };
-            let bucket = super::global_map_svg::river_width_bucket(seg.width_m);
-            let width_px = widths[bucket];
-            for [p0, p1] in project_spherical_arc_split_at_seam(opts.projection, a, b) {
-                let s0 = to_px(f64::from(p0[0]), f64::from(p0[1]));
-                let s1 = to_px(f64::from(p1[0]), f64::from(p1[1]));
-                canvas.draw_segment_aa(s0, s1, width_px, col);
-            }
-        }
+    draw_rivers_layer(&mut canvas, input, opts, &to_px, stroke_scale);
+    if let Some(prims) = projected_human.as_ref() {
+        draw_borders_layer(&mut canvas, prims, opts, &to_px, stroke_scale);
+        draw_roads_and_waterways_layer(&mut canvas, prims, input, opts, &to_px, stroke_scale);
+        draw_settlements_and_passes_layer(
+            &mut canvas,
+            prims,
+            opts,
+            &to_px,
+            stroke_scale,
+            px_per_rad,
+        );
     }
+    draw_mineral_deposits_layer(&mut canvas, input, opts, &to_px, stroke_scale);
 
-    // 2. Human geography overlays (borders, roads, waterways, settlements, passes).
-    if let Some(human) = input.human_geometry {
-        let px_per_rad = f64::from(rw) * layout.zoom_factor / (2.0 * std::f64::consts::PI);
-        let prims = human.project_for_view(opts.projection);
-        if opts.show_borders && !prims.map_borders.is_empty() {
-            draw_human_segments(&mut canvas, &prims.map_borders, &to_px, stroke_scale);
-        }
-        if opts.show_waterways && !prims.map_waterways.is_empty() {
-            draw_human_segments(&mut canvas, &prims.map_waterways, &to_px, stroke_scale);
-        }
-        if opts.show_roads && !prims.map_roads.is_empty() {
-            draw_human_segments(&mut canvas, &prims.map_roads, &to_px, stroke_scale);
-        }
-
-        // 2b. M3b resource trade corridors, mining spurs, and chokepoints.
-        if opts.show_resource_trade {
-            draw_resource_trade_raster(&mut canvas, input, opts, &to_px, stroke_scale);
-        }
-
-        // 3. Passes and settlements.
-        let show_towns = px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD * 0.55;
-        if opts.show_passes {
-            for marker in &prims.map_passes {
-                draw_human_marker(&mut canvas, marker, &to_px, stroke_scale);
-            }
-        }
-        if opts.show_settlements {
-            for marker in &prims.map_settlements {
-                if matches!(marker.shape, HumanMarkerShape::TownDot) && !show_towns {
-                    continue;
-                }
-                draw_human_marker(&mut canvas, marker, &to_px, stroke_scale);
-            }
-        }
-    }
-
-    // 4. Natural mineral deposits.
-    if opts.show_deposits {
-        if let Some(minerals) = input.minerals {
-            let species_list = &minerals.catalog().species;
-            for dep in minerals.deposits() {
-                let Some(sp) = species_list.get(dep.species_index) else {
-                    continue;
-                };
-                if let Some(focus) = opts.focused_species_id.as_deref() {
-                    if sp.id != focus {
-                        continue;
-                    }
-                } else if let Some(filter) = opts.category_filter {
-                    if sp.category != filter {
-                        continue;
-                    }
-                }
-                let Ok(proj) = opts.projection.forward(dep.position) else {
-                    continue;
-                };
-                let (mx, my) = to_px(proj.x(), proj.y());
-                let base_r = 2.6 * mineral_grade_marker_scale(dep.grade) * stroke_scale;
-                let rgb_col = mineral_category_rgb(sp.category);
-                let fill = [rgb_col[0], rgb_col[1], rgb_col[2], 240];
-                if dep.grade == MineralGrade::Bonanza {
-                    canvas.draw_ring_aa(
-                        mx,
-                        my,
-                        base_r + 2.0 * stroke_scale,
-                        1.0 * stroke_scale,
-                        MINERAL_MARKER_BONANZA_RING_RGBA,
-                    );
-                }
-                canvas.draw_disc_aa(mx, my, base_r + 1.0 * stroke_scale, MINERAL_MARKER_RIM_RGBA);
-                canvas.draw_disc_aa(mx, my, base_r, fill);
-            }
-        }
-    }
-
-    let png_bytes = encode_stored_rgb_png(rw, rh, &rgb);
+    let png_bytes = if is_rgba {
+        encode_rgba_png(rw, rh, &pixels)
+    } else {
+        encode_stored_rgb_png(rw, rh, &pixels)
+    };
     RasterPngExport {
         width_px: rw,
         height_px: rh,
         png_bytes,
+    }
+}
+
+/// Renders pixel-aligned transparent PNG layers (backdrop, rivers, borders, roads/waterways,
+/// settlements/markers) using the exact same projection, central meridian, and frame, and packs
+/// them together with a UTF-8 `README.txt` manifest into a pure-store ZIP archive for external
+/// compositing in Photoshop, Procreate, GIMP, or VTT tools.
+pub fn render_global_layered_png_zip(
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+) -> LayeredPngZipExport {
+    let layout = MapLayout::from_options(opts);
+    let (rw, rh, backdrop_rgba) = rasterize_global_backdrop_rgba(input, opts, &layout);
+    let span_x = (layout.view_max_x - layout.view_min_x).max(1.0e-6);
+    let span_y = (layout.view_max_y - layout.view_min_y).max(1.0e-6);
+    let to_px = |px: f64, py: f64| -> (f32, f32) {
+        let u = (px - layout.view_min_x) / span_x;
+        let v = (layout.view_max_y - py) / span_y;
+        ((u * f64::from(rw)) as f32, (v * f64::from(rh)) as f32)
+    };
+    let stroke_scale = (rw as f32 / 2_048.0).clamp(0.75, 2.2);
+    let px_per_rad = f64::from(rw) * layout.zoom_factor / (2.0 * std::f64::consts::PI);
+    let projected_human = input
+        .human_geometry
+        .map(|human| human.project_for_view(opts.projection));
+    let total_rgba = (rw as usize) * (rh as usize) * 4;
+
+    let mut owned_layers: Vec<(String, Vec<u8>)> = Vec::with_capacity(6);
+    owned_layers.push((
+        "01-backdrop.png".to_owned(),
+        encode_rgba_png(rw, rh, &backdrop_rgba),
+    ));
+
+    // 02-rivers.png
+    if opts.show_rivers && !input.rivers.is_empty() {
+        let mut buf = vec![0u8; total_rgba];
+        let mut canvas = RgbCanvas::rgba(rw as usize, rh as usize, &mut buf);
+        draw_rivers_layer(&mut canvas, input, opts, &to_px, stroke_scale);
+        owned_layers.push(("02-rivers.png".to_owned(), encode_rgba_png(rw, rh, &buf)));
+    }
+
+    // 03-borders.png
+    if let Some(prims) = projected_human.as_ref() {
+        if opts.show_borders && !prims.map_borders.is_empty() {
+            let mut buf = vec![0u8; total_rgba];
+            let mut canvas = RgbCanvas::rgba(rw as usize, rh as usize, &mut buf);
+            draw_borders_layer(&mut canvas, prims, opts, &to_px, stroke_scale);
+            owned_layers.push(("03-borders.png".to_owned(), encode_rgba_png(rw, rh, &buf)));
+        }
+    }
+
+    // 04-roads-waterways.png
+    let has_transport = projected_human.as_ref().is_some_and(|prims| {
+        (opts.show_roads && !prims.map_roads.is_empty())
+            || (opts.show_waterways && !prims.map_waterways.is_empty())
+            || (opts.show_resource_trade && input.resource_trade.is_some())
+    });
+    if let Some(prims) = projected_human.as_ref().filter(|_| has_transport) {
+        let mut buf = vec![0u8; total_rgba];
+        let mut canvas = RgbCanvas::rgba(rw as usize, rh as usize, &mut buf);
+        draw_roads_and_waterways_layer(&mut canvas, prims, input, opts, &to_px, stroke_scale);
+        owned_layers.push((
+            "04-roads-waterways.png".to_owned(),
+            encode_rgba_png(rw, rh, &buf),
+        ));
+    }
+
+    // 05-settlements-markers.png
+    let has_markers = projected_human.as_ref().is_some_and(|prims| {
+        (opts.show_settlements && !prims.map_settlements.is_empty())
+            || (opts.show_passes && !prims.map_passes.is_empty())
+    }) || (opts.show_deposits
+        && input.minerals.is_some_and(|m| !m.deposits().is_empty()));
+    if has_markers {
+        let mut buf = vec![0u8; total_rgba];
+        let mut canvas = RgbCanvas::rgba(rw as usize, rh as usize, &mut buf);
+        if let Some(prims) = projected_human.as_ref() {
+            draw_settlements_and_passes_layer(
+                &mut canvas,
+                prims,
+                opts,
+                &to_px,
+                stroke_scale,
+                px_per_rad,
+            );
+        }
+        draw_mineral_deposits_layer(&mut canvas, input, opts, &to_px, stroke_scale);
+        owned_layers.push((
+            "05-settlements-markers.png".to_owned(),
+            encode_rgba_png(rw, rh, &buf),
+        ));
+    }
+
+    let proj_name = match opts.projection.kind() {
+        SphericalProjectionKind::EqualEarth => "Equal Earth",
+        SphericalProjectionKind::Equirectangular => "Equirectangular",
+    };
+    let mut readme = format!(
+        "Sekai World Atlas — Transparent Layered PNG Stack\n\
+         Seed: {}\n\
+         Projection: {} (Central Meridian: {:.1} deg)\n\
+         Dimensions: {} x {} px\n\
+         Transparent Water: {}\n\n\
+         Stacking Order (bottom -> top):\n",
+        opts.seed,
+        proj_name,
+        opts.projection.central_meridian().to_degrees(),
+        rw,
+        rh,
+        opts.transparent_water
+    );
+    for (name, _) in &owned_layers {
+        readme.push_str("  - ");
+        readme.push_str(name);
+        readme.push('\n');
+    }
+    owned_layers.push(("README.txt".to_owned(), readme.into_bytes()));
+
+    let layer_names: Vec<String> = owned_layers.iter().map(|(n, _)| n.clone()).collect();
+    let entry_refs: Vec<(&str, &[u8])> = owned_layers
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let zip_bytes = encode_stored_zip(&entry_refs);
+
+    LayeredPngZipExport {
+        width_px: rw,
+        height_px: rh,
+        layer_names,
+        zip_bytes,
+    }
+}
+
+fn draw_rivers_layer<F: Fn(f64, f64) -> (f32, f32)>(
+    canvas: &mut RgbCanvas<'_>,
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    to_px: &F,
+    stroke_scale: f32,
+) {
+    if !opts.show_rivers || input.rivers.is_empty() {
+        return;
+    }
+    let col = GLOBAL_MAP_EXPORT_PALETTE.river_ink;
+    let widths = [
+        0.70 * stroke_scale,
+        1.10 * stroke_scale,
+        1.65 * stroke_scale,
+    ];
+    for seg in input.rivers {
+        let (Ok(a), Ok(b)) = (
+            UnitVector3::new(seg.start[0], seg.start[1], seg.start[2]),
+            UnitVector3::new(seg.end[0], seg.end[1], seg.end[2]),
+        ) else {
+            continue;
+        };
+        let bucket = super::global_map_svg::river_width_bucket(seg.width_m);
+        let width_px = widths[bucket];
+        for [p0, p1] in project_spherical_arc_split_at_seam(opts.projection, a, b) {
+            let s0 = to_px(f64::from(p0[0]), f64::from(p0[1]));
+            let s1 = to_px(f64::from(p1[0]), f64::from(p1[1]));
+            canvas.draw_segment_aa(s0, s1, width_px, col);
+        }
+    }
+}
+
+fn draw_borders_layer<F: Fn(f64, f64) -> (f32, f32)>(
+    canvas: &mut RgbCanvas<'_>,
+    prims: &super::human_overlay::PreparedHumanGpuPrimitives,
+    opts: &GlobalMapSvgOptions,
+    to_px: &F,
+    stroke_scale: f32,
+) {
+    if opts.show_borders && !prims.map_borders.is_empty() {
+        draw_human_segments(canvas, &prims.map_borders, to_px, stroke_scale);
+    }
+}
+
+fn draw_roads_and_waterways_layer<F: Fn(f64, f64) -> (f32, f32)>(
+    canvas: &mut RgbCanvas<'_>,
+    prims: &super::human_overlay::PreparedHumanGpuPrimitives,
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    to_px: &F,
+    stroke_scale: f32,
+) {
+    if opts.show_waterways && !prims.map_waterways.is_empty() {
+        draw_human_segments(canvas, &prims.map_waterways, to_px, stroke_scale);
+    }
+    if opts.show_roads && !prims.map_roads.is_empty() {
+        draw_human_segments(canvas, &prims.map_roads, to_px, stroke_scale);
+    }
+    if opts.show_resource_trade {
+        draw_resource_trade_raster(canvas, input, opts, to_px, stroke_scale);
+    }
+}
+
+fn draw_settlements_and_passes_layer<F: Fn(f64, f64) -> (f32, f32)>(
+    canvas: &mut RgbCanvas<'_>,
+    prims: &super::human_overlay::PreparedHumanGpuPrimitives,
+    opts: &GlobalMapSvgOptions,
+    to_px: &F,
+    stroke_scale: f32,
+    px_per_rad: f64,
+) {
+    let show_towns = px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD * 0.55;
+    if opts.show_passes {
+        for marker in &prims.map_passes {
+            draw_human_marker(canvas, marker, to_px, stroke_scale);
+        }
+    }
+    if opts.show_settlements {
+        for marker in &prims.map_settlements {
+            if matches!(marker.shape, HumanMarkerShape::TownDot) && !show_towns {
+                continue;
+            }
+            draw_human_marker(canvas, marker, to_px, stroke_scale);
+        }
+    }
+}
+
+fn draw_mineral_deposits_layer<F: Fn(f64, f64) -> (f32, f32)>(
+    canvas: &mut RgbCanvas<'_>,
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    to_px: &F,
+    stroke_scale: f32,
+) {
+    if !opts.show_deposits {
+        return;
+    }
+    let Some(minerals) = input.minerals else {
+        return;
+    };
+    let species_list = &minerals.catalog().species;
+    for dep in minerals.deposits() {
+        let Some(sp) = species_list.get(dep.species_index) else {
+            continue;
+        };
+        if let Some(focus) = opts.focused_species_id.as_deref() {
+            if sp.id != focus {
+                continue;
+            }
+        } else if let Some(filter) = opts.category_filter {
+            if sp.category != filter {
+                continue;
+            }
+        }
+        let Ok(proj) = opts.projection.forward(dep.position) else {
+            continue;
+        };
+        let (mx, my) = to_px(proj.x(), proj.y());
+        let base_r = 2.6 * mineral_grade_marker_scale(dep.grade) * stroke_scale;
+        let rgb_col = mineral_category_rgb(sp.category);
+        let fill = [rgb_col[0], rgb_col[1], rgb_col[2], 240];
+        if dep.grade == MineralGrade::Bonanza {
+            canvas.draw_ring_aa(
+                mx,
+                my,
+                base_r + 2.0 * stroke_scale,
+                1.0 * stroke_scale,
+                MINERAL_MARKER_BONANZA_RING_RGBA,
+            );
+        }
+        canvas.draw_disc_aa(mx, my, base_r + 1.0 * stroke_scale, MINERAL_MARKER_RIM_RGBA);
+        canvas.draw_disc_aa(mx, my, base_r, fill);
     }
 }
 
@@ -434,17 +643,38 @@ pub fn render_global_heightmap_bundle(
         samples16[pix] = encode_elev(elev[pix]);
     }
 
-    let heightmap_png = encode_gray16_png(width_px, height_px, &samples16);
-    let watermask_png = encode_gray8_png(width_px, height_px, &watermask);
-
     let projection_name = match opts.projection.kind() {
         SphericalProjectionKind::EqualEarth => "equal_earth",
         SphericalProjectionKind::Equirectangular => "equirectangular",
     };
+    let min_str = format!("{min_m:.6}");
+    let max_str = format!("{max_m:.6}");
+    let sea_str = format!("{sea_level_m:.6}");
+    let meridian_str = format!("{:.4}", opts.projection.central_meridian().to_degrees());
+    let seed_str = opts.seed.to_string();
+    let fp_str = String::from_utf8_lossy(&opts.world_fingerprint_hex).into_owned();
+    let heightmap_png = encode_gray16_png_with_text(
+        width_px,
+        height_px,
+        &samples16,
+        &[
+            ("Software", "Sekai World Atlas"),
+            ("SekaiHeightmapSchema", "sekai.heightmap.v1"),
+            ("SekaiHeightmapMinMeters", &min_str),
+            ("SekaiHeightmapMaxMeters", &max_str),
+            ("SekaiHeightmapSeaLevelMeters", &sea_str),
+            ("SekaiCentralMeridianDeg", &meridian_str),
+            ("SekaiProjection", projection_name),
+            ("SekaiSeed", &seed_str),
+            ("SekaiWorldFingerprint", &fp_str),
+        ],
+    );
+    let watermask_png = encode_gray8_png(width_px, height_px, &watermask);
+
     let metadata = HeightmapMetadata {
         schema: "sekai.heightmap.v1",
         seed: opts.seed,
-        world_fingerprint: String::from_utf8_lossy(&opts.world_fingerprint_hex).into_owned(),
+        world_fingerprint: fp_str,
         projection: projection_name,
         central_meridian_deg: opts.projection.central_meridian().to_degrees(),
         width_px,
@@ -510,11 +740,7 @@ pub fn render_city_plan_png(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
         width_px as usize,
         height_px as usize,
     );
-    let mut canvas = RgbCanvas {
-        width: width_px as usize,
-        height: height_px as usize,
-        rgb: &mut rgb,
-    };
+    let mut canvas = RgbCanvas::rgb(width_px as usize, height_px as usize, &mut rgb);
 
     // 1. Extramural farms.
     if opts.show_zones {
@@ -973,34 +1199,80 @@ fn bilinear_upscale_rgb(
     out
 }
 
-/// Minimal lightweight antialiased 2D software rasterizer over an sRGB `[u8]` buffer.
+/// Minimal lightweight antialiased 2D software rasterizer over an sRGB (3-channel) or
+/// straight-alpha RGBA (4-channel) `[u8]` buffer.
 struct RgbCanvas<'a> {
     width: usize,
     height: usize,
-    rgb: &'a mut [u8],
+    channels: usize,
+    pixels: &'a mut [u8],
 }
 
-impl RgbCanvas<'_> {
+impl<'a> RgbCanvas<'a> {
+    fn rgb(width: usize, height: usize, pixels: &'a mut [u8]) -> Self {
+        Self {
+            width,
+            height,
+            channels: 3,
+            pixels,
+        }
+    }
+
+    fn rgba(width: usize, height: usize, pixels: &'a mut [u8]) -> Self {
+        Self {
+            width,
+            height,
+            channels: 4,
+            pixels,
+        }
+    }
+
     #[inline]
     fn blend_pixel(&mut self, x: isize, y: isize, color: [u8; 4], coverage: f32) {
         if x < 0 || y < 0 || x >= self.width as isize || y >= self.height as isize {
             return;
         }
-        let alpha = (f32::from(color[3]) / 255.0) * coverage.clamp(0.0, 1.0);
-        if alpha <= 0.002 {
+        let src_a = (f32::from(color[3]) / 255.0) * coverage.clamp(0.0, 1.0);
+        if src_a <= 0.002 {
             return;
         }
-        let idx = (y as usize * self.width + x as usize) * 3;
-        let inv = 1.0 - alpha;
-        self.rgb[idx] = (f32::from(color[0]) * alpha + f32::from(self.rgb[idx]) * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        self.rgb[idx + 1] = (f32::from(color[1]) * alpha + f32::from(self.rgb[idx + 1]) * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
-        self.rgb[idx + 2] = (f32::from(color[2]) * alpha + f32::from(self.rgb[idx + 2]) * inv)
-            .round()
-            .clamp(0.0, 255.0) as u8;
+        let idx = (y as usize * self.width + x as usize) * self.channels;
+        if self.channels == 3 {
+            let inv = 1.0 - src_a;
+            self.pixels[idx] = (f32::from(color[0]) * src_a + f32::from(self.pixels[idx]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            self.pixels[idx + 1] = (f32::from(color[1]) * src_a
+                + f32::from(self.pixels[idx + 1]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            self.pixels[idx + 2] = (f32::from(color[2]) * src_a
+                + f32::from(self.pixels[idx + 2]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        } else {
+            // Porter-Duff source-over compositing in straight-alpha RGBA space.
+            let dst_a = f32::from(self.pixels[idx + 3]) / 255.0;
+            let inv = 1.0 - src_a;
+            let out_a = (src_a + dst_a * inv).clamp(0.0, 1.0);
+            if out_a <= 1.0e-5 {
+                return;
+            }
+            let dst_w = dst_a * inv;
+            self.pixels[idx] = ((f32::from(color[0]) * src_a + f32::from(self.pixels[idx]) * dst_w)
+                / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            self.pixels[idx + 1] =
+                ((f32::from(color[1]) * src_a + f32::from(self.pixels[idx + 1]) * dst_w) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            self.pixels[idx + 2] =
+                ((f32::from(color[2]) * src_a + f32::from(self.pixels[idx + 2]) * dst_w) / out_a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            self.pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
 
     fn draw_segment_aa(&mut self, p0: (f32, f32), p1: (f32, f32), width: f32, color: [u8; 4]) {
@@ -1206,11 +1478,7 @@ mod tests {
     #[test]
     fn rgb_canvas_primitives_blend_cleanly_and_encode_valid_png() {
         let mut rgb = vec![240u8; 32 * 32 * 3];
-        let mut canvas = RgbCanvas {
-            width: 32,
-            height: 32,
-            rgb: &mut rgb,
-        };
+        let mut canvas = RgbCanvas::rgb(32, 32, &mut rgb);
         canvas.draw_segment_aa((2.0, 2.0), (29.0, 29.0), 2.5, [20, 40, 180, 255]);
         canvas.draw_disc_aa(16.0, 8.0, 4.0, [200, 30, 30, 220]);
         canvas.fill_polygon(
@@ -1372,5 +1640,71 @@ mod tests {
         assert!(!high_bundle.metadata.sea_level_in_range);
         assert_eq!(high_bundle.metadata.sea_level_u16, None);
         assert!((high_bundle.metadata.sea_level_m - 100.0).abs() < 1e-9);
+
+        // 16-bit heightmap PNG embeds RFC 2083 iTXt elevation & meridian metadata directly.
+        assert!(bundle.heightmap_png.windows(4).any(|w| w == b"iTXt"));
+        assert!(bundle
+            .heightmap_png
+            .windows(b"SekaiHeightmapMinMeters".len())
+            .any(|w| w == b"SekaiHeightmapMinMeters"));
+        assert!(bundle
+            .heightmap_png
+            .windows(b"SekaiCentralMeridianDeg".len())
+            .any(|w| w == b"SekaiCentralMeridianDeg"));
+    }
+
+    #[test]
+    fn transparent_water_png_and_layered_zip_respect_central_meridian() {
+        let (surface, locator) = test_surface_and_locator(11);
+        let fill_colors = vec![[0.25, 0.55, 0.30, 1.0]; surface.cells().len()];
+        let shifted =
+            SphericalProjection::new(SphericalProjectionKind::EqualEarth, 120.0_f64.to_radians())
+                .expect("valid meridian");
+        let opts = GlobalMapSvgOptions {
+            width_px: 1_024,
+            raster_width_px: 512,
+            projection: shifted,
+            transparent_water: true,
+            ..GlobalMapSvgOptions::default()
+        };
+        let input = GlobalMapSvgInput {
+            surface: &surface,
+            locator: &locator,
+            atlas: None,
+            fill_colors: &fill_colors,
+            use_fine_terrain_relief: false,
+            display_radius_m: 8_000.0,
+            composite_overlay: None,
+            rivers: &[],
+            human_geometry: None,
+            map_labels: None,
+            minerals: None,
+            resource_trade: None,
+            cartography: None,
+            attribution_text: "Sekai",
+        };
+        let png = render_global_map_png(&input, &opts);
+        let rgba = image::load_from_memory(&png.png_bytes)
+            .expect("valid RGBA PNG")
+            .to_rgba8();
+        assert_eq!(rgba.dimensions(), (png.width_px, png.height_px));
+        // Corners outside Equal Earth silhouette must be fully transparent (alpha == 0).
+        assert_eq!(rgba.get_pixel(0, 0).0[3], 0);
+        // Center of Equal Earth silhouette must be opaque (alpha == 255).
+        assert_eq!(
+            rgba.get_pixel(png.width_px / 2, png.height_px / 2).0[3],
+            255
+        );
+
+        let layered = render_global_layered_png_zip(&input, &opts);
+        assert_eq!(layered.width_px, png.width_px);
+        assert_eq!(layered.height_px, png.height_px);
+        assert!(layered.layer_names.iter().any(|n| n == "01-backdrop.png"));
+        assert!(layered.layer_names.iter().any(|n| n == "README.txt"));
+        assert_eq!(&layered.zip_bytes[0..4], &0x0403_4B50_u32.to_le_bytes());
+        assert!(layered
+            .zip_bytes
+            .windows(b"120.0 deg".len())
+            .any(|w| w == b"120.0 deg"));
     }
 }

@@ -1,5 +1,6 @@
 //! Parallel human-geography contracts built read-only atop the published natural truth layer T.
 
+mod cartography;
 mod city_plan;
 mod city_plan_bridge;
 mod civilization;
@@ -11,6 +12,14 @@ mod routes;
 mod toponymy;
 pub(crate) mod wonders;
 
+pub use cartography::{
+    culture_override_key, polity_override_key, range_override_key, river_override_key,
+    settlement_override_key, water_body_override_key, AuthorCartographyEdits,
+    AuthorCartographyError, InscriptionPreset, MapInscription, INSCRIPTION_ANGLE_DEG_RANGE,
+    INSCRIPTION_FONT_SIZE_RANGE, INSCRIPTION_LETTER_SPACING_RANGE, MAX_AUTHOR_NAME_OVERRIDES,
+    MAX_INSCRIPTION_POINTS, MAX_INSCRIPTION_TEXT_CHARS, MAX_INSCRIPTION_ZOOM_TIER,
+    MAX_MAP_INSCRIPTIONS, MAX_OVERRIDE_NAME_CHARS,
+};
 pub use city_plan::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,
     CityCoastBoundary, CityDistrict, CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier,

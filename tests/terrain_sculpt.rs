@@ -531,6 +531,135 @@ fn world_style_archetypes_produce_distinct_shapes_relief_and_climate() {
 }
 
 #[test]
+fn phase_c_live_sculpt_preview_tracks_brush_and_mask_in_milliseconds() {
+    use sekai::world::natural::preview_edits_on_surface;
+    let cancel = BuildCancellation::new();
+    let base_req = draft_small_request(42);
+    let art = AtlasTerrainGenerator::generate(&base_req, &cancel).expect("base world builds");
+    let snap = art.snapshot();
+    let surface = snap.surface();
+    let cells = surface.cells();
+    let edges = surface.edges();
+    let n = cells.len();
+
+    let cell_dirs: Vec<[f64; 3]> = cells.iter().map(|c| c.centroid.components()).collect();
+    let cell_areas: Vec<f64> = cells.iter().map(|c| c.area.get()).collect();
+    let mut degrees = vec![0usize; n];
+    for e in edges {
+        degrees[e.cells[0].raw() as usize] += 1;
+        degrees[e.cells[1].raw() as usize] += 1;
+    }
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut cur = 0;
+    for &d in &degrees {
+        offsets.push(cur);
+        cur += d;
+    }
+    offsets.push(cur);
+    let mut neighbors = vec![0usize; cur];
+    let mut fill = offsets[..n].to_vec();
+    for e in edges {
+        let a = e.cells[0].raw() as usize;
+        let b = e.cells[1].raw() as usize;
+        neighbors[fill[a]] = b;
+        fill[a] += 1;
+        neighbors[fill[b]] = a;
+        fill[b] += 1;
+    }
+    let bed = snap.fields().bed_elevation_m();
+    let ocean = snap.fields().ocean_fraction();
+    let base_land: Vec<bool> = ocean.iter().map(|&o| o < 0.5).collect();
+
+    // Pick a deep ocean site and sculpt an island with RaiseLand + MountainRidge.
+    let ocean_idx = (0..n)
+        .find(|&i| !base_land[i] && bed[i] < -1_500.0)
+        .expect("deep ocean cell");
+    let p = cell_dirs[ocean_idx];
+    let strokes = vec![
+        TerrainBrushStroke {
+            op: TerrainBrushOp::RaiseLand,
+            stage: TerrainEditStage::PreErosion,
+            path: vec![[p[0] as f32, p[1] as f32, p[2] as f32]],
+            radius_rad: 0.16,
+            strength: 1.0,
+            target_elevation_m: None,
+            falloff: BrushFalloff::SmoothCosine,
+        },
+        TerrainBrushStroke {
+            op: TerrainBrushOp::MountainRidge,
+            stage: TerrainEditStage::PreErosion,
+            path: vec![[p[0] as f32, p[1] as f32, p[2] as f32]],
+            radius_rad: 0.10,
+            strength: 0.9,
+            target_elevation_m: None,
+            falloff: BrushFalloff::WendlandC2,
+        },
+    ];
+
+    let t0 = std::time::Instant::now();
+    let preview = preview_edits_on_surface(
+        &cell_dirs,
+        &cell_areas,
+        &offsets,
+        &neighbors,
+        bed,
+        &base_land,
+        None,
+        &strokes,
+    )
+    .expect("brush preview succeeds");
+    let brush_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+    assert!(
+        preview.is_land[ocean_idx] && preview.elevation_m[ocean_idx] > 1_000.0,
+        "preview must lift ocean site into mountainous island (got land={}, elev={:.1})",
+        preview.is_land[ocean_idx],
+        preview.elevation_m[ocean_idx]
+    );
+    assert!(preview.modified_cell_count > 10);
+    assert!(
+        brush_ms < 50.0,
+        "local brush preview should complete interactively (got {brush_ms:.2} ms)"
+    );
+
+    // Preview an imported 256x128 mask across the sphere.
+    let mut gray = vec![20u8; 256 * 128];
+    for row in 16..64usize {
+        for col in 0..256usize {
+            gray[row * 256 + col] = 225;
+        }
+    }
+    let mask = ImportedTerrainMask::from_gray8(256, 128, &gray, ImportedMaskMode::Heightmap)
+        .expect("mask");
+    let t1 = std::time::Instant::now();
+    let mask_preview = preview_edits_on_surface(
+        &cell_dirs,
+        &cell_areas,
+        &offsets,
+        &neighbors,
+        bed,
+        &base_land,
+        Some(&mask),
+        &[],
+    )
+    .expect("mask preview succeeds");
+    let mask_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+    assert!(mask_preview.modified_cell_count > n / 4);
+    assert!(
+        (0.25..=0.55).contains(&mask_preview.land_fraction),
+        "northern belt preview land fraction unexpected: {:.3}",
+        mask_preview.land_fraction
+    );
+    assert!(
+        mask_ms < 80.0,
+        "mask preview should complete interactively (got {mask_ms:.2} ms)"
+    );
+    eprintln!(
+        "PHASE_C_PREVIEW_TIMING n={n} brush_ms={brush_ms:.2} mask_ms={mask_ms:.2} brush_cells={}",
+        preview.modified_cell_count
+    );
+}
+
+#[test]
 #[ignore = "empirical land-fraction guardrail measurement probe; run in Release with --nocapture"]
 fn probe_extreme_authored_land_fraction_envelope() {
     let base_req = draft_small_request(42);

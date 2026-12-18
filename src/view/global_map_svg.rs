@@ -41,10 +41,10 @@ use super::spherical_projection::{
     ProjectionBounds, ProjectionPoint, SphericalProjection, SphericalProjectionKind,
 };
 use super::svg_util::{
-    encode_base64, encode_stored_rgb_png, hex_rgb, linear_rgba_to_css, linear_to_srgb_u8, rgba_css,
-    xml_escape,
+    encode_base64, encode_rgba_png, encode_stored_rgb_png, hex_rgb, linear_rgba_to_css,
+    linear_to_srgb_u8, rgba_css, xml_escape,
 };
-use crate::world::human::ResourceTradeSnapshot;
+use crate::world::human::{AuthorCartographyEdits, ResourceTradeSnapshot};
 use crate::world::natural::{
     AtlasTerrainSnapshot, MineralCategory, MineralGrade, MineralLayerSnapshot, SurfaceWaterKind,
 };
@@ -128,6 +128,9 @@ pub struct GlobalMapSvgOptions {
     pub focused_species_id: Option<String>,
     /// Optional mineral category filter matching the live UI filter.
     pub category_filter: Option<MineralCategory>,
+    /// When `true`, oceans, lakes, and pixels outside the projection outline are emitted with
+    /// transparent alpha (`0`) for external compositing over custom parchment or VTT backgrounds.
+    pub transparent_water: bool,
 }
 
 impl Default for GlobalMapSvgOptions {
@@ -157,6 +160,7 @@ impl Default for GlobalMapSvgOptions {
             area_label_layer: AreaLabelLayer::Polities,
             focused_species_id: None,
             category_filter: None,
+            transparent_water: false,
         }
     }
 }
@@ -187,6 +191,8 @@ pub struct GlobalMapSvgInput<'a> {
     pub minerals: Option<&'a MineralLayerSnapshot>,
     /// Optional M3b resource trade snapshot.
     pub resource_trade: Option<&'a ResourceTradeSnapshot>,
+    /// Optional author entity name overrides and custom curved/point map inscriptions.
+    pub cartography: Option<&'a AuthorCartographyEdits>,
     /// Attribution line rendered when `show_attribution_badge` is enabled.
     pub attribution_text: &'a str,
 }
@@ -343,8 +349,14 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
     let pal = &GLOBAL_MAP_EXPORT_PALETTE;
     let scale = layout.stroke_scale();
 
-    let (raster_w, raster_h, backdrop_rgb) = rasterize_global_backdrop(input, opts, &layout);
-    let png = encode_stored_rgb_png(raster_w, raster_h, &backdrop_rgb);
+    let png = if opts.transparent_water {
+        let (raster_w, raster_h, backdrop_rgba) =
+            rasterize_global_backdrop_rgba(input, opts, &layout);
+        encode_rgba_png(raster_w, raster_h, &backdrop_rgba)
+    } else {
+        let (raster_w, raster_h, backdrop_rgb) = rasterize_global_backdrop(input, opts, &layout);
+        encode_stored_rgb_png(raster_w, raster_h, &backdrop_rgb)
+    };
     let b64 = encode_base64(&png);
     let outline_path = build_projection_outline_path(opts.projection, &layout);
 
@@ -374,14 +386,16 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
     }
     let _ = writeln!(out, "</defs>");
 
-    // 1. Archival parchment sheet & double plate border.
-    let _ = writeln!(
-        out,
-        "<rect width=\"{}\" height=\"{}\" fill=\"{}\"/>",
-        layout.width_px,
-        layout.height_px,
-        hex_rgb(pal.parchment_bg)
-    );
+    // 1. Archival parchment sheet & double plate border (sheet omitted when transparent_water is set).
+    if !opts.transparent_water {
+        let _ = writeln!(
+            out,
+            "<rect width=\"{}\" height=\"{}\" fill=\"{}\"/>",
+            layout.width_px,
+            layout.height_px,
+            hex_rgb(pal.parchment_bg)
+        );
+    }
     let _ = writeln!(
         out,
         "<rect x=\"12\" y=\"12\" width=\"{}\" height=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.5\"/>",
@@ -474,8 +488,16 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
 
     if opts.show_place_labels {
         if let Some(labels) = input.map_labels {
-            write_place_labels(&mut out, labels, input.locator, opts, &layout);
+            let overridden = input
+                .cartography
+                .filter(|c| !c.name_overrides.is_empty())
+                .map(|c| labels.with_name_overrides(&c.name_overrides));
+            let active_labels = overridden.as_ref().unwrap_or(labels);
+            write_place_labels(&mut out, active_labels, input.locator, opts, &layout);
         }
+    }
+    if let Some(cartography) = input.cartography.filter(|c| !c.inscriptions.is_empty()) {
+        write_custom_inscriptions(&mut out, cartography, opts, &layout);
     }
     let _ = writeln!(out, "</g>");
     if layout.is_viewport {
@@ -517,20 +539,50 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
 }
 
 /// Rasterizes the high-resolution shaded relief + active composite overlay backdrop inside the
-/// active view extent, matching the live GPU renderer's exact color formulas.
+/// active view extent as opaque sRGB, matching the live GPU renderer's exact color formulas.
 pub(super) fn rasterize_global_backdrop(
     input: &GlobalMapSvgInput<'_>,
     opts: &GlobalMapSvgOptions,
     layout: &MapLayout,
+) -> (u32, u32, Vec<u8>) {
+    let (rw, rh, rgba) = rasterize_global_backdrop_impl(input, opts, layout, false);
+    let mut rgb = Vec::with_capacity((rw as usize) * (rh as usize) * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&px[0..3]);
+    }
+    (rw, rh, rgb)
+}
+
+/// Rasterizes the high-resolution shaded relief + active composite overlay backdrop as straight-alpha
+/// RGBA, setting exterior pixels (and ocean/lake pixels when `opts.transparent_water` is `true`) to
+/// `alpha = 0`.
+pub(super) fn rasterize_global_backdrop_rgba(
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+) -> (u32, u32, Vec<u8>) {
+    rasterize_global_backdrop_impl(input, opts, layout, true)
+}
+
+fn rasterize_global_backdrop_impl(
+    input: &GlobalMapSvgInput<'_>,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+    transparent_exterior: bool,
 ) -> (u32, u32, Vec<u8>) {
     let rw = opts.raster_width_px.clamp(512, 4_096);
     let aspect = layout.map_w / layout.map_h.max(1.0);
     let rh = ((f64::from(rw) / aspect).round() as u32).max(256);
     let total = (rw as usize) * (rh as usize);
     let parchment = GLOBAL_MAP_EXPORT_PALETTE.parchment_bg;
-    let mut rgb = vec![0u8; total * 3];
-    for px in rgb.chunks_exact_mut(3) {
-        px.copy_from_slice(&parchment);
+    let mut rgba = vec![0u8; total * 4];
+    if !transparent_exterior {
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = parchment[0];
+            px[1] = parchment[1];
+            px[2] = parchment[2];
+            px[3] = 255;
+        }
     }
 
     let mut interior_pixels: Vec<usize> = Vec::with_capacity(total);
@@ -586,6 +638,11 @@ pub(super) fn rasterize_global_backdrop(
 
             for &pix in &interior_pixels {
                 let water_code = water_grid[pix];
+                if opts.transparent_water && (water_code == 2 || water_code == 3) {
+                    let dst = pix * 4;
+                    rgba[dst..dst + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    continue;
+                }
                 let water = match water_code {
                     2 => SurfaceWaterKind::Ocean,
                     3 => SurfaceWaterKind::Lake,
@@ -670,12 +727,13 @@ pub(super) fn rasterize_global_backdrop(
                     }
                 }
 
-                let dst = pix * 3;
-                rgb[dst] = linear_to_srgb_u8(base[0]);
-                rgb[dst + 1] = linear_to_srgb_u8(base[1]);
-                rgb[dst + 2] = linear_to_srgb_u8(base[2]);
+                let dst = pix * 4;
+                rgba[dst] = linear_to_srgb_u8(base[0]);
+                rgba[dst + 1] = linear_to_srgb_u8(base[1]);
+                rgba[dst + 2] = linear_to_srgb_u8(base[2]);
+                rgba[dst + 3] = 255;
             }
-            return (rw, rh, rgb);
+            return (rw, rh, rgba);
         }
     }
 
@@ -700,13 +758,14 @@ pub(super) fn rasterize_global_backdrop(
                 base[2] = ov[2] + base[2] * inv_a;
             }
         }
-        let dst = pix * 3;
-        rgb[dst] = linear_to_srgb_u8(base[0]);
-        rgb[dst + 1] = linear_to_srgb_u8(base[1]);
-        rgb[dst + 2] = linear_to_srgb_u8(base[2]);
+        let dst = pix * 4;
+        rgba[dst] = linear_to_srgb_u8(base[0]);
+        rgba[dst + 1] = linear_to_srgb_u8(base[1]);
+        rgba[dst + 2] = linear_to_srgb_u8(base[2]);
+        rgba[dst + 3] = 255;
     }
 
-    (rw, rh, rgb)
+    (rw, rh, rgba)
 }
 
 fn build_projection_outline_path(projection: SphericalProjection, layout: &MapLayout) -> String {
@@ -1552,6 +1611,62 @@ fn write_place_labels(
     let _ = writeln!(out, "</g>");
 }
 
+fn write_custom_inscriptions(
+    out: &mut String,
+    cartography: &AuthorCartographyEdits,
+    opts: &GlobalMapSvgOptions,
+    layout: &MapLayout,
+) {
+    let tier = super::cartography::zoom_tier_from_px_per_rad(layout.px_per_rad);
+    let font_scale = f64::from(layout.stroke_scale()).max(0.85);
+    let canvas_size = [layout.map_w, layout.map_h];
+    let _ = writeln!(out, "<g id=\"custom-inscriptions\">");
+    for ins in &cartography.inscriptions {
+        let Some(placed) = super::cartography::layout_map_inscription(
+            ins,
+            tier,
+            false,
+            font_scale,
+            canvas_size,
+            |dir| {
+                opts.projection.forward(dir).ok().map(|p| {
+                    let (sx, sy) = layout.proj_to_svg(p.x(), p.y());
+                    [f64::from(sx) - layout.map_x, f64::from(sy) - layout.map_y]
+                })
+            },
+            |role, ch, font_px| {
+                if ch.is_ascii() {
+                    estimate_latin_glyph_width_em(role, ch) * font_px
+                } else {
+                    font_px * 1.02
+                }
+            },
+        ) else {
+            continue;
+        };
+        let ink = rgba_css(placed.colors.ink);
+        let halo = rgba_css(placed.colors.halo);
+        let (family, italic, weight) = svg_font_attrs(placed.font);
+        let halo_w = (placed.font_px * 0.22).clamp(1.5, 3.2);
+        for glyph in &placed.glyphs {
+            if glyph.ch.is_whitespace() {
+                continue;
+            }
+            let x = layout.map_x + glyph.center[0];
+            let y = layout.map_y + glyph.center[1];
+            let deg = glyph.angle_rad.to_degrees();
+            let mut buf = [0u8; 4];
+            let escaped = xml_escape(glyph.ch.encode_utf8(&mut buf));
+            let _ = writeln!(
+                out,
+                "<text transform=\"translate({x:.1},{y:.1}) rotate({deg:.1})\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"{family}\" font-size=\"{:.1}\" font-weight=\"{weight}\"{italic} fill=\"{ink}\" stroke=\"{halo}\" stroke-width=\"{halo_w:.2}\" stroke-linejoin=\"round\" paint-order=\"stroke\">{escaped}</text>",
+                placed.font_px
+            );
+        }
+    }
+    let _ = writeln!(out, "</g>");
+}
+
 fn write_header_and_legend(out: &mut String, opts: &GlobalMapSvgOptions, layout: &MapLayout) {
     let pal = &GLOBAL_MAP_EXPORT_PALETTE;
     let title_ink = hex_rgb(pal.title_ink);
@@ -1867,6 +1982,7 @@ mod tests {
             map_labels: Some(&map_labels),
             minerals: Some(&minerals),
             resource_trade: Some(&trade),
+            cartography: None,
             attribution_text: "Map generated with Sekai",
         };
 

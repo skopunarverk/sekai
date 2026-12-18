@@ -196,9 +196,9 @@ impl TemplateApp {
                     return;
                 }
                 self.terrain_sculpt.cancel_active_stroke();
-                self.terrain_sculpt.clear_transient_mask_edit();
-                self.terrain_sculpt.mask_panel_open = false;
-                self.terrain_sculpt.mask_status_message = None;
+                self.terrain_sculpt.clear_imported_mask_session();
+                self.cartography_ui.reset_session();
+                self.terrain_sculpt_preview.clear();
                 self.clear_project_publication();
                 self.project_ui.path = None;
                 self.project_ui.disk_stamp = None;
@@ -658,9 +658,9 @@ impl TemplateApp {
             return;
         }
         self.terrain_sculpt.cancel_active_stroke();
-        self.terrain_sculpt.clear_transient_mask_edit();
-        self.terrain_sculpt.mask_panel_open = false;
-        self.terrain_sculpt.mask_status_message = None;
+        self.terrain_sculpt.clear_imported_mask_session();
+        self.cartography_ui.reset_session();
+        self.terrain_sculpt_preview.clear();
         self.clear_project_publication();
         self.spherical_canvas_state = canvas;
         self.reduce_loading_motion = reduce_motion;

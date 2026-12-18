@@ -1226,6 +1226,313 @@ fn sample_anchor_land_elevation(
     best_elev
 }
 
+/// Fast non-authoritative surface preview produced from unapplied [`TerrainAuthorEdits`]
+/// (and any active in-progress brush stroke) directly on an existing published spherical mesh.
+///
+/// Strictly intended for real-time interactive sculpting and mask-import feedback prior to
+/// full atomic global rebuild (`2026-12-14-world-authoring-sculpt-design.md`, Phase C).
+/// Never replaces authoritative published terrain, water, climate, or human-geography state.
+#[derive(Debug, Clone)]
+pub struct TerrainEditPreview {
+    /// Preview bed elevation in metres for each cell (`0..n`).
+    pub elevation_m: Vec<f32>,
+    /// Preview land mask (`true` = dry land `>= 0 m`, `false` = ocean `< 0 m`).
+    pub is_land: Vec<bool>,
+    /// Continuous visual blend weight in `[0.0, 1.0]` per cell (`0.0` = untouched published cell).
+    pub influence: Vec<f32>,
+    /// Area-weighted global land fraction of the previewed surface (`0.0..=1.0`).
+    pub land_fraction: f64,
+    /// Number of cells materially touched by the previewed mask or brush strokes.
+    pub modified_cell_count: usize,
+}
+
+/// Approximate pre-erosion vertical displacement (m) used when previewing `PreErosion`
+/// `RaiseLand` / `LowerSea` strokes on a published bed before full erosion runs.
+const PRE_EROSION_PREVIEW_DELTA_M: f64 = 3_200.0;
+/// Approximate alpine uplift (m) used when previewing `MountainRidge` strokes.
+const MOUNTAIN_RIDGE_PREVIEW_DELTA_M: f64 = 3_400.0;
+
+/// Evaluates an interactive, non-authoritative terrain preview of `mask` and `strokes`
+/// directly on a published spherical mesh.
+///
+/// Reuses the production radial kernels (`PreparedStroke`), equirectangular sampler
+/// (`DecodedMaskSampler`), and elevation bounds so interactive sculpting closely tracks
+/// the subsequent atomic rebuild while completing in sub-millisecond time.
+///
+/// # Arguments
+/// * `cell_dirs` - Unit-sphere cell centroid directions (`+Z` north, `+X->+Y` east)
+/// * `cell_areas_m2` - Positive cell surface areas in `m^2` for area-weighted land fraction
+/// * `adj_offsets` - CSR adjacency offsets (`len == cell_dirs.len() + 1`)
+/// * `adj_neighbors` - CSR neighbor cell indices referenced by `adj_offsets`
+/// * `base_elevation_m` - Published bed elevations in metres
+/// * `base_is_land` - Published land/ocean classification (`true` = land)
+/// * `mask` - Optional unapplied imported contour mask or heightmap
+/// * `strokes` - Ordered slice of unapplied (and optional in-progress) brush strokes
+///
+/// # Errors
+/// Returns [`TerrainError::InvalidMesh`] if slice dimensions mismatch or are empty, or
+/// [`TerrainError::InvalidParameter`] if `mask` or any stroke fails validation.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_edits_on_surface(
+    cell_dirs: &[[f64; 3]],
+    cell_areas_m2: &[f64],
+    adj_offsets: &[usize],
+    adj_neighbors: &[usize],
+    base_elevation_m: &[f32],
+    base_is_land: &[bool],
+    mask: Option<&ImportedTerrainMask>,
+    strokes: &[TerrainBrushStroke],
+) -> Result<TerrainEditPreview, TerrainError> {
+    let n = cell_dirs.len();
+    if n == 0
+        || cell_areas_m2.len() != n
+        || adj_offsets.len() != n + 1
+        || base_elevation_m.len() != n
+        || base_is_land.len() != n
+    {
+        return Err(TerrainError::InvalidMesh);
+    }
+
+    let mut elevation_m = base_elevation_m.to_vec();
+    let mut is_land = base_is_land.to_vec();
+    let mut influence = vec![0.0_f32; n];
+
+    if let Some(mask) = mask {
+        mask.validate()?;
+        let sampler = DecodedMaskSampler::from_mask(mask)?;
+        let thresh = f64::from(mask.sea_level_threshold) / 255.0;
+        let land_span = (1.0 - thresh).max(1.0 / 255.0);
+        let sea_span = thresh.max(1.0 / 255.0);
+        let height_scale = f64::from(mask.height_scale_m);
+        for i in 0..n {
+            let val = sampler.sample_unit_sphere(cell_dirs[i]);
+            match mask.mode {
+                ImportedMaskMode::Heightmap => {
+                    if val >= thresh {
+                        let rel = ((val - thresh) / land_span).clamp(0.0, 1.0);
+                        is_land[i] = true;
+                        elevation_m[i] = (MIN_LAND_ELEVATION_M
+                            + (height_scale - MIN_LAND_ELEVATION_M) * rel)
+                            .clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M)
+                            as f32;
+                    } else {
+                        let rel_sea = ((thresh - val) / sea_span).clamp(0.0, 1.0);
+                        is_land[i] = false;
+                        elevation_m[i] = -(25.0
+                            + IMPORTED_MASK_OCEAN_MAX_DEPTH_M * rel_sea.powf(1.2))
+                        .clamp(20.0, 10_500.0) as f32;
+                    }
+                }
+                ImportedMaskMode::ContourMask => {
+                    if val >= thresh {
+                        let rel = ((val - thresh) / land_span).clamp(0.0, 1.0);
+                        if !is_land[i] {
+                            is_land[i] = true;
+                            elevation_m[i] = (20.0 + 420.0 * rel) as f32;
+                        } else if !mask.preserve_tectonic_mountains {
+                            elevation_m[i] = (20.0 + 0.35 * f64::from(elevation_m[i]))
+                                .clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M)
+                                as f32;
+                        }
+                    } else if is_land[i] {
+                        let rel_sea = ((thresh - val) / sea_span).clamp(0.0, 1.0);
+                        is_land[i] = false;
+                        elevation_m[i] =
+                            -(35.0 + 3_200.0 * rel_sea.powf(1.25)).clamp(20.0, 10_500.0) as f32;
+                    }
+                }
+            }
+            influence[i] = 1.0;
+        }
+    }
+
+    let mut smooth_indices: Vec<(usize, f64)> = Vec::new();
+    let mut smooth_next: Vec<f32> = Vec::new();
+    for raw_stroke in strokes {
+        raw_stroke.validate()?;
+        let stroke = PreparedStroke::from_stroke(raw_stroke);
+        let stage_delta = match raw_stroke.stage {
+            TerrainEditStage::PreErosion => PRE_EROSION_PREVIEW_DELTA_M,
+            TerrainEditStage::PostErosion => POST_EROSION_MAX_DELTA_M,
+        };
+        match stroke.op {
+            TerrainBrushOp::RaiseLand => {
+                for i in 0..n {
+                    let w = stroke.weight_at(cell_dirs[i]);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let new_e = (f64::from(elevation_m[i]) + stage_delta * w * stroke.strength)
+                        .clamp(MIN_BED_ELEVATION_M, MAX_BED_ELEVATION_M);
+                    if !is_land[i] && new_e >= 0.0 {
+                        is_land[i] = true;
+                        elevation_m[i] = new_e.max(MIN_LAND_ELEVATION_M) as f32;
+                    } else if !is_land[i] {
+                        elevation_m[i] = new_e.min(MAX_OCEAN_BED_ELEVATION_M) as f32;
+                    } else {
+                        elevation_m[i] = new_e.max(MIN_LAND_ELEVATION_M) as f32;
+                    }
+                    let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                    influence[i] = influence[i].max(inf);
+                }
+            }
+            TerrainBrushOp::LowerSea => {
+                for i in 0..n {
+                    let w = stroke.weight_at(cell_dirs[i]);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let new_e = (f64::from(elevation_m[i]) - stage_delta * w * stroke.strength)
+                        .clamp(MIN_BED_ELEVATION_M, MAX_BED_ELEVATION_M);
+                    if is_land[i] && new_e <= 0.0 {
+                        is_land[i] = false;
+                        elevation_m[i] = new_e.min(MAX_OCEAN_BED_ELEVATION_M) as f32;
+                    } else if is_land[i] {
+                        elevation_m[i] = new_e.max(MIN_LAND_ELEVATION_M) as f32;
+                    } else {
+                        elevation_m[i] = new_e.min(MAX_OCEAN_BED_ELEVATION_M) as f32;
+                    }
+                    let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                    influence[i] = influence[i].max(inf);
+                }
+            }
+            TerrainBrushOp::MountainRidge => {
+                for i in 0..n {
+                    let w = stroke.weight_at(cell_dirs[i]);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let delta = MOUNTAIN_RIDGE_PREVIEW_DELTA_M * w * stroke.strength;
+                    if is_land[i] {
+                        elevation_m[i] = (f64::from(elevation_m[i]) + delta)
+                            .clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M)
+                            as f32;
+                        let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                        influence[i] = influence[i].max(inf);
+                    } else if f64::from(elevation_m[i]) + 0.55 * delta >= 0.0 {
+                        is_land[i] = true;
+                        elevation_m[i] = (f64::from(elevation_m[i]) + 0.55 * delta)
+                            .clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M)
+                            as f32;
+                        let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                        influence[i] = influence[i].max(inf);
+                    }
+                }
+            }
+            TerrainBrushOp::FlattenPlateau => {
+                let target_m = stroke.target_elevation_m.unwrap_or_else(|| {
+                    let anchor = stroke.points[0];
+                    let mut best_dot = -2.0_f64;
+                    let mut best_elev = 800.0_f64;
+                    for i in 0..n {
+                        if !is_land[i] {
+                            continue;
+                        }
+                        let d = dot3(anchor, cell_dirs[i]);
+                        if d > best_dot {
+                            best_dot = d;
+                            best_elev = f64::from(elevation_m[i]);
+                        }
+                    }
+                    best_elev
+                });
+                let target_m = target_m.clamp(
+                    f64::from(*FLATTEN_TARGET_ELEVATION_M_RANGE.start()),
+                    f64::from(*FLATTEN_TARGET_ELEVATION_M_RANGE.end()),
+                );
+                for i in 0..n {
+                    if !is_land[i] {
+                        continue;
+                    }
+                    let w = stroke.weight_at(cell_dirs[i]);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let alpha = (w * stroke.strength).clamp(0.0, 1.0);
+                    elevation_m[i] = (f64::from(elevation_m[i]) * (1.0 - alpha) + target_m * alpha)
+                        .clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M)
+                        as f32;
+                    let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                    influence[i] = influence[i].max(inf);
+                }
+            }
+            TerrainBrushOp::SmoothRelief => {
+                smooth_indices.clear();
+                for (i, &dir) in cell_dirs.iter().enumerate() {
+                    let w = stroke.weight_at(dir);
+                    if w > 0.0 {
+                        smooth_indices.push((i, w));
+                    }
+                }
+                if smooth_indices.is_empty() {
+                    continue;
+                }
+                smooth_next.resize(smooth_indices.len(), 0.0);
+                for _ in 0..SMOOTH_RELIEF_ITERATIONS {
+                    for (slot_idx, &(i, w)) in smooth_indices.iter().enumerate() {
+                        let start = adj_offsets[i].min(adj_neighbors.len());
+                        let end = adj_offsets[i + 1].min(adj_neighbors.len());
+                        let mut sum = 0.0_f64;
+                        let mut count = 0usize;
+                        for &j in &adj_neighbors[start..end] {
+                            if j < n && is_land[j] == is_land[i] {
+                                sum += f64::from(elevation_m[j]);
+                                count += 1;
+                            }
+                        }
+                        if count == 0 {
+                            smooth_next[slot_idx] = elevation_m[i];
+                            continue;
+                        }
+                        let mean = sum / count as f64;
+                        let alpha = (0.65 * w * stroke.strength).clamp(0.0, 0.85);
+                        let blended = f64::from(elevation_m[i]) * (1.0 - alpha) + mean * alpha;
+                        smooth_next[slot_idx] = if is_land[i] {
+                            blended.clamp(MIN_LAND_ELEVATION_M, MAX_BED_ELEVATION_M) as f32
+                        } else {
+                            blended.clamp(MIN_BED_ELEVATION_M, MAX_OCEAN_BED_ELEVATION_M) as f32
+                        };
+                    }
+                    for (slot_idx, &(i, w)) in smooth_indices.iter().enumerate() {
+                        elevation_m[i] = smooth_next[slot_idx];
+                        let inf = (w * stroke.strength.max(0.45)).clamp(0.0, 1.0) as f32;
+                        influence[i] = influence[i].max(inf);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_area = 0.0_f64;
+    let mut land_area = 0.0_f64;
+    let mut modified_cell_count = 0usize;
+    for i in 0..n {
+        let a = cell_areas_m2[i].max(0.0);
+        total_area += a;
+        if is_land[i] {
+            land_area += a;
+        }
+        if influence[i] > 1.0e-3
+            && (is_land[i] != base_is_land[i] || (elevation_m[i] - base_elevation_m[i]).abs() > 1.0)
+        {
+            modified_cell_count += 1;
+        }
+    }
+    let land_fraction = if total_area > 0.0 {
+        (land_area / total_area).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    Ok(TerrainEditPreview {
+        elevation_m,
+        is_land,
+        influence,
+        land_fraction,
+        modified_cell_count,
+    })
+}
+
 #[inline]
 fn site_dir(mesh: &Mesh, i: usize) -> [f64; 3] {
     [
@@ -1540,5 +1847,51 @@ mod tests {
         let mut bad_dim = east_mask;
         bad_dim.width = 4;
         assert!(bad_dim.validate().is_err());
+    }
+
+    #[test]
+    fn preview_edits_on_surface_tracks_brushes_masks_and_land_fraction() {
+        let cell_dirs = vec![
+            [1.0, 0.0, 0.0],
+            [0.98, 0.198_997_487, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let cell_areas = vec![1.0; 4];
+        let adj_offsets = vec![0, 1, 2, 2, 2];
+        let adj_neighbors = vec![1, 0];
+        let base_elev = vec![-1_500.0_f32, -1_200.0, 500.0, -2_000.0];
+        let base_land = vec![false, false, true, false];
+
+        let raise = TerrainBrushStroke {
+            op: TerrainBrushOp::RaiseLand,
+            stage: TerrainEditStage::PreErosion,
+            path: vec![[1.0, 0.0, 0.0]],
+            radius_rad: 0.30,
+            strength: 1.0,
+            target_elevation_m: None,
+            falloff: BrushFalloff::SmoothCosine,
+        };
+        let preview = preview_edits_on_surface(
+            &cell_dirs,
+            &cell_areas,
+            &adj_offsets,
+            &adj_neighbors,
+            &base_elev,
+            &base_land,
+            None,
+            &[raise],
+        )
+        .expect("preview succeeds");
+
+        assert!(preview.is_land[0], "brushed ocean cell should rise to land");
+        assert!(preview.elevation_m[0] > 0.0);
+        assert_eq!(
+            preview.elevation_m[2], base_elev[2],
+            "distant antipodal cell must remain untouched"
+        );
+        assert_eq!(preview.influence[2], 0.0);
+        assert!(preview.land_fraction > 0.25);
+        assert!(preview.modified_cell_count >= 1);
     }
 }

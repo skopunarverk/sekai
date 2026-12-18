@@ -138,6 +138,9 @@ pub enum SphericalCanvasAction {
     ExportGlobalMapPng,
     /// Exports the current 2D zoomed/panned camera viewport as a high-resolution 2400 px PNG.
     ExportViewportMapPng,
+    /// Exports pixel-aligned transparent PNG layers (backdrop, rivers, borders, roads, markers)
+    /// packed together with a manifest into a pure-store ZIP archive.
+    ExportLayeredPngZip,
     /// Exports a 16-bit equirectangular heightmap PNG, 8-bit water-mask PNG, and metadata JSON.
     ExportHeightmapBundle,
 }
@@ -267,6 +270,8 @@ pub struct SphericalCanvasState {
     placed_labels: crate::view::PlacedMapLabels,
     /// Transient status line from the latest global map export.
     global_export_status: Option<String>,
+    /// Export-only preference: render oceans and lakes with transparent alpha (`0`) for compositing.
+    export_transparent_water: bool,
     /// Destination path of the latest native map export for one-click folder reveal.
     #[cfg(not(target_arch = "wasm32"))]
     global_export_path: Option<std::path::PathBuf>,
@@ -308,6 +313,7 @@ impl Default for SphericalCanvasState {
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
             global_export_status: None,
+            export_transparent_water: false,
             #[cfg(not(target_arch = "wasm32"))]
             global_export_path: None,
             pinned_probe: None,
@@ -618,6 +624,7 @@ impl SphericalCanvasState {
             | SphericalCanvasAction::ExportViewportMapSvg
             | SphericalCanvasAction::ExportGlobalMapPng
             | SphericalCanvasAction::ExportViewportMapPng
+            | SphericalCanvasAction::ExportLayeredPngZip
             | SphericalCanvasAction::ExportHeightmapBundle => Ok(SphericalCanvasInvalidation::NONE),
         }
     }
@@ -748,6 +755,11 @@ impl SphericalCanvasState {
     /// Updates the transient global map export status banner.
     pub(crate) fn set_global_export_status(&mut self, status: Option<String>) {
         self.global_export_status = status;
+    }
+
+    /// Returns whether PNG / SVG / layered ZIP exports should render oceans & lakes transparent.
+    pub(crate) const fn export_transparent_water(&self) -> bool {
+        self.export_transparent_water
     }
 
     /// Updates the destination path of the latest native map export.
@@ -956,7 +968,11 @@ impl SphericalCanvasState {
         Some(SelectedSurfaceEntity::Cell(cell))
     }
 
-    fn current_view_px_per_rad(&self, canvas_size: [f64; 2], pixels_per_point: f64) -> f64 {
+    pub(crate) fn current_view_px_per_rad(
+        &self,
+        canvas_size: [f64; 2],
+        pixels_per_point: f64,
+    ) -> f64 {
         match self.view_mode {
             SphericalViewMode::Map => {
                 crate::view::MapScreenTransform::new(self.projection, self.map_camera, canvas_size)
@@ -1334,6 +1350,7 @@ impl SphericalCanvasStateWire {
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
             global_export_status: None,
+            export_transparent_water: false,
             #[cfg(not(target_arch = "wasm32"))]
             global_export_path: None,
             pinned_probe: None,
@@ -1646,6 +1663,7 @@ impl SphericalCanvasPreferencesWire {
             last_probed_cell: None,
             placed_labels: crate::view::PlacedMapLabels::default(),
             global_export_status: None,
+            export_transparent_water: false,
             #[cfg(not(target_arch = "wasm32"))]
             global_export_path: None,
             pinned_probe: None,
@@ -1945,10 +1963,18 @@ pub(crate) fn interact_spherical_canvas_with_minerals(
     minerals: Option<&crate::world::natural::MineralLayerSnapshot>,
     mineral_view: Option<&mut MineralViewState>,
 ) -> SphericalCanvasOutput {
-    interact_spherical_canvas_with_sculpt(ui, presentation, state, minerals, mineral_view, None)
+    interact_spherical_canvas_with_sculpt(
+        ui,
+        presentation,
+        state,
+        minerals,
+        mineral_view,
+        None,
+        None,
+    )
 }
 
-/// Allocates the canvas with optional mineral-view and interactive terrain-sculpting controls.
+/// Allocates the canvas with optional mineral-view, terrain-sculpting, and author-cartography controls.
 pub(crate) fn interact_spherical_canvas_with_sculpt(
     ui: &mut egui::Ui,
     presentation: &PublishedSphericalPresentation,
@@ -1959,6 +1985,7 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
         &mut crate::ui::terrain_sculpt::TerrainSculptUiState,
         crate::ui::terrain_sculpt::TerrainSculptContext<'_>,
     )>,
+    mut cartography: Option<(&mut crate::ui::cartography::CartographyUiState, usize)>,
 ) -> SphericalCanvasOutput {
     let mut actions = Vec::new();
     let mut sculpt_outcome = crate::ui::terrain_sculpt::TerrainSculptOutcome::default();
@@ -2007,6 +2034,7 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
                     minerals.is_some(),
                     mineral_view.as_deref_mut(),
                     sculpt_toolbar,
+                    cartography.as_mut().map(|(c, n)| (&mut **c, *n)),
                 );
             });
         });
@@ -2032,6 +2060,9 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
     let pixels_per_point = f64::from(ui.ctx().pixels_per_point());
 
     let sculpting_active = sculpt.as_ref().is_some_and(|(s, _)| s.active);
+    let placing_cartography = cartography
+        .as_ref()
+        .is_some_and(|(c, _)| c.open && c.placing_points);
 
     // Live mouse-hover cell probe for the dedicated right-hand inspection panel.
     let prev_hovered = state.hovered_cell;
@@ -2049,6 +2080,8 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
             if let Some(direction) = state.screen_direction(local, canvas_size) {
                 if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
                     s.hover_direction = Some(direction);
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+                } else if placing_cartography {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
                 }
                 if let Some(cell) = presentation.locator().locate_cell(direction) {
@@ -2153,6 +2186,42 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
         if response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
             || (shift_held && response.dragged_by(egui::PointerButton::Primary))
+        {
+            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
+        }
+    } else if placing_cartography {
+        if !ui.ctx().wants_keyboard_input()
+            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            if let Some((c, _)) = cartography.as_mut() {
+                c.placing_points = false;
+                ui.ctx().request_repaint();
+            }
+        }
+        if response.clicked_by(egui::PointerButton::Primary) {
+            if let Some(position) = response.interact_pointer_pos() {
+                let local = [
+                    f64::from(position.x - rect.min.x),
+                    f64::from(position.y - rect.min.y),
+                ];
+                if let Some(dir) = state.screen_direction(local, canvas_size) {
+                    if let Some((c, _)) = cartography.as_mut() {
+                        if c.draft_points.len() < crate::world::human::MAX_INSCRIPTION_POINTS {
+                            c.draft_points.push(dir.components().map(|v| v as f32));
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+            }
+        } else if response.clicked_by(egui::PointerButton::Secondary) {
+            if let Some((c, _)) = cartography.as_mut() {
+                c.draft_points.pop();
+                ui.ctx().request_repaint();
+            }
+        }
+        if response.dragged_by(egui::PointerButton::Primary)
+            || response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
         {
             push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
         }
@@ -2452,6 +2521,7 @@ fn show_quick_overlay_bar(
         usize,
         bool,
     )>,
+    mut cartography: Option<(&mut crate::ui::cartography::CartographyUiState, usize)>,
 ) {
     use crate::world::natural::*;
     let Ok(catalog) = presentation.document().catalog_for_ui() else {
@@ -3172,7 +3242,72 @@ fn show_quick_overlay_bar(
     egui::menu::menu_custom_button(ui, export_button, |ui| {
         use crate::ui::i18n::tr;
         let is_desktop = !cfg!(target_arch = "wasm32");
-        ui.set_min_width(250.0);
+        let is_2d = state.view_mode() == SphericalViewMode::Map;
+        ui.set_min_width(276.0);
+
+        // Framing controls: central meridian shift (avoid slicing continents at ±180°) + transparent water.
+        ui.label(
+            egui::RichText::new(tr("图幅与构图设定", "Framing & Composition"))
+                .strong()
+                .size(12.0)
+                .color(theme::rgb(p.ink_primary)),
+        );
+        ui.add_space(2.0);
+        let mut meridian_deg = state.projection.central_meridian().to_degrees() as f32;
+        ui.horizontal(|ui| {
+            ui.label(tr("中心经线", "Central Meridian"));
+            let resp = ui.add(
+                egui::Slider::new(&mut meridian_deg, -180.0..=180.0)
+                    .fixed_decimals(0)
+                    .suffix("°"),
+            );
+            if resp.changed() {
+                actions.push(SphericalCanvasAction::SetCentralMeridianRadians(
+                    f64::from(meridian_deg).to_radians(),
+                ));
+            }
+            if meridian_deg.abs() > 0.5 && ui.small_button("0°").clicked() {
+                actions.push(SphericalCanvasAction::SetCentralMeridianRadians(0.0));
+            }
+        });
+        if is_2d {
+            if let Some(xf) = crate::view::MapScreenTransform::new(
+                state.projection,
+                state.map_camera,
+                [1000.0, 500.0],
+            ) {
+                if let Ok(center_dir) = state.projection.inverse(xf.to_projection([500.0, 250.0])) {
+                    let (_, center_lon) =
+                        crate::world::spatial::latitude_longitude_radians(center_dir);
+                    if (center_lon - state.projection.central_meridian()).abs() > 0.02
+                        && ui
+                            .small_button(tr(
+                                "采用当前视野中心经度（避免大陆被切缝）",
+                                "Center Meridian on Current View",
+                            ))
+                            .clicked()
+                    {
+                        actions.push(SphericalCanvasAction::SetCentralMeridianRadians(center_lon));
+                        actions.push(SphericalCanvasAction::ResetMap);
+                    }
+                }
+            }
+        }
+        ui.checkbox(
+            &mut state.export_transparent_water,
+            tr(
+                "海洋与湖泊透明（适用于叠图/专题出图）",
+                "Transparent ocean & lakes (RGBA)",
+            ),
+        )
+        .on_hover_text(tr(
+            "导出 PNG、SVG 底图及分层 ZIP 时将海洋与湖泊设为透明，便于在外部软件叠放纸纹或海图",
+            "Export oceans and lakes with transparent alpha in PNG, SVG backdrop, and layered ZIP",
+        ));
+
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(4.0);
         ui.label(
             egui::RichText::new(tr(
                 "高清成图 PNG（跑团 / 排版直出）",
@@ -3203,7 +3338,26 @@ fn show_quick_overlay_bar(
             actions.push(SphericalCanvasAction::ExportGlobalMapPng);
             ui.close_menu();
         }
-        let is_2d = state.view_mode() == SphericalViewMode::Map;
+        let layered_zip = ui
+            .add_enabled(
+                is_desktop,
+                egui::Button::new(tr(
+                    "导出透明分层 PNG 包（ZIP · 2048 px）",
+                    "Export Transparent Layer Stack (ZIP · 2048 px)",
+                )),
+            )
+            .on_hover_text(tr(
+                "将底图、河网、国界、道路航线、聚落与矿标分别导出为像素级对齐的透明 PNG 并打包 ZIP，便于 Photoshop / Procreate / GIMP 二次精修",
+                "Export pixel-aligned transparent PNG layers (backdrop, rivers, borders, roads, markers) packed in a ZIP for Photoshop / Procreate / GIMP",
+            ))
+            .on_disabled_hover_text(tr(
+                "透明分层 PNG 包导出仅限桌面版",
+                "Layered PNG ZIP export is available in the desktop edition",
+            ));
+        if layered_zip.clicked() {
+            actions.push(SphericalCanvasAction::ExportLayeredPngZip);
+            ui.close_menu();
+        }
         let view_png = ui
             .add_enabled(
                 is_desktop && is_2d,
@@ -3355,9 +3509,33 @@ fn show_quick_overlay_bar(
                     if let Some(m_view) = mineral_view {
                         m_view.mineral_mode = false;
                     }
+                    if let Some((c, _)) = cartography.as_mut() {
+                        c.placing_points = false;
+                    }
                 } else {
                     s.cancel_active_stroke();
                 }
+            }
+        }
+    }
+    if let Some((c, count)) = cartography {
+        let label = if count == 0 {
+            tr("标注", "Labels").to_owned()
+        } else if is_english() {
+            format!("Labels ({count})")
+        } else {
+            format!("标注 ({count})")
+        };
+        if theme::domain_chip(ui, c.open, &label, DomainAccent::Primary)
+            .on_hover_text(tr(
+                "打开作者地名改名与曲线嵌字工具：原地重命名国家/城市，或沿山川海域添加自定义曲线文字（实时生效并导出至 SVG）",
+                "Open Author Labels & Renames: rename polities/cities in-place or draw custom curved map inscriptions (exported to SVG)",
+            ))
+            .clicked()
+        {
+            c.open = !c.open;
+            if !c.open {
+                c.placing_points = false;
             }
         }
     }
@@ -5236,6 +5414,7 @@ pub(crate) fn paint_spherical_place_labels(
     presentation: &PublishedSphericalPresentation,
     state: &SphericalCanvasState,
     rect: egui::Rect,
+    name_overrides: Option<&std::collections::BTreeMap<String, String>>,
 ) -> crate::view::PlacedMapLabels {
     use crate::view::{
         place_hover_label, place_map_labels, AreaLabelLayer, LabelPlacementRequest,
@@ -5270,7 +5449,12 @@ pub(crate) fn paint_spherical_place_labels(
         towns: physical_px_per_rad >= TOWN_MARKER_FULL_OPACITY_PX_PER_RAD,
         rivers: state.show_rivers,
     };
-    let labels = atlas.map_labels();
+    let overridden_labels = name_overrides
+        .filter(|m| !m.is_empty())
+        .map(|m| atlas.map_labels().with_name_overrides(m));
+    let labels = overridden_labels
+        .as_ref()
+        .unwrap_or_else(|| atlas.map_labels());
     let locator = presentation.locator();
     let project = |dir| state.project_direction_to_screen(dir, canvas_size);
     let carto_font_id = |role: crate::view::MapLabelFont, font_px: f64| {

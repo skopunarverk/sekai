@@ -18,7 +18,9 @@ pub const PRODUCT_DEFAULT_WORLD_SEED: RootSeed = RootSeed::new(42);
 /// Epoch 3 introduces V6 embedded world_rules and data-driven Atlas wonder resolution.
 /// Epoch 4 wires authored Atlas `temperature` / `rainfall` priors into published `ClimateSpec`
 /// and introduces V7 `LandmassStyle::Archipelago` tectonic fragmentation.
-pub(super) const PRODUCT_RECIPE_GENERATOR_VERSION: u32 = 4;
+/// Epoch 5 introduces V8 author cartography annotations (entity name overrides and custom curved
+/// map inscriptions).
+pub(super) const PRODUCT_RECIPE_GENERATOR_VERSION: u32 = 5;
 
 /// Which authoritative generation chain the spherical canvas builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

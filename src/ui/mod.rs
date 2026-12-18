@@ -1,3 +1,4 @@
+pub(crate) mod cartography;
 pub(crate) mod city_plan;
 pub mod field;
 pub mod i18n;

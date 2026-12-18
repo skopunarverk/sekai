@@ -154,8 +154,9 @@ pub struct TerrainBrushStroke {
 - **Phase B（外部轮廓 / 灰度高度图导入）**：
   - 支持导入 PNG/JPEG 等距圆柱黑白轮廓图或灰度高度图，提供「海陆阈值」「反转」「经度偏移」「保留/重算山脉」预览配置；
   - 自动处理两极畸变（按球面单元 `UnitVector3` 反算经纬度双线性采样，不按平面像素直接拉伸）。
-- **Phase C（局部预览加速与高级笔刷）**：
-  - 评估仅在受影响流域/局部区域做快速预览反馈，正式发布仍保持全球真值层原子一致。
+- **Phase C（局部预览加速与实时 GPU 反馈 — 已落地）**：
+  - 复用 `civ-atlas-terrain::edits::preview_edits_on_surface`（共享生产侧 `PreparedStroke` 锥面裁剪核与 `DecodedMaskSampler`），仅对增量未应用笔刷（含拖拽中当前笔划）与导入图做亚毫秒级非权威地形评估（Release 实测 `11,333` 格单笔 `0.12 ms`、全图 `256×128` 掩码 `0.92 ms`）；
+  - 经 `app::terrain_sculpt_preview` 使用 SSOT `terrain_water_color` 高程色板 + 西北向漫反射山体阴影合入现有 4-slot GPU `composite_colors` 叠加层（2D 地图与 3D 球面同步 60 FPS 刷新，零着色器改动），并叠加精确 Voronoi 边实时预览海岸线与 `预览陆地 XX.X%（±Y.Y%）` 护栏徽章；正式发布仍严格保持全球真值层原子一致。
 
 ### 开放问题裁定记录（2026-12-14 用户批准）
 

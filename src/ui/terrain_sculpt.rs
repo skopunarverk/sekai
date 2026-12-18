@@ -8,6 +8,7 @@
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Stroke, Ui};
 
 use crate::{
+    app::{DetectedImageKind, MaskImportInterpretation},
     ui::{
         i18n::{is_english, tr},
         spherical::SphericalCanvasState,
@@ -40,11 +41,30 @@ struct CachedMaskPreview {
     coastline_segments: Vec<[UnitVector3; 2]>,
 }
 
+/// Compact non-authoritative telemetry for Phase C real-time terrain sculpting preview.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct TerrainSculptPreviewSummary {
+    /// True when a live transient terrain preview is currently active on the canvas.
+    pub active: bool,
+    /// Area-weighted land fraction of the published world before unapplied edits (`0.0..=1.0`).
+    pub base_land_fraction: f64,
+    /// Area-weighted land fraction of the live preview terrain (`0.0..=1.0`).
+    pub preview_land_fraction: f64,
+    /// Count of Voronoi cells materially affected by the previewed edits.
+    pub modified_cell_count: usize,
+    /// Whether `preview_land_fraction` sits inside `[MIN_AUTHORED_LAND_FRACTION, MAX_AUTHORED_LAND_FRACTION]`.
+    pub land_fraction_ok: bool,
+    /// True when preview covers the full globe (e.g. unapplied imported contour/heightmap).
+    pub covers_full_globe: bool,
+}
+
 /// Interactive brush controls and transient drag buffer for the spherical canvas.
 #[derive(Clone)]
 pub(crate) struct TerrainSculptUiState {
     /// Whether interactive sculpting mode is currently active on the canvas.
     pub active: bool,
+    /// Whether Phase C real-time GPU hypsometric/coastline preview is enabled for unapplied edits.
+    pub live_preview_enabled: bool,
     /// Active brush operation.
     pub op: TerrainBrushOp,
     /// Selected injection stage for operations that support both (`RaiseLand` / `LowerSea`).
@@ -67,6 +87,13 @@ pub(crate) struct TerrainSculptUiState {
     pub mask_draft_edit: Option<ImportedTerrainMask>,
     /// Optional status/error banner shown after importing an external image (`(is_error, message)`).
     pub mask_status_message: Option<(bool, String)>,
+    /// Selected interpretation strategy when decoding external PNG/JPEG terrain images.
+    pub mask_import_interpretation: MaskImportInterpretation,
+    /// Detected image kind for the most recently imported external image in this session.
+    pub mask_detected_kind: Option<DetectedImageKind>,
+    /// Transient original image bytes retained in memory so the author can switch interpretation
+    /// mode (Auto / Grayscale / ColorMap / LineArt) live without re-picking the file from disk.
+    pub mask_source_bytes: Option<Vec<u8>>,
     mask_preview_cache: Option<CachedMaskPreview>,
 }
 
@@ -74,6 +101,7 @@ impl Default for TerrainSculptUiState {
     fn default() -> Self {
         Self {
             active: false,
+            live_preview_enabled: true,
             op: TerrainBrushOp::RaiseLand,
             stage: TerrainEditStage::PreErosion,
             radius_rad: 0.09,
@@ -85,6 +113,9 @@ impl Default for TerrainSculptUiState {
             mask_panel_open: false,
             mask_draft_edit: None,
             mask_status_message: None,
+            mask_import_interpretation: MaskImportInterpretation::Auto,
+            mask_detected_kind: None,
+            mask_source_bytes: None,
             mask_preview_cache: None,
         }
     }
@@ -135,6 +166,38 @@ impl TerrainSculptUiState {
         self.active_stroke_points.push(next);
     }
 
+    /// Builds a validated preview [`TerrainBrushStroke`] from the in-progress drag points
+    /// without draining them (used for 60 FPS live GPU terrain preview while dragging).
+    pub fn active_drag_stroke(&self) -> Option<TerrainBrushStroke> {
+        if self.active_stroke_points.is_empty() {
+            return None;
+        }
+        let stroke = TerrainBrushStroke {
+            op: self.op,
+            stage: self.effective_stage(),
+            path: self.active_stroke_points.clone(),
+            radius_rad: self.radius_rad.clamp(
+                *BRUSH_RADIUS_RAD_RANGE.start(),
+                *BRUSH_RADIUS_RAD_RANGE.end(),
+            ),
+            strength: self
+                .strength
+                .clamp(*BRUSH_STRENGTH_RANGE.start(), *BRUSH_STRENGTH_RANGE.end()),
+            target_elevation_m: if self.op == TerrainBrushOp::FlattenPlateau {
+                self.flatten_target_m.map(|v| {
+                    v.clamp(
+                        *FLATTEN_TARGET_ELEVATION_M_RANGE.start(),
+                        *FLATTEN_TARGET_ELEVATION_M_RANGE.end(),
+                    )
+                })
+            } else {
+                None
+            },
+            falloff: BrushFalloff::WendlandC2,
+        };
+        stroke.validate().ok().map(|()| stroke)
+    }
+
     /// Finalizes and drains the active drag points into one validated [`TerrainBrushStroke`].
     pub fn finish_active_stroke(&mut self) -> Option<TerrainBrushStroke> {
         let path = std::mem::take(&mut self.active_stroke_points);
@@ -177,6 +240,15 @@ impl TerrainSculptUiState {
         self.mask_draft_edit = None;
     }
 
+    /// Clears transient mask panel and in-memory source image state (on mask removal or project switch).
+    pub fn clear_imported_mask_session(&mut self) {
+        self.mask_draft_edit = None;
+        self.mask_panel_open = false;
+        self.mask_status_message = None;
+        self.mask_detected_kind = None;
+        self.mask_source_bytes = None;
+    }
+
     fn ensure_mask_preview(
         &mut self,
         egui_ctx: &egui::Context,
@@ -204,7 +276,9 @@ pub(crate) struct TerrainSculptOutcome {
     pub commit_stroke: Option<TerrainBrushStroke>,
     /// Open native image picker to import a PNG/JPEG contour mask or heightmap.
     pub pick_import_mask: bool,
-    /// Commit updated imported mask parameters into `AuthoringSession`.
+    /// Re-interpret the in-memory source image bytes with a new [`MaskImportInterpretation`].
+    pub reinterpret_mask: Option<MaskImportInterpretation>,
+    /// Commit updated imported mask parameters into `AuthorInputs`.
     pub update_mask: Option<ImportedTerrainMask>,
     /// Remove the imported terrain mask from `AuthorInputs::terrain_edits` (undoable).
     pub clear_mask: bool,
@@ -226,6 +300,9 @@ impl TerrainSculptOutcome {
             self.commit_stroke = other.commit_stroke;
         }
         self.pick_import_mask |= other.pick_import_mask;
+        if other.reinterpret_mask.is_some() {
+            self.reinterpret_mask = other.reinterpret_mask;
+        }
         if other.update_mask.is_some() {
             self.update_mask = other.update_mask;
         }
@@ -246,6 +323,8 @@ pub(crate) struct TerrainSculptContext<'a> {
     pub can_undo: bool,
     pub can_redo: bool,
     pub build_in_progress: bool,
+    pub preview_summary: TerrainSculptPreviewSummary,
+    pub preview_coastline: &'a [[UnitVector3; 2]],
 }
 
 impl<'a> TerrainSculptContext<'a> {
@@ -273,7 +352,7 @@ pub(crate) fn show_sculpt_subribbon(
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
-                ui.spacing_mut().slider_width = 72.0;
+                ui.spacing_mut().slider_width = 60.0;
                 ui.label(
                     RichText::new(tr("地形塑形", "Terrain Sculpt"))
                         .size(11.5)
@@ -517,6 +596,23 @@ pub(crate) fn show_sculpt_subribbon(
                     outcome.clear_all = true;
                 }
 
+                if theme::soft_pill(
+                    ui,
+                    sculpt.live_preview_enabled,
+                    tr("实时预览", "Live Preview"),
+                    DomainAccent::Biome,
+                )
+                .on_hover_text(tr(
+                    "实时在 2D 地图与 3D 球面上预览笔刷与导入图的地形起伏与海岸线变化（不改动已发布气候/河网）",
+                    "Preview terrain relief & coastline changes live on 2D map and 3D globe (does not alter published climate/rivers)",
+                ))
+                .clicked()
+                {
+                    sculpt.live_preview_enabled = !sculpt.live_preview_enabled;
+                }
+
+                let preview_blocks_apply =
+                    ctx.preview_summary.active && !ctx.preview_summary.land_fraction_ok;
                 let apply_label = if ctx.build_in_progress {
                     tr("正在重建...", "Rebuilding...").to_owned()
                 } else if has_unapplied {
@@ -540,13 +636,20 @@ pub(crate) fn show_sculpt_subribbon(
                 };
                 if theme::primary_button(
                     ui,
-                    has_unapplied && !ctx.build_in_progress,
+                    has_unapplied && !ctx.build_in_progress && !preview_blocks_apply,
                     &apply_label,
                 )
-                .on_hover_text(tr(
-                    "将塑形笔刷注入真值层并原子重算水文、气候、矿藏与文明",
-                    "Inject sculpted edits into truth layer and atomically recompute hydrology, climate, minerals & civ",
-                ))
+                .on_hover_text(if preview_blocks_apply {
+                    tr(
+                        "当前预览陆地占比超出 2%–95% 允许范围，请先调整笔刷或阈值再重建",
+                        "Preview land fraction lies outside the supported 2%-95% range; adjust edits before rebuilding",
+                    )
+                } else {
+                    tr(
+                        "将塑形笔刷注入真值层并原子重算水文、气候、矿藏与文明",
+                        "Inject sculpted edits into truth layer and atomically recompute hydrology, climate, minerals & civ",
+                    )
+                })
                 .clicked()
                 {
                     outcome.apply_and_rebuild = true;
@@ -554,8 +657,8 @@ pub(crate) fn show_sculpt_subribbon(
 
                 ui.label(
                     RichText::new(tr(
-                        "左键绘制 · 右键平移 · [ ] 半径",
-                        "L-drag paint · R-drag pan · [ ] radius",
+                        "左键画 · 右键移 · [ ] 半径",
+                        "L-paint · R-pan · [ ] radius",
                     ))
                     .size(10.5)
                     .color(theme::rgb(p.ink_muted)),
@@ -588,11 +691,28 @@ pub(crate) fn paint_terrain_sculpt_overlay(
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
     let to_screen = |point: [f64; 2]| rect.min + egui::vec2(point[0] as f32, point[1] as f32);
 
-    // Project live coastline silhouette of an unapplied or currently edited imported mask onto 2D/3D canvas.
+    // Draw exact Voronoi-edge live preview shorelines when Phase C live preview is active.
+    if ctx.preview_summary.active && !ctx.preview_coastline.is_empty() {
+        let shadow_stroke = Stroke::new(2.4_f32, Color32::from_rgba_unmultiplied(18, 24, 34, 175));
+        let shore_stroke = Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(245, 198, 84, 235));
+        for seg in ctx.preview_coastline {
+            for [start, end] in canvas_state.project_polyline_to_screen(seg, canvas_size) {
+                let a = to_screen(start);
+                let b = to_screen(end);
+                painter.line_segment([a, b], shadow_stroke);
+                painter.line_segment([a, b], shore_stroke);
+            }
+        }
+    }
+
+    // Fallback coarse coastline silhouette for an imported mask when live GPU preview is off
+    // (or when viewing an already-applied mask inside the config window).
     let mask_differs_from_published =
         active_mask.as_ref() != ctx.published_edits.imported_mask.as_ref();
+    let skip_coarse_mask_outline =
+        ctx.preview_summary.active && ctx.preview_summary.covers_full_globe;
     if let Some(mask) = active_mask.as_ref() {
-        if mask_differs_from_published || sculpt.mask_panel_open {
+        if !skip_coarse_mask_outline && (mask_differs_from_published || sculpt.mask_panel_open) {
             if let Some(preview) = sculpt.ensure_mask_preview(ui.ctx(), mask) {
                 let outline_color = if mask_differs_from_published {
                     Color32::from_rgba_unmultiplied(240, 178, 56, 215)
@@ -671,8 +791,8 @@ pub(crate) fn paint_terrain_sculpt_overlay(
         }
     }
 
-    // Honest floating draft banner whenever unapplied terrain edits exist (even outside sculpt mode).
-    if has_unapplied {
+    // Honest floating draft banner whenever unapplied terrain edits or live preview exist.
+    if has_unapplied || ctx.preview_summary.active {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
         let banner_pos = Pos2::new(rect.center().x, rect.min.y + 10.0);
@@ -696,8 +816,56 @@ pub(crate) fn paint_terrain_sculpt_overlay(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 7.0;
+                            if ctx.preview_summary.active {
+                                let est = ctx.preview_summary.preview_land_fraction * 100.0;
+                                let delta = (ctx.preview_summary.preview_land_fraction
+                                    - ctx.preview_summary.base_land_fraction)
+                                    * 100.0;
+                                let land_badge = if is_english() {
+                                    format!("Land {est:.1}% ({delta:+.1}%)")
+                                } else {
+                                    format!("预览陆地 {est:.1}%（{delta:+.1}%）")
+                                };
+                                theme::status_pill(
+                                    ui,
+                                    &land_badge,
+                                    if ctx.preview_summary.land_fraction_ok {
+                                        DomainAccent::Biome
+                                    } else {
+                                        DomainAccent::Warn
+                                    },
+                                );
+                            }
                             let tag = format_edit_summary_short(ctx.draft_edits);
-                            let msg = if is_english() {
+                            let msg = if ctx.preview_summary.active
+                                && !ctx.preview_summary.land_fraction_ok
+                            {
+                                if is_english() {
+                                    format!(
+                                        "Land fraction outside {:.0}%-{:.0}% — adjust before rebuilding",
+                                        MIN_AUTHORED_LAND_FRACTION * 100.0,
+                                        MAX_AUTHORED_LAND_FRACTION * 100.0
+                                    )
+                                } else {
+                                    format!(
+                                        "陆地占比超出 {:.0}%–{:.0}% 允许区间，请先调整再重建",
+                                        MIN_AUTHORED_LAND_FRACTION * 100.0,
+                                        MAX_AUTHORED_LAND_FRACTION * 100.0
+                                    )
+                                }
+                            } else if ctx.preview_summary.active {
+                                if is_english() {
+                                    if tag.is_empty() {
+                                        "Live terrain preview — rivers, climate & civ recompute on Apply & Rebuild".to_owned()
+                                    } else {
+                                        format!("Live terrain preview ({tag}) — rivers, climate & civ recompute on Apply & Rebuild")
+                                    }
+                                } else if tag.is_empty() {
+                                    "实时地形预览 — 河网、气候与文明需点击「应用并重建」同步重算".to_owned()
+                                } else {
+                                    format!("实时地形预览（{tag}）— 河网、气候与文明需点击「应用并重建」同步重算")
+                                }
+                            } else if is_english() {
                                 format!(
                                     "Terrain edit draft (unapplied · {tag}) — displayed rivers/climate still reflect last published world"
                                 )
@@ -712,27 +880,32 @@ pub(crate) fn paint_terrain_sculpt_overlay(
                                     .strong()
                                     .color(theme::rgb(p.ink_primary)),
                             );
-                            if theme::secondary_button(
-                                ui,
-                                !ctx.build_in_progress,
-                                tr("放弃草稿", "Discard"),
-                            )
-                            .clicked()
-                            {
-                                outcome.discard_unapplied = true;
-                            }
-                            if theme::primary_button(
-                                ui,
-                                !ctx.build_in_progress,
-                                if ctx.build_in_progress {
-                                    tr("正在重建...", "Rebuilding...")
-                                } else {
-                                    tr("应用并重建", "Apply & Rebuild")
-                                },
-                            )
-                            .clicked()
-                            {
-                                outcome.apply_and_rebuild = true;
+                            if has_unapplied {
+                                if theme::secondary_button(
+                                    ui,
+                                    !ctx.build_in_progress,
+                                    tr("放弃草稿", "Discard"),
+                                )
+                                .clicked()
+                                {
+                                    outcome.discard_unapplied = true;
+                                }
+                                let can_apply = !ctx.build_in_progress
+                                    && (!ctx.preview_summary.active
+                                        || ctx.preview_summary.land_fraction_ok);
+                                if theme::primary_button(
+                                    ui,
+                                    can_apply,
+                                    if ctx.build_in_progress {
+                                        tr("正在重建...", "Rebuilding...")
+                                    } else {
+                                        tr("应用并重建", "Apply & Rebuild")
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    outcome.apply_and_rebuild = true;
+                                }
                             }
                         });
                     });
@@ -789,12 +962,36 @@ pub(crate) fn show_imported_mask_window(
             let Some(base_mask) = committed_mask else {
                 ui.label(
                     RichText::new(tr(
-                        "尚未导入外部轮廓图或灰度高度图。支持等距圆柱投影 PNG / JPEG（自动降采样至 ≤ 512×256 并内嵌至配方）。",
-                        "No external mask imported yet. Supports equirectangular PNG/JPEG (downsampled to ≤ 512×256 and embedded in the recipe).",
+                        "尚未导入外部地形图纸。支持灰度高度图、彩色参考地图（自动判蓝海并滤除海上暗字）与白纸黑线手绘稿（外边界泛洪判海），自动降采样至 ≤ 512×256 并内嵌至配方。",
+                        "No external map imported yet. Supports grayscale heightmaps, colored reference maps (blue ocean + dark ocean-label denoising), and black-on-white line art (exterior paper flood-fill), downsampled to ≤ 512×256.",
                     ))
                     .size(11.5)
                     .color(theme::rgb(p.ink_secondary)),
                 );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr("解析方式", "Parse"));
+                    theme::segmented_group(ui, |ui| {
+                        for (interp, label) in [
+                            (MaskImportInterpretation::Auto, tr("自动", "Auto")),
+                            (MaskImportInterpretation::Grayscale, tr("灰度", "Gray")),
+                            (MaskImportInterpretation::ColorMap, tr("彩图", "Color")),
+                            (MaskImportInterpretation::LineArt, tr("线稿", "Line")),
+                        ] {
+                            if theme::segmented_tab(
+                                ui,
+                                sculpt.mask_import_interpretation == interp,
+                                label,
+                                DomainAccent::Primary,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                sculpt.mask_import_interpretation = interp;
+                            }
+                        }
+                    });
+                });
                 ui.add_space(6.0);
                 if theme::primary_button(
                     ui,
@@ -840,6 +1037,14 @@ pub(crate) fn show_imported_mask_window(
                         &format!("{}×{} · {:.1} KiB", working.width, working.height, kb),
                         DomainAccent::Primary,
                     );
+                    if let Some(kind) = sculpt.mask_detected_kind {
+                        let kind_pill = if is_english() {
+                            format!("Detected: {}", kind.label(true))
+                        } else {
+                            format!("识别：{}", kind.label(false))
+                        };
+                        theme::status_pill(ui, &kind_pill, DomainAccent::Terrain);
+                    }
                     let land_label = if is_english() {
                         format!("Est. Land {:.1}%", est * 100.0)
                     } else {
@@ -882,6 +1087,33 @@ pub(crate) fn show_imported_mask_window(
                 .num_columns(2)
                 .spacing([8.0, 5.0])
                 .show(ui, |ui| {
+                    if sculpt.mask_source_bytes.is_some() {
+                        ui.label(tr("图纸解析", "Parse"));
+                        theme::segmented_group(ui, |ui| {
+                            for (interp, label) in [
+                                (MaskImportInterpretation::Auto, tr("自动", "Auto")),
+                                (MaskImportInterpretation::Grayscale, tr("灰度", "Gray")),
+                                (MaskImportInterpretation::ColorMap, tr("彩图", "Color")),
+                                (MaskImportInterpretation::LineArt, tr("线稿", "Line")),
+                            ] {
+                                if theme::segmented_tab(
+                                    ui,
+                                    sculpt.mask_import_interpretation == interp,
+                                    label,
+                                    DomainAccent::Primary,
+                                    None,
+                                )
+                                .clicked()
+                                    && sculpt.mask_import_interpretation != interp
+                                {
+                                    sculpt.mask_import_interpretation = interp;
+                                    outcome.reinterpret_mask = Some(interp);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    }
+
                     ui.label(tr("图像模式", "Mode"));
                     theme::segmented_group(ui, |ui| {
                         for (mode, label) in [
@@ -1377,6 +1609,15 @@ mod tests {
                     can_undo: true,
                     can_redo: false,
                     build_in_progress: false,
+                    preview_summary: TerrainSculptPreviewSummary {
+                        active: true,
+                        base_land_fraction: 0.33,
+                        preview_land_fraction: 0.354,
+                        modified_cell_count: 142,
+                        land_fraction_ok: true,
+                        covers_full_globe: false,
+                    },
+                    preview_coastline: &[],
                 };
                 saw_unapplied = sctx.has_unapplied_edits();
                 let _ = show_sculpt_subribbon(ui, &mut sculpt, sctx);
@@ -1414,6 +1655,8 @@ mod tests {
                 can_undo: true,
                 can_redo: false,
                 build_in_progress: false,
+                preview_summary: TerrainSculptPreviewSummary::default(),
+                preview_coastline: &[],
             };
             let _ = show_imported_mask_window(egui_ctx, &mut sculpt, sctx);
             egui::CentralPanel::default().show(egui_ctx, |ui| {
