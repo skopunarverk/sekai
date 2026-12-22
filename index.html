@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+
+<!-- Disable zooming: -->
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+
+<head>
+    <title>Sekai - World Generator</title>
+
+    <!-- config for our rust wasm binary. go to https://trunkrs.dev/assets/#rust for more customization -->
+    
+<script type="module">
+import init, * as bindings from './sekai.js';
+
+window.wasmBindings = bindings;
+
+let wasm;
+try {
+
+    wasm = await init({ module_or_path: './sekai_bg.wasm' });
+} catch (error) {
+    dispatchEvent(new CustomEvent("TrunkApplicationStartupFailed", {detail: {error}}));
+    throw error;
+}
+
+
+dispatchEvent(new CustomEvent("TrunkApplicationStarted", {detail: {wasm}}));
+
+</script>
+    <!-- this is the base url relative to which other urls will be constructed. trunk will insert this from the public-url option -->
+    <base href="./" />
+
+    <link rel="icon" href="./favicon.ico" integrity="sha384-w6erCpJdvWOlwEB/7gOzqiMbdxtly+OuApmdhgnbThwPpWcCtCrsxuT9Lu2vUA8h"/>
+
+
+    
+    
+    
+    
+    
+    
+    
+
+
+    <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="assets/icon_ios_touch_192.png">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F2ED">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#12151B">
+
+    <style>
+        html {
+            /* Remove touch delay: */
+            touch-action: manipulation;
+        }
+
+        body {
+            background: #F4F2ED;
+            color: #1B2028;
+        }
+
+        @media (prefers-color-scheme: dark) {
+            body {
+                background: #12151B;
+                color: #ECEFF4;
+            }
+        }
+
+        /* Allow canvas to fill entire web page: */
+        html,
+        body {
+            overflow: hidden;
+            margin: 0 !important;
+            padding: 0 !important;
+            height: 100%;
+            width: 100%;
+        }
+
+        /* Make canvas fill entire document: */
+        canvas {
+            margin-right: auto;
+            margin-left: auto;
+            display: block;
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+
+        .centered {
+            margin-right: auto;
+            margin-left: auto;
+            display: block;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: inherit;
+            font-size: 15px;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+            text-align: center;
+            max-width: 460px;
+            padding: 0 20px;
+        }
+
+        .web-notice h2 {
+            margin: 0 0 10px 0;
+            font-size: 18px;
+            font-weight: 600;
+        }
+
+        .web-notice p {
+            margin: 6px 0;
+            font-size: 13.5px;
+            line-height: 1.6;
+        }
+
+        .web-notice .sub {
+            opacity: 0.72;
+            font-size: 12px;
+        }
+
+        /* ---------------------------------------------- */
+        /* Loading animation from https://loading.io/css/ */
+        .lds-dual-ring {
+            display: inline-block;
+            width: 24px;
+            height: 24px;
+        }
+
+        .lds-dual-ring:after {
+            content: " ";
+            display: block;
+            width: 24px;
+            height: 24px;
+            margin: 0px;
+            border-radius: 50%;
+            border: 3px solid currentColor;
+            border-color: currentColor transparent currentColor transparent;
+            animation: lds-dual-ring 1.2s linear infinite;
+        }
+
+        @keyframes lds-dual-ring {
+            0% {
+                transform: rotate(0deg);
+            }
+
+            100% {
+                transform: rotate(360deg);
+            }
+        }
+    </style>
+<link rel="modulepreload" href="./sekai.js" crossorigin="anonymous" integrity="sha384-gtPHDXtNX078nk5VBXANxA5HgP69PY838lsSwmPwsBN9Q/yzA297SSmj63ICYDTA"><link rel="preload" href="./sekai_bg.wasm" crossorigin="anonymous" integrity="sha384-JQlEbiuS377iEi6rj5FJmNgs4NcOkA/jx8YKHCqyVKVROWpiUddHrW3rqj8mTYGa" as="fetch" type="application/wasm"></head>
+
+<body>
+    <!-- The WASM code will resize the canvas dynamically -->
+    <!-- the id is hardcoded in main.rs . so, make sure both match. -->
+    <canvas id="the_canvas_id"></canvas>
+
+    <!-- the loading spinner will be removed in main.rs -->
+    <div class="centered" id="loading_text">
+        <p style="font-size:15px; margin-bottom:12px;">
+            正在加载 Sekai…
+        </p>
+        <div class="lds-dual-ring"></div>
+    </div>
+
+    <script>
+        if (!window.isSecureContext || !('gpu' in navigator)) {
+            var notice = document.getElementById('loading_text');
+            if (notice) {
+                notice.innerHTML =
+                    '<div class="web-notice">' +
+                    '<h2>当前浏览器不支持 WebGPU</h2>' +
+                    '<p>Sekai 网页版需要支持 WebGPU 的浏览器（如 Chrome / Edge 113+），并通过 HTTPS 或 localhost 访问。</p>' +
+                    '<p class="sub">WebGPU is unavailable in this browser or context. Please use Chrome/Edge 113+ over HTTPS or localhost.</p>' +
+                    '</div>';
+            }
+        } else if (!window.crossOriginIsolated && 'serviceWorker' in navigator && window.location.hash !== "#dev") {
+            var loading = document.getElementById('loading_text');
+            if (loading) {
+                loading.innerHTML =
+                    '<p style="font-size:15px; margin-bottom:12px;">正在启用多线程运行环境…</p>' +
+                    '<div class="lds-dual-ring"></div>';
+            }
+        }
+    </script>
+
+    <!--Register Service Worker. Supplies COOP/COEP headers for SharedArrayBuffer Web Workers and caches assets for offline PWA fallback. -->
+    <script>
+        // We disable service worker registration during #dev so local servers with native headers bypass caching.
+        if ('serviceWorker' in navigator && window.location.hash !== "#dev") {
+            const coiReloadKey = 'sekai_coi_reloaded';
+            let reloadingForNewWorker = false;
+            if (window.crossOriginIsolated) {
+                try {
+                    sessionStorage.removeItem(coiReloadKey);
+                } catch (_) {}
+            }
+            function reloadForIsolation() {
+                if (reloadingForNewWorker) {
+                    return;
+                }
+                reloadingForNewWorker = true;
+                window.location.reload();
+            }
+            navigator.serviceWorker.addEventListener('controllerchange', function () {
+                try {
+                    sessionStorage.setItem(coiReloadKey, '1');
+                } catch (_) {}
+                reloadForIsolation();
+            });
+            navigator.serviceWorker
+                .register('sw.js', { updateViaCache: 'none' })
+                .then(function (registration) {
+                    const updatePromise = registration.update();
+                    // A hard reload (Ctrl+F5) bypasses an already-active Service Worker, leaving
+                    // crossOriginIsolated false with no controllerchange event. Trigger a single normal
+                    // reload so the active worker injects COOP/COEP headers.
+                    if (!window.crossOriginIsolated && registration.active && !navigator.serviceWorker.controller) {
+                        let alreadyReloaded = false;
+                        try {
+                            alreadyReloaded = sessionStorage.getItem(coiReloadKey) === '1';
+                            if (!alreadyReloaded) {
+                                sessionStorage.setItem(coiReloadKey, '1');
+                            }
+                        } catch (_) {}
+                        if (!alreadyReloaded) {
+                            reloadForIsolation();
+                        } else {
+                            var loading = document.getElementById('loading_text');
+                            if (loading) {
+                                loading.innerHTML =
+                                    '<div class="web-notice">' +
+                                    '<h2>无法启用多线程运行环境</h2>' +
+                                    '<p>当前页面未启用跨源隔离（SharedArrayBuffer）。请按 F5 普通刷新页面，或在非无痕模式下重新打开。</p>' +
+                                    '<p class="sub">Cross-origin isolation is unavailable. Please do a normal reload (F5) or reopen outside private browsing.</p>' +
+                                    '</div>';
+                            }
+                        }
+                    }
+                    return updatePromise;
+                })
+                .catch(function (error) {
+                    console.error('service worker update failed', error);
+                });
+        }
+    </script>
+</body>
+
+</html>
+
+<!-- Powered by egui: https://github.com/emilk/egui/ -->
