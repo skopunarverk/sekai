@@ -900,7 +900,7 @@ pub(crate) const SEKAI_ABOUT_ATTRIBUTION_BODY: &str =
 /// About-window license and upstream attribution summary (strictly aligned with AGPL-3.0-only & NOTICE-ATLAS.md).
 pub(crate) const SEKAI_ABOUT_LICENSE_BODY: &str =
     "Sekai 是免费开源软件，遵循 GNU AGPL-3.0-only 发布（对应完整源码及构建说明见随包 SOURCE-OFFER.txt、licenses/LICENSE-AGPL-3.0 与 NOTICE-ATLAS.md）。\n\
-     上游与第三方致谢：Civ Atlas 地形初态（guaner-334/civ-atlas，AGPL-3.0）、plotbiomes（MIT）、Noto Sans SC / Cinzel / EB Garamond / Source Serif 4（SIL OFL 1.1），以及 epaint_default_fonts 内嵌字体（Ubuntu-Light UFL 1.0、Hack MIT/Bitstream、Noto Emoji OFL 1.1、emoji-icon-font MIT / John Slegers）。";
+     上游与第三方致谢：Civ Atlas 地形初态（guaner-334/civ-atlas，AGPL-3.0）、Oleg Dolya (Watabou) TownGeneratorOS（watabou/TownGeneratorOS，GPL-3.0；M6 局部城图以 Rust 围绕 Sekai 地形、海岸线、河道与宏观路网边界条件适配其街区/街巷/城墙拓扑思路）、plotbiomes（MIT）、Noto Sans SC / Cinzel / EB Garamond / Source Serif 4（SIL OFL 1.1），以及 epaint_default_fonts 内嵌字体（Ubuntu-Light UFL 1.0、Hack MIT/Bitstream、Noto Emoji OFL 1.1、emoji-icon-font MIT / John Slegers）。";
 
 pub(crate) fn localized_mineral_category_short(
     cat: crate::world::natural::MineralCategory,
