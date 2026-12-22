@@ -169,4 +169,6 @@ Map generated with Sekai (github.com/skopunarverk/sekai)
 
 ## 开源许可与致谢
 
-本项目链接了 `crates/civ-atlas-terrain`（直接移植自开源项目 `guaner-334/civ-atlas` 的提交 `176cc9168a69be30d1e09bfd85db84a5f3fb99da`，采用 `AGPL-3.0-only`），因此结合它的 Sekai 产品整体按 **`AGPL-3.0-only`** 开源发布（完整许可证见 [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)）。上游出处声明、文件映射与第三方几何依赖许可见 [NOTICE-ATLAS.md](NOTICE-ATLAS.md) 与 [crates/civ-atlas-terrain/NOTICE.md](crates/civ-atlas-terrain/NOTICE.md)。
+- **开源许可**：本项目链接了 `crates/civ-atlas-terrain`（直接移植自开源项目 `guaner-334/civ-atlas` 的提交 `176cc9168a69be30d1e09bfd85db84a5f3fb99da`，采用 `AGPL-3.0-only`），因此结合它的 Sekai 产品整体按 **`AGPL-3.0-only`** 开源发布（完整许可证见 [LICENSE-AGPL-3.0](LICENSE-AGPL-3.0)）。
+- **局部城图算法致谢（TownGeneratorOS）**：Sekai 的 M6 按需局部城图布局（`src/generators/human/city_plan_layout.rs`、`src/generators/human/city_plan.rs`）借鉴并致谢 **Oleg Dolya (Watabou)** 的开源项目 **[TownGeneratorOS](https://github.com/watabou/TownGeneratorOS)**（*Medieval Fantasy City Generator*，`GPL-3.0`），以 Rust 围绕 Sekai 自身的地形、海岸线、河道与宏观路网边界条件适配了其街区、街巷与城墙拓扑设计思路（共享顶点平滑、功能坊区划分、内巷切分与复合建筑融合等）；完整出处映射见设计规格 [docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md](docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md)。
+- **上游出处与第三方许可**：完整上游声明、文件映射与第三方几何依赖许可见 [NOTICE-ATLAS.md](NOTICE-ATLAS.md) 与 [crates/civ-atlas-terrain/NOTICE.md](crates/civ-atlas-terrain/NOTICE.md)。

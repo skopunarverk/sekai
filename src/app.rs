@@ -5743,7 +5743,7 @@ impl TemplateApp {
                     egui::RichText::new(tr(
                         text::SEKAI_ABOUT_LICENSE_BODY,
                         "Sekai is free, open-source software distributed under GNU AGPL-3.0-only (see bundled SOURCE-OFFER.txt, licenses/LICENSE-AGPL-3.0, and licenses/NOTICE-ATLAS.md).\n\
-                         Third-party attributions: Civ Atlas terrain (guaner-334/civ-atlas, AGPL-3.0), plotbiomes (MIT), Noto Sans SC / Cinzel / EB Garamond / Source Serif 4 (SIL OFL 1.1), and epaint_default_fonts (Ubuntu-Light UFL 1.0, Hack MIT/Bitstream, Noto Emoji OFL 1.1, emoji-icon-font MIT by John Slegers).",
+                         Third-party attributions: Civ Atlas terrain (guaner-334/civ-atlas, AGPL-3.0), Oleg Dolya (Watabou) TownGeneratorOS (watabou/TownGeneratorOS, GPL-3.0; M6 local city layout adapts its ward/street/wall topology concepts in Rust around Sekai's terrain, coastline, river, and macro-route boundary conditions), plotbiomes (MIT), Noto Sans SC / Cinzel / EB Garamond / Source Serif 4 (SIL OFL 1.1), and epaint_default_fonts (Ubuntu-Light UFL 1.0, Hack MIT/Bitstream, Noto Emoji OFL 1.1, emoji-icon-font MIT by John Slegers).",
                     ))
                     .size(11.0)
                     .color(crate::ui::theme::rgb(p.ink_muted)),
