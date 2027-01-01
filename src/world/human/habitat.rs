@@ -313,7 +313,11 @@ pub fn evaluate_cell_habitability_from_atlas(
         }
     }
 
-    let mean_slope_m_per_km = (slope_count > 0).then(|| (slope_sum / slope_count as f64) as f32);
+    let mean_slope_m_per_km = if slope_count > 0 {
+        Some((slope_sum / slope_count as f64) as f32)
+    } else {
+        None
+    };
 
     // Scan published river reaches (small list ~5k; on-demand single-cell inspect takes < 0.05 ms).
     let mut own_river_discharge_m3_s = 0.0_f64;

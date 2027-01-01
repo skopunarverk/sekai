@@ -171,8 +171,11 @@ impl HabitatGenerator {
                 annual_precip_mm: climatological_annual_total_mm(&precip[i]),
                 own_river_discharge_m3_s: own_river_q[i],
                 neighbor_river_discharge_m3_s: nb_river_q,
-                mean_slope_m_per_km: (slope_count > 0)
-                    .then(|| (slope_sum / slope_count as f64) as f32),
+                mean_slope_m_per_km: if slope_count > 0 {
+                    Some((slope_sum / slope_count as f64) as f32)
+                } else {
+                    None
+                },
                 ocean_neighbor_count: ocean_neighbors,
                 has_unfrozen_ocean_neighbor: has_unfrozen_ocean,
                 is_estuary: is_estuary[i],

@@ -162,6 +162,14 @@ impl Drop for TimingGuard {
             .record(span);
     }
 }
+
+/// Native open operation carried into its one-shot world request.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct OpenTiming {
+    pub started_at: StageTimer,
+    pub read_and_decode: Duration,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,11 +233,4 @@ mod tests {
         assert_eq!(serde_json::to_string(&inputs).unwrap(), wire);
         assert_eq!(metrics.spans.len(), 1);
     }
-}
-
-/// Native open operation carried into its one-shot world request.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct OpenTiming {
-    pub started_at: StageTimer,
-    pub read_and_decode: Duration,
 }

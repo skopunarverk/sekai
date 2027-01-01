@@ -1196,38 +1196,6 @@ pub(crate) fn terrain_water_color(
     )
 }
 
-#[cfg(test)]
-mod terrain_water_tests {
-    use super::*;
-    use crate::world::natural::SurfaceWaterKind;
-
-    #[test]
-    fn published_water_overrides_derived_elevation() {
-        let shallow_ocean = sample_palette(
-            built_in_palette(PaletteId::Hypsometric),
-            59.0 / (HYPSOMETRIC_ENTRIES - 1) as f32,
-        );
-        let deep_ocean = terrain_water_color(-4_000.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
-        let shelf_ocean = terrain_water_color(-150.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
-        // Ocean shows bathymetry depth contrast (deeper is darker) and never turns land green.
-        assert!(deep_ocean.components()[2] < shelf_ocean.components()[2]);
-        assert_eq!(
-            terrain_water_color(500.0, 0.0, 2000.0, SurfaceWaterKind::Ocean),
-            shallow_ocean
-        );
-        for elevation in [-500.0, 500.0] {
-            assert_eq!(
-                terrain_water_color(elevation, 0.0, 2000.0, SurfaceWaterKind::Lake),
-                LAKE_WATER_COLOR
-            );
-        }
-        assert_eq!(
-            terrain_water_color(-500.0, 0.0, 2000.0, SurfaceWaterKind::DryLand),
-            sample_palette(built_in_palette(PaletteId::Hypsometric), 0.5)
-        );
-    }
-}
-
 /// Resolves the active range for a scalar field.
 pub fn resolve_display_range(
     field: &FieldView<'_>,
@@ -1683,4 +1651,36 @@ fn finite_min_max(values: &[f32]) -> Option<ResolvedDisplayRange> {
         (min.min(value), max.max(value))
     });
     Some(ResolvedDisplayRange { min, max })
+}
+
+#[cfg(test)]
+mod terrain_water_tests {
+    use super::*;
+    use crate::world::natural::SurfaceWaterKind;
+
+    #[test]
+    fn published_water_overrides_derived_elevation() {
+        let shallow_ocean = sample_palette(
+            built_in_palette(PaletteId::Hypsometric),
+            59.0 / (HYPSOMETRIC_ENTRIES - 1) as f32,
+        );
+        let deep_ocean = terrain_water_color(-4_000.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
+        let shelf_ocean = terrain_water_color(-150.0, 0.0, 6_000.0, SurfaceWaterKind::Ocean);
+        // Ocean shows bathymetry depth contrast (deeper is darker) and never turns land green.
+        assert!(deep_ocean.components()[2] < shelf_ocean.components()[2]);
+        assert_eq!(
+            terrain_water_color(500.0, 0.0, 2000.0, SurfaceWaterKind::Ocean),
+            shallow_ocean
+        );
+        for elevation in [-500.0, 500.0] {
+            assert_eq!(
+                terrain_water_color(elevation, 0.0, 2000.0, SurfaceWaterKind::Lake),
+                LAKE_WATER_COLOR
+            );
+        }
+        assert_eq!(
+            terrain_water_color(-500.0, 0.0, 2000.0, SurfaceWaterKind::DryLand),
+            sample_palette(built_in_palette(PaletteId::Hypsometric), 0.5)
+        );
+    }
 }

@@ -832,11 +832,14 @@ fn show_site(ui: &mut egui::Ui, site: &SiteClimatology, month_tab: &mut MonthTab
                                 let steering = month
                                     .steering_wind_en_m_s
                                     .unwrap_or(month.near_surface_wind_en_m_s);
-                                let orographic_share =
-                                    (month.precipitation_mm_day > 0.0).then(|| {
+                                let orographic_share = if month.precipitation_mm_day > 0.0 {
+                                    Some(
                                         month.orographic_precipitation_mm_day
-                                            / month.precipitation_mm_day
-                                    });
+                                            / month.precipitation_mm_day,
+                                    )
+                                } else {
+                                    None
+                                };
                                 ui.label(month.month.to_string());
                                 ui.label(format!("{:.1}", month.air_temperature_c));
                                 ui.label(format!("{:.2}", month.precipitation_mm_day));
