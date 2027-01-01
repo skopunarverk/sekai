@@ -2878,10 +2878,10 @@ fn build_watabou_landmarks(
         let obb = compute_min_area_obb(&plaza_block);
         let radius_m = (area.abs() / PI).sqrt().clamp(16.0, 52.0);
         // Offset market hall / monument (~26% of square extent, slightly off-center like Watabou Market.hx).
-        let mw = (obb.half_w * 0.36).clamp(6.5, 14.5);
-        let mh = (obb.half_h * 0.26).clamp(5.0, 10.5);
-        let off_x = obb.half_w * 0.14 * (if rng.random::<bool>() { 1.0 } else { -1.0 });
-        let off_y = obb.half_h * 0.10 * (if rng.random::<bool>() { 1.0 } else { -1.0 });
+        let mw = (obb.half_w as f32 * 0.36).clamp(6.5, 14.5);
+        let mh = (obb.half_h as f32 * 0.26).clamp(5.0, 10.5);
+        let off_x = obb.half_w as f32 * 0.14 * (if rng.random::<bool>() { 1.0 } else { -1.0 });
+        let off_y = obb.half_h as f32 * 0.10 * (if rng.random::<bool>() { 1.0 } else { -1.0 });
         let mc = CityPoint2::new(
             center.x_m + obb.ux * off_x - obb.uy * off_y,
             center.y_m + obb.uy * off_x + obb.ux * off_y,
@@ -2968,8 +2968,8 @@ fn build_watabou_landmarks(
                     keep.center,
                     keep.ux,
                     keep.uy,
-                    keep.half_w + REGULAR_STREET_HALF_M,
-                    keep.half_h + REGULAR_STREET_HALF_M,
+                    keep.half_w as f32 + REGULAR_STREET_HALF_M,
+                    keep.half_h as f32 + REGULAR_STREET_HALF_M,
                 )
             } else {
                 raw
@@ -3417,8 +3417,8 @@ fn create_keep(
             obb.center,
             obb.ux,
             obb.uy,
-            obb.half_w * mid,
-            obb.half_h * mid,
+            obb.half_w as f32 * mid,
+            obb.half_h as f32 * mid,
         );
         if rect.iter().all(|&p| point_in_polygon(p, poly)) {
             lo = mid;
@@ -3426,8 +3426,8 @@ fn create_keep(
             hi = mid;
         }
     }
-    let hw = obb.half_w * lo;
-    let hh = obb.half_h * lo;
+    let hw = obb.half_w as f32 * lo;
+    let hh = obb.half_h as f32 * lo;
     if hw * hh * 4.0 < 36.0 {
         return Vec::new();
     }
@@ -4747,42 +4747,39 @@ struct Obb2 {
     center: CityPoint2,
     ux: f32,
     uy: f32,
-    half_w: f32,
-    half_h: f32,
+    // Keep metric limits at projection precision, including the final aspect test.
+    half_w: f64,
+    half_h: f64,
 }
 
 fn compute_min_area_obb(poly: &[CityPoint2]) -> Obb2 {
-    let n = poly.len();
-    let mut best_area = f32::INFINITY;
+    let origin = poly.first().copied().unwrap_or(CityPoint2::new(0.0, 0.0));
+    let mut best_area = f64::INFINITY;
     let mut best = Obb2 {
-        center: poly.first().copied().unwrap_or(CityPoint2::new(0.0, 0.0)),
+        center: origin,
         ux: 1.0,
         uy: 0.0,
-        half_w: 1.0,
-        half_h: 1.0,
+        half_w: 0.0,
+        half_h: 0.0,
     };
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        let len = a.distance_to(b);
-        if len < 1e-4 {
+    for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+        let (dx, dy) = b.offset_from(a);
+        let len = dx.hypot(dy);
+        if len == 0.0 {
             continue;
         }
-        let ux = (b.x_m - a.x_m) / len;
-        let uy = (b.y_m - a.y_m) / len;
-        let vx = -uy;
-        let vy = ux;
-        let mut min_u = f32::INFINITY;
-        let mut max_u = f32::NEG_INFINITY;
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        for p in poly {
-            let pu = p.x_m * ux + p.y_m * uy;
-            let pv = p.x_m * vx + p.y_m * vy;
-            min_u = min_u.min(pu);
-            max_u = max_u.max(pu);
-            min_v = min_v.min(pv);
-            max_v = max_v.max(pv);
+        let (ux, uy) = (dx / len, dy / len);
+        // The origin is itself a vertex, so both spans include zero.
+        let (mut min_u, mut max_u) = (0.0_f64, 0.0_f64);
+        let (mut min_v, mut max_v) = (0.0_f64, 0.0_f64);
+        for &p in &poly[1..] {
+            let (x, y) = p.offset_from(origin);
+            let u = x * ux + y * uy;
+            let v = y * ux - x * uy;
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
         }
         let area = (max_u - min_u) * (max_v - min_v);
         if area < best_area {
@@ -4790,9 +4787,12 @@ fn compute_min_area_obb(poly: &[CityPoint2]) -> Obb2 {
             let cu = (min_u + max_u) * 0.5;
             let cv = (min_v + max_v) * 0.5;
             best = Obb2 {
-                center: CityPoint2::new(cu * ux + cv * vx, cu * uy + cv * vy),
-                ux,
-                uy,
+                center: CityPoint2::new(
+                    (f64::from(origin.x_m) + (cu * ux - cv * uy)) as f32,
+                    (f64::from(origin.y_m) + (cu * uy + cv * ux)) as f32,
+                ),
+                ux: ux as f32,
+                uy: uy as f32,
                 half_w: (max_u - min_u) * 0.5,
                 half_h: (max_v - min_v) * 0.5,
             };

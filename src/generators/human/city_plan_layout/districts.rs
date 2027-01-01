@@ -158,7 +158,7 @@ fn spine(poly: &[CityPoint2], terrain: &TerrainView<'_>, min_len: f32) -> Option
         let mut run = Vec::new();
         let mut hits = Vec::new();
         for i in -4..=4 {
-            let offset = extent * i as f32 / 5.0;
+            let offset = extent as f32 * i as f32 / 5.0;
             hits.clear();
             for (&a, &b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
                 let (u, v) = (project(a), project(b));

@@ -585,6 +585,7 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
     let mut needles = 0;
     let mut tapered = 0;
     let mut detached = 0;
+    let mut intrusions = 0;
     for b in &plan.buildings {
         let Some((a, c)) = b.frontage_edge else {
             continue;
@@ -607,9 +608,18 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
             roofs += geometry.area_m2;
         }
         let m = CityPoint2::new((a.x_m + c.x_m) * 0.5, (a.y_m + c.y_m) * 0.5);
-        if !plan.roads.iter().any(|r| r.serves_frontage(a, c)) {
+        // Check the published wings, including rounded compound midpoints
+        // after lane trimming. Only the owning road has a projection allowance.
+        let owner = plan.roads.iter().position(|r| r.serves_frontage(a, c));
+        if owner.is_none() {
             detached += 1;
         }
+        intrusions += plan
+            .roads
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| Some(*i) != owner && r.crosses_footprint(quad))
+            .count();
         if b.zone == CityBuildingZone::Suburb {
             let d = entries
                 .iter()
@@ -665,7 +675,7 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
         .iter()
         .filter(|l| l.kind == CityLandmarkKind::CivicNode)
         .count();
-    eprintln!("[R16] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
+    eprintln!("[R16] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} intrusions={intrusions} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
     eprintln!(
         "[cover] tapered={tapered}/{n} non-suburban roofs={roofs:.1} m2 cottage ratio={:.2}",
         facades / depths
@@ -673,7 +683,7 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
     assert!(kinds.iter().all(|&n| n > 0));
     assert!((largest - total).abs() <= total * f64::EPSILON * plan.roads.len() as f64);
     assert_eq!(connected, kinds[0]);
-    assert_eq!((frontages, detached, needles), (n, 0, 0));
+    assert_eq!((frontages, detached, needles, intrusions), (n, 0, 0, 0));
     assert_eq!((united, spines), (districts, districts));
     assert!((1..=4).contains(&civic));
     assert_eq!(

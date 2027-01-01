@@ -25,6 +25,9 @@ pub const CITY_PLAN_V1_SCHEMA_VERSION: u32 = 1;
 pub const CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION: u32 = 1;
 
 const MICRO_RESOLUTION: f64 = 8.0;
+// IEEE 754 binary64 represents consecutive integers up to 2^53. Keep the
+// entire transformed window addressable at the v1 microgrid resolution.
+const EXACT_MACRO_LIMIT: f64 = (1_u64 << f64::MANTISSA_DIGITS) as f64 / MICRO_RESOLUTION;
 const WALL_GATE_MAX_DIST_M: f64 = 24.0;
 
 // 导出默认材质 ID（对应 Voxim 材料表：11=石材，14=地板/石铺装）
@@ -119,6 +122,20 @@ impl CityPlanGeoAnchor {
         if !is_signed_permutation_2x2(self.basis_2x2) {
             return Err(CityPlanBridgeError::InvalidGeoAnchor(
                 "basis_2x2 must be a 2x2 signed permutation matrix",
+            ));
+        }
+        let [x, y, z] = self.origin_macro;
+        let [span_x, span_z] = if self.basis_2x2[0][0] == 0 {
+            [h, w]
+        } else {
+            [w, h]
+        };
+        if (x as f64).abs() + span_x * 0.5 >= EXACT_MACRO_LIMIT
+            || (z as f64).abs() + span_z * 0.5 >= EXACT_MACRO_LIMIT
+            || (y as f64 + f64::from(self.elevation_offset_m)).abs() >= EXACT_MACRO_LIMIT
+        {
+            return Err(CityPlanBridgeError::InvalidGeoAnchor(
+                "origin_macro and window exceed exact microgrid coordinates",
             ));
         }
         if self.elevation_datum != "world_surface" && self.elevation_datum != "fixed_y" {
@@ -523,6 +540,22 @@ pub fn export_local_city_plan_to_v1(
         )));
     }
 
+    // Check the vertical range before any float-to-integer conversion or
+    // addition of building heights. Rust's saturating casts can hide overflow.
+    let (low, high) = plan
+        .elevation_m
+        .iter()
+        .copied()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), e| {
+            (lo.min(e), hi.max(e))
+        });
+    let heights = [low, high].map(|e| anchor.forward_point_3d(0.0, f64::from(e), 0.0)[1]);
+    if heights.iter().any(|y| y.abs() >= EXACT_MACRO_LIMIT) {
+        return Err(CityPlanBridgeError::InvalidGeoAnchor(
+            "terrain exceeds exact microgrid coordinates",
+        ));
+    }
+
     let phases = vec![
         CityPlanPhaseV1 {
             id: "p1_earthworks".to_owned(),
@@ -839,7 +872,7 @@ pub fn export_local_city_plan_to_v1(
             massings.push(CityPlanMassingV1 {
                 id: format!("m_lm_{li}_{pi}"),
                 lot_id: Some(lot_id),
-                bounds_macro_xyz: polygon_to_macro_box(&poly_xz, base_y, i64::from(height_m)),
+                bounds_macro_xyz: polygon_to_macro_box(&poly_xz, base_y, i64::from(height_m))?,
                 orientation_4: front_dir,
                 label_zh: lm.name_zh.clone(),
                 phase_id: "p3_buildings".to_owned(),
@@ -876,14 +909,14 @@ pub fn export_local_city_plan_to_v1(
         massings.push(CityPlanMassingV1 {
             id: format!("m_b_{bi}"),
             lot_id: Some(lot_id),
-            bounds_macro_xyz: polygon_to_macro_box(&fp_xz, base_y, i64::from(height_m)),
+            bounds_macro_xyz: polygon_to_macro_box(&fp_xz, base_y, i64::from(height_m))?,
             orientation_4: front_dir,
             label_zh: format!("{}建筑", b.zone.label_zh()),
             phase_id: "p3_buildings".to_owned(),
         });
     }
 
-    let bounds_macro_xyz = compute_plan_bounds_macro(plan, anchor, &massings);
+    let bounds_macro_xyz = compute_plan_bounds_macro(heights, anchor, &massings);
 
     let mut normalized_anchor = anchor.clone();
     normalized_anchor.sekai_world_fingerprint_hex = Some(expected_fp);
@@ -1374,31 +1407,12 @@ fn nearest_chain_segment(
     for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
-        let d = point_to_segment_dist(target, a, b);
+        let d = target.segment_distance_squared(a, b).sqrt();
         if best.is_none_or(|(_, bd)| d < bd) {
             best = Some((i, d));
         }
     }
     best
-}
-
-fn point_to_segment_dist(p: CityPoint2, a: CityPoint2, b: CityPoint2) -> f64 {
-    let ax = f64::from(a.x_m);
-    let ay = f64::from(a.y_m);
-    let bx = f64::from(b.x_m);
-    let by = f64::from(b.y_m);
-    let px = f64::from(p.x_m);
-    let py = f64::from(p.y_m);
-    let dx = bx - ax;
-    let dy = by - ay;
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1.0e-9 {
-        return (px - ax).hypot(py - ay);
-    }
-    let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0);
-    let qx = ax + t * dx;
-    let qy = ay + t * dy;
-    (px - qx).hypot(py - qy)
 }
 
 fn sample_target_macro_y(plan: &LocalCityPlan, anchor: &CityPlanGeoAnchor, pt: CityPoint2) -> i64 {
@@ -1408,7 +1422,11 @@ fn sample_target_macro_y(plan: &LocalCityPlan, anchor: &CityPlanGeoAnchor, pt: C
     CityPlanGeoAnchor::quantize_macro(p3)[1]
 }
 
-fn polygon_to_macro_box(poly_xz: &[[f64; 2]], base_y: i64, height_m: i64) -> [[i64; 3]; 2] {
+fn polygon_to_macro_box(
+    poly_xz: &[[f64; 2]],
+    base_y: i64,
+    height_m: i64,
+) -> Result<[[i64; 3]; 2], CityPlanBridgeError> {
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_z = f64::INFINITY;
@@ -1419,16 +1437,21 @@ fn polygon_to_macro_box(poly_xz: &[[f64; 2]], base_y: i64, height_m: i64) -> [[i
         min_z = min_z.min(z);
         max_z = max_z.max(z);
     }
+    if min_x >= max_x || min_z >= max_z {
+        return Err(CityPlanBridgeError::InvalidGeoAnchor(
+            "collapsed lot in target frame",
+        ));
+    }
     let x0 = min_x.floor() as i64;
     let z0 = min_z.floor() as i64;
-    let x1 = (max_x.ceil() as i64).max(x0 + 1);
-    let z1 = (max_z.ceil() as i64).max(z0 + 1);
+    let x1 = max_x.ceil() as i64;
+    let z1 = max_z.ceil() as i64;
     let y1 = base_y + height_m.max(1);
-    [[x0, base_y, z0], [x1, y1, z1]]
+    Ok([[x0, base_y, z0], [x1, y1, z1]])
 }
 
 fn compute_plan_bounds_macro(
-    plan: &LocalCityPlan,
+    heights: [f64; 2],
     anchor: &CityPlanGeoAnchor,
     massings: &[CityPlanMassingV1],
 ) -> [[i64; 3]; 2] {
@@ -1460,23 +1483,8 @@ fn compute_plan_bounds_macro(
         .max()
         .unwrap_or(1);
 
-    let min_elev = plan
-        .elevation_m
-        .iter()
-        .copied()
-        .fold(f32::INFINITY, f32::min);
-    let max_elev = plan
-        .elevation_m
-        .iter()
-        .copied()
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut min_y =
-        CityPlanGeoAnchor::quantize_macro(anchor.forward_point_3d(0.0, f64::from(min_elev), 0.0))
-            [1];
-    let mut max_y =
-        CityPlanGeoAnchor::quantize_macro(anchor.forward_point_3d(0.0, f64::from(max_elev), 0.0))
-            [1]
-            + 64;
+    let mut min_y = heights[0].floor() as i64;
+    let mut max_y = heights[1].floor() as i64 + 64;
 
     for m in massings {
         min_x = min_x.min(m.bounds_macro_xyz[0][0]);

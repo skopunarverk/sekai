@@ -120,8 +120,7 @@ mod tests {
     use crate::world::CellId;
     use std::f32::consts::PI;
 
-    #[test]
-    fn render_city_plan_svg_embeds_terrain_buildings_labels_and_title() {
+    fn synthetic_plan() -> LocalCityPlan {
         let coast = Some(CityCoastBoundary {
             sea_bearing_rad: 0.78,
             is_natural_harbor: true,
@@ -195,7 +194,59 @@ mod tests {
             morphology,
             tags,
         };
-        let plan = generate_local_city_plan(&boundary).expect("synthetic plan");
+        generate_local_city_plan(&boundary).expect("synthetic plan")
+    }
+
+    #[test]
+    fn narrow_destination_avoids_the_ortutol_roadside_crown() {
+        use crate::world::human::{
+            CityPoint2, CityRoadKind, CityRoadPolyline, CITY_PLAN_REGIONAL_WIDTH_M,
+            MAIN_STREET_HALF_M,
+        };
+        // Isolate the northern outlet on the 480 px Ortutol plate. The first
+        // in-frame left-hand badge used to sit on the crown at (281,23).
+        let mut plan = synthetic_plan();
+        plan.landmarks.clear();
+        plan.districts.clear();
+        plan.bridges.clear();
+        plan.boundary.river = None;
+        plan.coast_label_anchor = None;
+        let map = Map {
+            width: 480.,
+            height: 336.,
+            origin: (0., 0.),
+            scale: 480. / CITY_PLAN_REGIONAL_WIDTH_M,
+        };
+        let end = CityPoint2::new(633.9375, 9.1875);
+        plan.roads = vec![CityRoadPolyline {
+            kind: CityRoadKind::MajorArterial,
+            width_m: MAIN_STREET_HALF_M * 2.,
+            entry_label: Some("往 奥尔托尔".to_owned()),
+            points: vec![CityPoint2::new(end.x_m, 100.), end],
+        }];
+        plan.parks.truncate(1);
+        plan.parks[0].trees = vec![(map.world((280.83, 23.35)), 4.24 / map.scale)];
+        let mut svg = Svg(String::new());
+        render::annotate(&mut svg, &plan, map, true, None);
+        let x = svg
+            .0
+            .split_once("往 奥尔托尔")
+            .expect("destination")
+            .1
+            .split_once("translate(")
+            .expect("position")
+            .1
+            .split_whitespace()
+            .next()
+            .expect("abscissa")
+            .parse::<f32>()
+            .expect("number");
+        assert!(x > map.at(end).0, "sign must move to the clear side, x={x}");
+    }
+
+    #[test]
+    fn render_city_plan_svg_embeds_terrain_buildings_labels_and_title() {
+        let plan = synthetic_plan();
         let svg = render_city_plan_svg(&plan, &CityPlanSvgOptions::default());
         assert!(svg.starts_with("<svg "));
         assert!(svg.trim_end().ends_with("</svg>"));

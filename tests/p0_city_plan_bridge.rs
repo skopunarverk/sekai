@@ -110,6 +110,15 @@ fn p0_geo_anchor_asymmetric_sloped_window_hand_calculated_and_shear_rejected() {
     scaled.basis_2x2 = [[2, 0], [0, 1]];
     assert!(scaled.validate().is_err());
 
+    for origin in [[i64::MAX, 0, 0], [0, 0, i64::MIN], [0, i64::MAX, 0]] {
+        let mut outside = sample_anchor();
+        outside.origin_macro = origin;
+        assert!(matches!(
+            outside.validate(),
+            Err(CityPlanBridgeError::InvalidGeoAnchor(_))
+        ));
+    }
+
     let mut fixed = sample_anchor();
     fixed.elevation_datum = "fixed_y".to_owned();
     assert_eq!(

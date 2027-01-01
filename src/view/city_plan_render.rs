@@ -1012,7 +1012,8 @@ impl Labels {
         if 2.0 * pad >= self.map.width {
             return None;
         }
-        let offset = bounds.ry + road.width_m * self.map.scale * 0.5 + style.halo_radius();
+        let clearance = road.width_m * self.map.scale * 0.5 + style.halo_radius();
+        let offset = bounds.ry + clearance;
         let mut along = 0.0;
         for seg in road.points.windows(2).rev() {
             let outer = self.map.at(seg[1]);
@@ -1025,11 +1026,25 @@ impl Labels {
                 along = 0.0;
             }
             let len = distance(a, b);
+            if len == 0.0 {
+                continue;
+            }
+            // A diagonal street may clip all four axis-aligned offsets.
+            // Project the whole badge onto its normal to clear the corridor.
+            let normal = ((a.1 - b.1) / len, (b.0 - a.0) / len);
+            let gap = clearance + bounds.rx * normal.0.abs() + bounds.ry * normal.1.abs();
             while along < len {
                 let (x, y) = mix(a, b, along / len);
                 let x0 = x.clamp(pad, self.map.width - pad);
-                let dx = offset + bounds.rx - bounds.ry;
-                for candidate in [(x0, y - offset), (x0, y + offset), (x - dx, y), (x + dx, y)] {
+                let dx = bounds.rx + clearance;
+                for candidate in [
+                    (x0, y - offset),
+                    (x0, y + offset),
+                    (x - dx, y),
+                    (x + dx, y),
+                    shift((x, y), normal, gap),
+                    shift((x, y), normal, -gap),
+                ] {
                     let (u, v) = candidate;
                     let (rx, ry) = (bounds.rx, bounds.ry);
                     let label = [
@@ -1096,15 +1111,14 @@ impl Labels {
         }
         let total = lengths[lengths.len() - 1];
         let minimum = 1.15 * style.size;
-        let advance = if upright {
+        let preferred = if upright {
             minimum
         } else if ring.is_some() {
             (total / count as f32).clamp(minimum, 1.45 * style.size)
         } else {
             style.size * 1.13
         };
-        let needed = advance * (count - 1) as f32 + style.size;
-        if total < needed {
+        if total < preferred * (count - 1) as f32 + style.size {
             return false;
         }
         let at = |d: f32| {
@@ -1117,7 +1131,20 @@ impl Labels {
                 ((d - lengths[i - 1]) / (lengths[i] - lengths[i - 1])).clamp(0.0, 1.0),
             )
         };
-        let n = ((total - needed) / if upright { 1. } else { advance }).ceil() as usize;
+        // If a district's wide tracking finds no clear span, retry at the
+        // minimum tracking and the same pixel pitch as for tight columns.
+        let starts = |advance: f32| {
+            let needed = advance * (count - 1) as f32 + style.size;
+            let pitch = if advance == minimum { 1.0 } else { advance };
+            let n = ((total - needed) / pitch).ceil() as usize;
+            (0..=n).map(move |k| {
+                (
+                    (total - needed) * k as f32 / n.max(1) as f32,
+                    advance,
+                    needed,
+                )
+            })
+        };
         let mut best: Vec<Glyph> = Vec::new();
         let mut score = f32::NEG_INFINITY;
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(count);
@@ -1133,14 +1160,14 @@ impl Labels {
         };
         // For vertical ideographs compare a straight column with one that
         // follows the local bend. Both must read monotonically downwards.
-        let candidates =
-            (0..=n).flat_map(|k| std::iter::once((k, false)).chain(upright.then_some((k, true))));
-        'candidate: for (k, curved_column) in candidates {
-            let start = if n == 0 {
-                0.0
-            } else {
-                (total - needed) * k as f32 / n as f32
-            };
+        let compact = (preferred > minimum).then(|| starts(minimum));
+        let candidates = starts(preferred)
+            .chain(compact.into_iter().flatten())
+            .flat_map(|span| std::iter::once((span, false)).chain(upright.then_some((span, true))));
+        'candidate: for ((start, advance, needed), curved_column) in candidates {
+            if advance != preferred && !best.is_empty() {
+                break;
+            }
             glyphs.clear();
             let mut clearance = f32::INFINITY;
             let column = at(start + needed * 0.5);
@@ -1412,7 +1439,8 @@ pub(crate) fn annotate(
         labels.note(c, "coast", name, &[map.at(p)], Style::water(font * 1.25));
     }
     c.layer("districts");
-    let reserved = labels.taken.len();
+    // Keep crowns reserved through place names and exit signs, even when
+    // a narrow viewport forces the sign inwards along its road.
     for park in &plan.parks {
         labels
             .taken
@@ -1422,7 +1450,6 @@ pub(crate) fn annotate(
                 ry: r * map.scale + 1.,
             }));
     }
-    let canopy_end = labels.taken.len();
     let inner = plan.districts.iter().filter(|d| d.is_inner);
     let mean = inner.clone().map(|d| d.radius_m).sum::<f32>() / inner.count().max(1) as f32;
     for d in &plan.districts {
@@ -1493,7 +1520,6 @@ pub(crate) fn annotate(
             }
         }
     }
-    labels.taken.drain(reserved..canopy_end);
     c.layer("places");
     for (lm, b) in landmarks {
         let style = Style::plain(font * 0.92);

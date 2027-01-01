@@ -1486,6 +1486,66 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_tee_cannot_detach_the_quarter_point_of_a_frontage() {
+        use crate::world::human::{
+            apply_local_override, format_world_fingerprint_hex, CityLocalOverrideV1,
+            CityPlanBridgeError, CityRoadKind, CityRoadPolyline, RoadJunctionOverrideEntryV1,
+            CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
+        };
+        let boundary = synthetic_boundary(
+            SettlementTier::Town,
+            Some(CultureArchetype::Woodland),
+            false,
+            false,
+            None,
+            None,
+        );
+        let mut plan = generate_local_city_plan(&boundary).expect("dry site");
+        plan.landmarks.clear();
+        plan.gates.clear();
+        plan.wall_chains.clear();
+        plan.parks.clear();
+        plan.bridges.clear();
+        let p = |x: f32, y: f32| CityPoint2::new(100. + x, 100. + y);
+        let road = |points| CityRoadPolyline {
+            points,
+            width_m: 2.,
+            kind: CityRoadKind::SecondaryInner,
+            entry_label: None,
+        };
+        let tee = p(3., 0.);
+        plan.roads = vec![
+            road(vec![p(0., 0.), tee, p(6., 0.), p(12., 0.)]),
+            road(vec![p(3., -6.), tee]),
+        ];
+        let (a, b) = (p(0., 1.), p(12., 1.));
+        plan.buildings.truncate(1);
+        plan.buildings[0].footprint = vec![a, b, p(12., 5.), p(0., 5.)];
+        plan.buildings[0].center = p(6., 3.);
+        plan.buildings[0].frontage_edge = Some((a, b));
+        assert!(plan.roads[0].serves_frontage(a, b));
+        let edit = CityLocalOverrideV1 {
+            schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
+            sekai_world_fingerprint_hex: format_world_fingerprint_hex(&boundary.world_fingerprint),
+            sekai_settlement_id: boundary.settlement_id.raw(),
+            source_generator_version: plan.generator_version,
+            city_name_zh: None,
+            gate_overrides: Vec::new(),
+            district_renames: Vec::new(),
+            landmark_renames: Vec::new(),
+            road_junction_overrides: vec![RoadJunctionOverrideEntryV1 {
+                road_index: 1,
+                endpoint: "end".into(),
+                position_m: [103., 97.],
+                entry_label: None,
+            }],
+        };
+        // The ends and midpoint still touch. At x=3 the new distance is sqrt(8).
+        assert!(matches!(apply_local_override(&plan,&edit),
+            Err(CityPlanBridgeError::InvalidOverride(reason)) if reason.contains("detaches")));
+    }
+
+    #[test]
     fn invalid_window_and_wet_landmark_are_rejected_before_picking() {
         let boundary = synthetic_boundary(
             SettlementTier::Town,
@@ -1503,6 +1563,13 @@ mod tests {
             assert_eq!(plan.validate(), Err(CityPlanValidationError::InvalidWindow));
         }
         plan.grid_width = original;
+        let (a, b) = plan.buildings[0].frontage_edge.expect("street facade");
+        plan.buildings[0].frontage_edge = Some((b, a));
+        assert_eq!(
+            plan.validate(),
+            Err(CityPlanValidationError::InvalidFrontage { index: 0 })
+        );
+        plan.buildings[0].frontage_edge = Some((a, b));
         assert!(plan.pick(CityPoint2::new(-1.0, 0.0)).is_none());
         let p = plan.landmarks[0].parts[0][0];
         let i = plan.grid_index_at(p.x_m, p.y_m);

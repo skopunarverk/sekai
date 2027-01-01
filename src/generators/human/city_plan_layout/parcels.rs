@@ -148,14 +148,8 @@ pub fn street_lot_geometry(quad: &[CityPoint2; 4]) -> Option<StreetLotGeometry> 
         .into_iter()
         .enumerate()
     {
-        let (u, v) = (
-            f64::from(q.x_m) - f64::from(p.x_m),
-            f64::from(q.y_m) - f64::from(p.y_m),
-        );
-        let (x, y) = (
-            f64::from(r.x_m) - f64::from(q.x_m),
-            f64::from(r.y_m) - f64::from(q.y_m),
-        );
+        let (u, v) = q.offset_from(p);
+        let (x, y) = r.offset_from(q);
         let cross = u * y - v * x;
         let dot = (u * x + v * y).abs();
         let tilt = if i < 2 {
@@ -173,8 +167,8 @@ pub fn street_lot_geometry(quad: &[CityPoint2; 4]) -> Option<StreetLotGeometry> 
     }
     let obb = super::compute_min_area_obb(quad);
     let short = obb.half_w.min(obb.half_h);
-    (2.0 * short >= CITY_PLAN_MIN_FRONTAGE_M
-        && obb.half_w.max(obb.half_h) <= CITY_PLAN_MAX_LOT_ASPECT * short)
+    (2.0 * short >= f64::from(CITY_PLAN_MIN_FRONTAGE_M)
+        && obb.half_w.max(obb.half_h) <= f64::from(CITY_PLAN_MAX_LOT_ASPECT) * short)
         .then_some(StreetLotGeometry {
             area_m2: twice_area * 0.5,
             orthogonal,
@@ -881,7 +875,6 @@ pub(super) fn build_rows(
                 let Some(quad) = lot.filter(|r| street_lot_geometry(r).is_some()) else {
                     continue;
                 };
-                space.claim(quad);
                 if road.kind == CityRoadKind::SecondarySuburb {
                     occupation[f.road].record(road, a);
                     occupation[f.road].record(road, b);
@@ -891,7 +884,12 @@ pub(super) fn build_rows(
                 } else {
                     zone
                 };
-                create_watabou_ortho_building(quad, use_zone, outer, &mut houses, rng);
+                // Splitting an accepted envelope introduces rounded f32 midpoints.
+                // Recheck the actual wings against the same obstacles before claiming it.
+                create_watabou_ortho_building(quad, (use_zone, outer), &mut houses, rng, |wing| {
+                    space.fits(wing, f.road)
+                });
+                space.claim(quad);
             }
         }
     }
@@ -902,10 +900,10 @@ pub(super) fn build_rows(
 // remaining wing has its own positive street contact and shares a full side.
 fn create_watabou_ortho_building(
     [a, b, c, d]: Quad,
-    zone: CityBuildingZone,
-    outer: bool,
+    (zone, outer): (CityBuildingZone, bool),
     houses: &mut Vec<CityBuildingFootprint>,
     rng: &mut ChaCha8Rng,
+    mut fits: impl FnMut(&Quad) -> bool,
 ) {
     let compound = !outer
         && a.distance_to(d) >= 2.0 * CITY_PLAN_MIN_FRONTAGE_M
@@ -931,6 +929,7 @@ fn create_watabou_ortho_building(
             pair.iter()
                 .all(|q| street_lot_geometry(q).is_some_and(|g| g.orthogonal))
                 && !overlaps(&pair[0], &pair[1], 0.)
+                && pair.iter().all(&mut fits)
         });
     let compound_id = if wings.is_some() {
         houses.len() as u32 + 1
@@ -1144,6 +1143,39 @@ pub(super) fn place_civic_nodes(
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[test]
+    fn shallow_tchospis_lot_uses_the_fourth_edge_as_its_box_axis() {
+        // Seed 42, v14 lot_b_505. Shortest decimal forms recover the exact f32 vertices.
+        let p = CityPoint2::new;
+        let quad = [
+            p(374.693_5, 198.318_73),
+            p(375.804_08, 201.153_35),
+            p(372.133_82, 202.591_31),
+            p(371.328_8, 201.975_13),
+        ];
+        let obb = super::super::compute_min_area_obb(&quad);
+        assert!(2.0 * obb.half_w.min(obb.half_h) < f64::from(CITY_PLAN_MIN_FRONTAGE_M));
+        assert!(street_lot_geometry(&quad).is_none());
+    }
+
+    #[test]
+    fn round_cap_rejects_submillimetre_penetration_on_an_unrelated_street() {
+        // Seed 42 Tchospis: the rounded wing midpoint is just inside the round cap.
+        let p = CityPoint2::new;
+        let wing = [
+            p(419.463_32, 312.588_56),
+            p(421.383, 317.488_37),
+            p(416.104, 319.556_64),
+            p(414.184_33, 314.656_83),
+        ];
+        assert!(corridor_intersects(
+            &wing,
+            p(436.073_06, 309.380_25),
+            p(421.242_37, 313.976_96),
+            REGULAR_STREET_HALF_M
+        ));
+    }
 
     #[test]
     fn slanted_lot_measures_area_and_rejects_thin_or_inverted_returns() {

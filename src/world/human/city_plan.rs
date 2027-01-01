@@ -24,7 +24,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 14;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 15;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -386,9 +386,17 @@ impl CityPoint2 {
         self.x_m.is_finite() && self.y_m.is_finite()
     }
 
+    /// Local vector from the given origin, widening coordinates before subtraction.
+    pub(crate) fn offset_from(self, origin: Self) -> (f64, f64) {
+        (
+            f64::from(self.x_m) - f64::from(origin.x_m),
+            f64::from(self.y_m) - f64::from(origin.y_m),
+        )
+    }
+
     /// Minimum metric distance to the closed segment from a to b, including a point segment.
     pub fn distance_to_segment(self, a: Self, b: Self) -> f32 {
-        self.segment_distance_squared(a, b).sqrt()
+        self.segment_distance_squared(a, b).sqrt() as f32
     }
 
     /// Minimum metric distance to the segments of a path, or infinity for an empty path.
@@ -396,8 +404,8 @@ impl CityPoint2 {
         points
             .windows(2)
             .map(|s| self.segment_distance_squared(s[0], s[1]))
-            .fold(f32::INFINITY, f32::min)
-            .sqrt()
+            .fold(f64::INFINITY, f64::min)
+            .sqrt() as f32
     }
 
     /// Fraction of the nearest point on a closed segment, zero for a point.
@@ -407,12 +415,22 @@ impl CityPoint2 {
             / (dx * dx + dy * dy).max(f32::MIN_POSITIVE))
         .clamp(0.0, 1.0)
     }
-    fn segment_distance_squared(self, a: Self, b: Self) -> f32 {
-        let t = self.projection(a, b);
-        let (dx, dy) = (b.x_m - a.x_m, b.y_m - a.y_m);
-        let x = self.x_m - (a.x_m + t * dx);
-        let y = self.y_m - (a.y_m + t * dy);
-        x * x + y * y
+    /// Squared distance from this point to the closed segment ab, in square metres.
+    /// Compare before narrowing to f32, especially at a road or wall setback.
+    pub(super) fn segment_distance_squared(self, a: Self, b: Self) -> f64 {
+        let (dx, dy) = b.offset_from(a);
+        let (x, y) = self.offset_from(a);
+        let along = dx * x + dy * y;
+        if along <= 0.0 {
+            return x * x + y * y;
+        }
+        let len2 = dx * dx + dy * dy;
+        if along >= len2 {
+            let (u, v) = self.offset_from(b);
+            return u * u + v * v;
+        }
+        let cross = dx * y - dy * x;
+        cross * cross / len2
     }
 
     /// Constructs a new local tangent-plane point in metres.
@@ -678,9 +696,49 @@ impl CityRoadPolyline {
 
     /// Checks that the full facade from a to b still meets this street's edge.
     pub fn serves_frontage(&self, a: CityPoint2, b: CityPoint2) -> bool {
-        [a, a.lerp(b, 0.5), b].into_iter().all(|p| {
-            (p.distance_to_path(&self.points) - self.width_m * 0.5).abs() < CITY_PLAN_FRONTAGE_EPS_M
-        })
+        let half = f64::from(self.width_m) * 0.5;
+        let eps = f64::from(CITY_PLAN_FRONTAGE_EPS_M);
+        let outer = half + eps;
+        // Most calls are to unrelated roads. Reject them without allocating.
+        if a == b
+            || !self
+                .points
+                .windows(2)
+                .any(|s| a.segment_distance_squared(s[0], s[1]) < outer * outer)
+        {
+            return false;
+        }
+        let (dx, dy) = b.offset_from(a);
+        let length = dx.hypot(dy);
+        let project = |p: CityPoint2| {
+            let (x, y) = p.offset_from(a);
+            ((dx * x + dy * y) / length, (dx * y - dy * x) / length)
+        };
+        let mut spans = Vec::new();
+        for s in self.points.windows(2) {
+            let (p, q) = (s[0], s[1]);
+            // A second leg may cut into a facade already served by another leg.
+            if half >= eps && segment_gap_squared(a, b, p, q) <= (half - eps).powi(2) {
+                return false;
+            }
+            if let Some((lo, hi)) = capsule_span(project(p), project(q), outer) {
+                if lo < length && hi > 0.0 {
+                    spans.push((lo, hi));
+                }
+            }
+        }
+        spans.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        let mut covered = 0.0_f64;
+        for (lo, hi) in spans {
+            if lo >= covered {
+                return false;
+            }
+            covered = covered.max(hi);
+            if covered > length {
+                return true;
+            }
+        }
+        false
     }
     /// Returns whether the closed corridor, including round end caps, contains point p.
     pub fn contains(&self, p: CityPoint2) -> bool {
@@ -688,6 +746,44 @@ impl CityRoadPolyline {
             .windows(2)
             .any(|s| p.distance_to_segment(s[0], s[1]) <= self.width_m * 0.5)
     }
+}
+
+// Intersection of the facade axis with the open capsule around pq.
+// Convexity gives one interval. Its limits lie on a round cap or a side.
+fn capsule_span((x, y): (f64, f64), (u, v): (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for (along, normal) in [(x, y), (u, v)] {
+        let h2 = radius * radius - normal * normal;
+        if h2 > 0.0 {
+            let h = h2.sqrt();
+            lo = lo.min(along - h);
+            hi = hi.max(along + h);
+        }
+    }
+    let (dx, dy) = (u - x, v - y);
+    if dy != 0.0 {
+        let scale = radius / dx.hypot(dy);
+        for offset in [-scale, scale] {
+            let t = -(y + offset * dx) / dy;
+            if (0.0..=1.0).contains(&t) {
+                let hit = x + t * dx - offset * dy;
+                lo = lo.min(hit);
+                hi = hi.max(hit);
+            }
+        }
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+fn segment_gap_squared(a: CityPoint2, b: CityPoint2, p: CityPoint2, q: CityPoint2) -> f64 {
+    if road_conflict(a, b, p, q) {
+        return 0.0;
+    }
+    a.segment_distance_squared(p, q)
+        .min(b.segment_distance_squared(p, q))
+        .min(p.segment_distance_squared(a, b))
+        .min(q.segment_distance_squared(a, b))
 }
 
 /// True for a proper crossing, excluding endpoint touches.
@@ -719,22 +815,16 @@ pub(crate) fn road_conflict(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: City
     {
         return false;
     }
-    let vector = |p: CityPoint2, q: CityPoint2| {
-        (
-            f64::from(q.x_m) - f64::from(p.x_m),
-            f64::from(q.y_m) - f64::from(p.y_m),
-        )
-    };
-    let orient = |p, q, r| {
-        let (x, y) = vector(p, q);
-        let (u, v) = vector(p, r);
+    let orient = |p, q: CityPoint2, r: CityPoint2| {
+        let (x, y) = q.offset_from(p);
+        let (u, v) = r.offset_from(p);
         x * v - y * u
     };
     for (pivot, u) in [(a, b), (b, a)] {
         if pivot == c || pivot == d {
             let v = if pivot == c { d } else { c };
-            let (x, y) = vector(pivot, u);
-            let (s, t) = vector(pivot, v);
+            let (x, y) = u.offset_from(pivot);
+            let (s, t) = v.offset_from(pivot);
             // Same ray from a common node means positive overlap, including
             // a reversal onto the immediately preceding segment.
             return orient(pivot, u, v) == 0.0 && x * s + y * t > 0.0;
@@ -779,14 +869,10 @@ pub(crate) fn corridor_intersects(
     b: CityPoint2,
     radius: f32,
 ) -> bool {
+    let radius2 = f64::from(radius).powi(2);
     poly.iter()
         .zip(poly.iter().cycle().skip(1))
-        .any(|(&p, &q)| {
-            segments_strictly_intersect(a, b, p, q)
-                || p.distance_to_segment(a, b) < radius
-                || a.distance_to_segment(p, q) < radius
-                || b.distance_to_segment(p, q) < radius
-        })
+        .any(|(&p, &q)| segment_gap_squared(a, b, p, q) < radius2)
         || point_in_polygon(a, poly)
 }
 
@@ -1313,6 +1399,14 @@ impl LocalCityPlan {
                     context: "building footprint",
                 });
             }
+            for p in std::iter::once(&b.center).chain(&b.footprint) {
+                if !buildable(p) {
+                    return Err(CityPlanValidationError::BuildingTerrainViolation {
+                        index,
+                        reason: "building on water or excessive slope",
+                    });
+                }
+            }
             match b.frontage_edge {
                 Some((a, c))
                     if a.finite()
@@ -1321,20 +1415,17 @@ impl LocalCityPlan {
                         && b.footprint
                             .iter()
                             .zip(b.footprint.iter().cycle().skip(1))
-                            .any(|(&u, &v)| (u, v) == (a, c) || (u, v) == (c, a)) => {}
+                            .any(|(&u, &v)| (u, v) == (a, c))
+                        && b.footprint.iter().all(|p| {
+                            let (x, y) = c.offset_from(a);
+                            let (u, v) = p.offset_from(a);
+                            x * v >= y * u
+                        }) => {}
                 None if matches!(
                     b.zone,
                     CityBuildingZone::NomadTent | CityBuildingZone::Farmstead
                 ) => {}
                 _ => return Err(CityPlanValidationError::InvalidFrontage { index }),
-            }
-            for p in std::iter::once(&b.center).chain(&b.footprint) {
-                if !buildable(p) {
-                    return Err(CityPlanValidationError::BuildingTerrainViolation {
-                        index,
-                        reason: "building on water or excessive slope",
-                    });
-                }
             }
         }
         let valid_line = |line: &[CityPoint2]| line.len() >= 2 && line.iter().all(|p| p.finite());
