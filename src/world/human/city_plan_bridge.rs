@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::city_plan::{
-    CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, LocalCityPlan,
+    CanopyCorridor, CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, LocalCityPlan,
     CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 
@@ -1171,6 +1171,13 @@ fn check_moved_segments(
     Ok(())
 }
 
+fn canopy_conflict(corridor: CanopyCorridor, park: &super::CityParkPatch) -> bool {
+    park.trees
+        .iter()
+        .any(|&(p, radius)| !corridor.clears_crown(p, radius))
+        || (park.is_woodland && park.beds.iter().any(|poly| !corridor.clears_pocket(poly)))
+}
+
 fn move_junctions(
     plan: &LocalCityPlan,
     updated: &mut LocalCityPlan,
@@ -1273,6 +1280,16 @@ fn move_junctions(
         for (j, w) in r.points.windows(2).enumerate() {
             if w == &plan.roads[i].points[j..=j + 1] {
                 continue;
+            }
+            let corridor = CanopyCorridor::new(w[0], w[1], r.width_m);
+            if updated
+                .parks
+                .iter()
+                .any(|park| canopy_conflict(corridor, park))
+            {
+                return Err(invalid(
+                    "relocated road violates canopy or woodland pocket clearance",
+                ));
             }
             let on_deck = updated.bridges.iter().any(|b| {
                 b.span(&updated.roads)
@@ -1566,6 +1583,22 @@ const fn default_zone_height_m(zone: CityBuildingZone) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enclosed_road_conflicts_with_woodland_fill_but_not_an_open_garden_bed() {
+        let p = CityPoint2::new;
+        let road = CanopyCorridor::new(p(4.0, 5.0), p(6.0, 5.0), 2.0);
+        let mut park = crate::world::human::CityParkPatch {
+            is_woodland: true,
+            beds: vec![vec![p(0.0, 0.0), p(10.0, 0.0), p(10.0, 10.0), p(0.0, 10.0)]],
+            trees: vec![(p(5.0, 5.0 + road.radius_m + 1.0), 1.0)],
+        };
+        assert!(canopy_conflict(road, &park));
+        park.is_woodland = false;
+        assert!(!canopy_conflict(road, &park));
+        park.trees[0].1 += super::super::CITY_PLAN_CANOPY_ROAD_MARGIN_M;
+        assert!(canopy_conflict(road, &park));
+    }
 
     #[test]
     fn only_registered_endpoints_and_straight_continuations_are_legal() {

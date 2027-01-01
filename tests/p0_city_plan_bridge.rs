@@ -143,7 +143,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
 
     let geometry =
         sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
-    // The exact v12 regressions share the same exported Seed 42 world.
+    // The v12 and v13 override regressions share the same exported Seed 42 world.
     let sid = sekai::world::human::SettlementId::new(17);
     let site = geometry
         .settlements()
@@ -164,6 +164,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     for (road_index, position_m, reason) in [
         (0, [454.0, 232.0], "fixed road anchor"),
         (3, [810.0, 470.0], "road intersection"),
+        (3, [725.0, 450.0], "canopy"),
     ] {
         let edit = CityLocalOverrideV1 {
             schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,

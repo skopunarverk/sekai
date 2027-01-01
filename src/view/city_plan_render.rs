@@ -104,6 +104,33 @@ impl Map {
     fn path(self, p: &[CityPoint2]) -> Vec<Pt> {
         p.iter().map(|&q| self.at(q)).collect()
     }
+
+    // Liang & Barsky (1984). Keep the original direction so the first visible
+    // point on an inbound road remains the preferred destination anchor.
+    fn visible_segment(self, a: Pt, b: Pt) -> Option<(Pt, Pt)> {
+        let (dx, dy) = delta(b, a);
+        let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
+        for (p, q) in [
+            (-dx, a.0),
+            (dx, self.width - a.0),
+            (-dy, a.1),
+            (dy, self.height - a.1),
+        ] {
+            if p < 0.0 {
+                enter = enter.max(q / p);
+            } else if p > 0.0 {
+                exit = exit.min(q / p);
+            } else if q < 0.0 {
+                return None;
+            }
+            if enter >= exit {
+                return None;
+            }
+        }
+        let first = if enter == 0.0 { a } else { mix(a, b, enter) };
+        let last = if exit == 1.0 { b } else { mix(a, b, exit) };
+        Some((first, last))
+    }
 }
 
 /// Small immediate-mode target for both vector and raster adapters.
@@ -921,6 +948,14 @@ impl Labels {
         gap
     }
 
+    fn reserve(&mut self, b: Bounds) -> bool {
+        if self.room(b) >= 1.0 {
+            self.taken.push(b);
+            return true;
+        }
+        false
+    }
+
     fn note(
         &mut self,
         c: &mut impl Lettering,
@@ -931,9 +966,8 @@ impl Labels {
     ) -> bool {
         for &center in candidates {
             let b = Bounds::text(center, text, style.size);
-            if self.room(b) >= 1.0 {
+            if self.reserve(b) {
                 straight(c, role, text, center, style);
-                self.taken.push(b);
                 return true;
             }
         }
@@ -942,22 +976,29 @@ impl Labels {
 
     // Keep the exit as first choice. If marginalia or another label occupies
     // it, step inward along this arterial by one label height in screen pixels.
-    fn destination(
+    fn reserve_destination(
         &mut self,
-        c: &mut impl Lettering,
         road: &crate::world::human::CityRoadPolyline,
         text: &str,
         style: Style,
-    ) {
+    ) -> Option<Pt> {
         let bounds = Bounds::text((0.0, 0.0), text, style.size);
         let pad = bounds.rx + 6.0;
         if 2.0 * pad >= self.map.width {
-            return;
+            return None;
         }
         let offset = bounds.ry + road.width_m * self.map.scale * 0.5 + style.halo_radius();
         let mut along = 0.0;
         for seg in road.points.windows(2).rev() {
-            let (a, b) = (self.map.at(seg[1]), self.map.at(seg[0]));
+            let outer = self.map.at(seg[1]);
+            let Some((a, b)) = self.map.visible_segment(outer, self.map.at(seg[0])) else {
+                along = 0.0;
+                continue;
+            };
+            if a != outer {
+                // A new visible span starts here, even after a single off-screen bend.
+                along = 0.0;
+            }
             let len = distance(a, b);
             while along < len {
                 let (x, y) = mix(a, b, along / len);
@@ -974,15 +1015,19 @@ impl Labels {
                     ]
                     .map(|p| self.map.world(p));
                     if !road.crosses_footprint(&label)
-                        && self.note(c, "destination", text, &[candidate], style)
+                        && self.reserve(Bounds {
+                            center: candidate,
+                            ..bounds
+                        })
                     {
-                        return;
+                        return Some(candidate);
                     }
                 }
                 along += 2.0 * bounds.ry;
             }
             along -= len;
         }
+        None
     }
 
     // MapLibre GL JS get_anchors / projection / collision_index: walk arc length,
@@ -1374,7 +1419,10 @@ pub(crate) fn annotate(
         .filter(|r| r.kind == CityRoadKind::MajorArterial)
     {
         if let Some(text) = &road.entry_label {
-            labels.destination(c, road, text, Style::plain(font * 0.9));
+            let style = Style::plain(font * 0.9);
+            if let Some(p) = labels.reserve_destination(road, text, style) {
+                straight(c, "destination", text, p, style);
+            }
         }
     }
     for gate in &plan.gates {
@@ -1392,6 +1440,46 @@ pub(crate) fn annotate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panned_destinations_require_a_visible_arterial_span() {
+        let (width, height) = (800.0, 560.0);
+        let scale = width / crate::world::human::CITY_PLAN_METROPOLIS_WIDTH_M * 4.5;
+        let map = Map {
+            width,
+            height,
+            scale,
+            origin: (width * 0.5 - 620.0 * scale, height * 0.5 - 700.0 * scale),
+        };
+        let mut labels = Labels {
+            map,
+            taken: Vec::new(),
+        };
+        let text = "往 西斯布斯";
+        let style = Style::plain(13.5 * 0.9);
+        // Seed 42 Tchospis. Even the easternmost vertex is left of the viewport.
+        let mut road = crate::world::human::CityRoadPolyline {
+            width_m: 6.3,
+            kind: CityRoadKind::MajorArterial,
+            points: vec![
+                CityPoint2::new(337.5, 696.9),
+                CityPoint2::new(339.2, 790.4),
+                CityPoint2::new(368.1, 856.4),
+            ],
+            entry_label: Some(text.into()),
+        };
+        assert_eq!(labels.reserve_destination(&road, text, style), None);
+        assert!(labels.taken.is_empty());
+
+        // Both ends lie outside, but the road passes through the viewport.
+        road.points = vec![CityPoint2::new(620.0, 560.0), CityPoint2::new(620.0, 840.0)];
+        let (x, y) = labels
+            .reserve_destination(&road, text, style)
+            .expect("visible span");
+        let bounds = Bounds::text((x, y), text, style.size);
+        assert!((x - width * 0.5).abs() <= bounds.rx + road.width_m * scale);
+        assert!(y > height * 0.5 && y + bounds.ry < height);
+    }
 
     #[test]
     fn opposite_corners_exchange_connections_at_the_mean() {

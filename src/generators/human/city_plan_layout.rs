@@ -19,8 +19,8 @@ mod parcels;
 mod streets;
 
 use crate::world::human::{
-    point_in_polygon, CITY_PLAN_MIN_FRONTAGE_M, GRID_MAX_SLOPE_DEG, MAIN_STREET_HALF_M,
-    REGULAR_STREET_HALF_M,
+    point_in_polygon, CanopyCorridor, CITY_PLAN_MIN_FRONTAGE_M, GRID_MAX_SLOPE_DEG,
+    MAIN_STREET_HALF_M, REGULAR_STREET_HALF_M,
 };
 use districts::build_city_districts;
 use streets::{dry_segment, ray_to_window_border, route_and_smooth_streets};
@@ -3689,7 +3689,7 @@ fn build_restrained_countryside_farms(
 // corridors and closed footprints, never a proxy radius around a building.
 #[derive(Clone, Copy)]
 enum CanopyObstacle<'a> {
-    Road(CityPoint2, CityPoint2, f32),
+    Road(CanopyCorridor),
     Site(&'a [CityPoint2]),
 }
 
@@ -3707,10 +3707,10 @@ impl<'a> CanopySpace<'a> {
     ) -> Self {
         let mut bins = vec![Vec::new(); terrain.gw * terrain.gh];
         for road in roads {
-            let margin = road.width_m * 0.5 + crate::world::human::CITY_PLAN_CANOPY_ROAD_MARGIN_M;
             for s in road.points.windows(2) {
-                for i in terrain.cells(s, margin) {
-                    bins[i].push(CanopyObstacle::Road(s[0], s[1], margin));
+                let corridor = CanopyCorridor::new(s[0], s[1], road.width_m);
+                for i in terrain.cells(s, corridor.radius_m) {
+                    bins[i].push(CanopyObstacle::Road(corridor));
                 }
             }
         }
@@ -3729,9 +3729,7 @@ impl<'a> CanopySpace<'a> {
     fn clear(&self, center: CityPoint2, r: f32) -> bool {
         self.terrain.cells(&[center], r).all(|i| {
             self.bins[i].iter().all(|obstacle| match *obstacle {
-                CanopyObstacle::Road(a, b, margin) => {
-                    center.distance_to_segment(a, b) >= r + margin
-                }
+                CanopyObstacle::Road(corridor) => corridor.clears_crown(center, r),
                 CanopyObstacle::Site(poly) => {
                     !point_in_polygon(center, poly)
                         && poly
@@ -3748,9 +3746,7 @@ impl<'a> CanopySpace<'a> {
         // clear. Also exclude an obstacle wholly enclosed by that boundary.
         self.terrain.cells(poly, 0.0).all(|i| {
             self.bins[i].iter().all(|obstacle| match *obstacle {
-                CanopyObstacle::Road(a, b, margin) => {
-                    !crate::world::human::corridor_intersects(poly, a, b, margin)
-                }
+                CanopyObstacle::Road(corridor) => corridor.clears_pocket(poly),
                 CanopyObstacle::Site(site) => !site.iter().any(|&p| point_in_polygon(p, poly)),
             })
         })

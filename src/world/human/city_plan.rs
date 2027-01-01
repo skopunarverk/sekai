@@ -736,6 +736,36 @@ pub(crate) fn corridor_intersects(
         || point_in_polygon(a, poly)
 }
 
+/// Road segment buffered for tree placement and junction edits, in local metres.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CanopyCorridor {
+    a: CityPoint2,
+    b: CityPoint2,
+    /// Radius of the buffered segment used by the terrain spatial index.
+    pub(crate) radius_m: f32,
+}
+
+impl CanopyCorridor {
+    /// Buffers the centerline from `a` to `b` by half the road width plus canopy clearance.
+    pub(crate) fn new(a: CityPoint2, b: CityPoint2, width_m: f32) -> Self {
+        Self {
+            a,
+            b,
+            radius_m: width_m * 0.5 + CITY_PLAN_CANOPY_ROAD_MARGIN_M,
+        }
+    }
+
+    /// A crown tangent to the outer clearance boundary is permitted.
+    pub(crate) fn clears_crown(self, center: CityPoint2, radius_m: f32) -> bool {
+        center.distance_to_segment(self.a, self.b) >= radius_m + self.radius_m
+    }
+
+    /// Includes the filled interior between crowns, even if it encloses the entire segment.
+    pub(crate) fn clears_pocket(self, poly: &[CityPoint2]) -> bool {
+        !corridor_intersects(poly, self.a, self.b, self.radius_m)
+    }
+}
+
 /// Stone arched bridge segment where an arterial road crosses a river channel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityBridgeSegment {
