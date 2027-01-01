@@ -170,6 +170,9 @@ struct Zone {
     unit_count: usize,
     units: Vec<[i32; 2]>,
     suggested_hub_anchor: [i32; 3],
+    dominant_biome: u8,
+    mean_elevation_m: f32,
+    river_adjacent_ratio: f32,
     mineral_summary: BTreeMap<String, u32>,
 }
 
@@ -1095,6 +1098,7 @@ impl Grid {
             let mut biomes = [0usize; 256];
             let mut minerals = [0u32; 256];
             let mut sum = 0.0;
+            let mut river_adjacent_units = 0usize;
             let mut units = Vec::with_capacity(r.len());
             for &i in r.iter() {
                 let c = &self.cells[i];
@@ -1102,6 +1106,9 @@ impl Grid {
                 biomes[usize::from(c.biome)] += 1;
                 minerals[usize::from(c.mineral_class)] += 1;
                 sum += f64::from(c.bed_m);
+                if c.river_adjacent {
+                    river_adjacent_units += 1;
+                }
             }
             let mineral_summary = minerals
                 .into_iter()
@@ -1115,7 +1122,11 @@ impl Grid {
                 .max_by_key(|(_, n)| *n)
                 .expect("群系表非空")
                 .0 as u8;
-            let mut name = level.name(seed, zone_id, biome, sum / r.len() as f64);
+            let mean_bed = sum / r.len() as f64;
+            let mean_elevation_m = (mean_bed * 10.0).round() as f32 / 10.0;
+            let river_adjacent_ratio =
+                ((river_adjacent_units as f64 / r.len() as f64) * 1000.0).round() as f32 / 1000.0;
+            let mut name = level.name(seed, zone_id, biome, mean_bed);
             let count = names.entry(name.clone()).or_insert(0usize);
             *count += 1;
             if *count > 1 {
@@ -1132,6 +1143,9 @@ impl Grid {
                 unit_count: r.len(),
                 units,
                 suggested_hub_anchor,
+                dominant_biome: biome,
+                mean_elevation_m,
+                river_adjacent_ratio,
                 mineral_summary,
             });
         }
@@ -1681,6 +1695,40 @@ mod tests {
                 level.check(capacity + 1),
                 Err(PartitionError::Capacity(..))
             ));
+        }
+    }
+
+    #[test]
+    fn zone_exports_dominant_biome_elevation_and_river_ratio() {
+        let mut cells = vec![land(0, 0), land(1, 0), land(2, 0), land(3, 0)];
+        cells[0].biome = 9;
+        cells[0].bed_m = 420.0;
+        cells[0].river_adjacent = true;
+        cells[1].biome = 9;
+        cells[1].bed_m = 460.0;
+        cells[1].river_adjacent = false;
+        cells[2].biome = 9;
+        cells[2].bed_m = 500.0;
+        cells[2].river_adjacent = true;
+        cells[3].biome = 4;
+        cells[3].bed_m = 380.0;
+        cells[3].river_adjacent = false;
+        let cfg = PartitionConfig {
+            min_island_units: 1,
+            ..Default::default()
+        };
+        let h = partition(cells, cfg, "geo_meta", 1).expect("4-cell island");
+        for level in [
+            &h.levels.outpost,
+            &h.levels.territory,
+            &h.levels.district,
+            &h.levels.sector,
+            &h.levels.region,
+        ] {
+            assert_eq!(level.len(), 1);
+            assert_eq!(level[0].dominant_biome, 9);
+            assert!((level[0].mean_elevation_m - 440.0).abs() < 0.01);
+            assert!((level[0].river_adjacent_ratio - 0.5).abs() < 0.001);
         }
     }
 }
