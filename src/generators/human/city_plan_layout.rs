@@ -411,7 +411,7 @@ pub(super) fn build_watabou_city_layout(
     optimize_junctions(&mut complex, MIN_JUNCTION_EDGE_M, terrain);
 
     // 4. Single-connected inner city growth + hole & riverbank rescue + optional Citadel selection.
-    let (plaza_ward, citadel_ward, inner_radius, same_bank) = grow_connected_inner_city(
+    let (plaza_ward, citadel_sites, inner_radius, same_bank) = grow_connected_inner_city(
         &mut complex,
         boundary,
         primary_axis,
@@ -430,43 +430,55 @@ pub(super) fn build_watabou_city_layout(
         &same_bank,
         terrain,
     );
-    prune_acute_perimeter_salients(&mut complex, plaza_ward, citadel_ward, terrain);
+    let preferred_site = citadel_sites.first().copied();
+    prune_acute_perimeter_salients(&mut complex, plaza_ward, preferred_site, terrain);
 
     // 6. Extract single continuous curtain wall + IN-PLACE shared-vertex wall smoothing
     //    + real-road-aligned Gates + Watabou outer-ward gate splitting!
     let is_walled = boundary.has_tag(CityFeatureTag::Walled)
         && boundary.morphology != CityMorphology::NomadicCamp;
-    let (wall_loops, core_perimeter_edges, gate_candidates, citadel_wall_loop) =
-        extract_and_smooth_walls_and_gates(
-            &mut complex,
-            boundary,
-            plaza_ward,
-            citadel_ward,
-            is_walled,
-            &same_bank,
-            terrain,
-        );
+    let (wall_loops, core_perimeter_edges, gate_candidates) = extract_and_smooth_walls_and_gates(
+        &mut complex,
+        boundary,
+        plaza_ward,
+        preferred_site,
+        is_walled,
+        &same_bank,
+        terrain,
+    );
 
-    let mut fortified_wall_edges = HashSet::new();
-    if is_walled {
-        fortified_wall_edges.clone_from(&core_perimeter_edges);
-        if let Some(ids) = &citadel_wall_loop {
-            fortified_wall_edges.extend(
-                ids.iter()
-                    .zip(ids.iter().cycle().skip(1))
-                    .map(|(&u, &v)| edge_key(u, v)),
-            );
-        }
+    // 7. Test the actual graph after the curtain and gates have settled. A peripheral
+    // ward with only one inner neighbour can lose every approach to its own bailey.
+    let mut fortified_wall_edges = if is_walled {
+        core_perimeter_edges.clone()
+    } else {
+        HashSet::new()
+    };
+    let candidates = citadel_sites.into_iter().filter(|&wid| {
+        let ward = &complex.wards[wid];
+        ward.archetype.is_inner()
+            && !(is_walled
+                && gate_candidates
+                    .iter()
+                    .any(|g| ward.vertex_ids.contains(&g.vertex)))
+    });
+    let citadel = streets::route_citadel(
+        &complex,
+        plaza_ward,
+        candidates,
+        &mut fortified_wall_edges,
+        terrain,
+    );
+    let citadel_ward = citadel.as_ref().map(|&(wid, _)| wid);
+    if let Some(wid) = citadel_ward {
+        complex.wards[wid].archetype = WardArchetype::Castle;
     }
-    // 7. Route inner arteries on shared ward edges + IN-PLACE `smoothVertexEq(3.0)` boulevard
-    //    smoothing (every adjacent ward bends cleanly with the street!) + outer terrain A*
-    //    approach highways & stone bridges.
     let (mut roads, arterial_edge_keys, bridges, mut outer_road_polylines, entry_nodes) =
         route_and_smooth_streets(
             &mut complex,
             boundary,
             plaza_ward,
-            citadel_ward,
+            citadel,
             &gate_candidates,
             &fortified_wall_edges,
             wall_loops.first().map_or(&[], Vec::as_slice),
@@ -481,7 +493,9 @@ pub(super) fn build_watabou_city_layout(
         boundary,
         plaza_center_for_gates,
         &wall_loops,
-        citadel_wall_loop.as_deref(),
+        citadel_ward
+            .filter(|_| is_walled)
+            .map(|w| complex.wards[w].vertex_ids.as_slice()),
         &entry_nodes,
         &outer_road_polylines,
         &bridges,
@@ -1044,7 +1058,7 @@ fn grow_connected_inner_city(
     core_center: CityPoint2,
     target_inner: usize,
     terrain: &TerrainView<'_>,
-) -> (usize, Option<usize>, f32, Vec<bool>) {
+) -> (usize, Vec<usize>, f32, Vec<bool>) {
     // Pick compact central buildable patch as Plaza (`Market`).
     let plaza_ward = (0..complex.wards.len())
         .filter(|&i| {
@@ -1210,11 +1224,11 @@ fn grow_connected_inner_city(
 
     // Select Citadel (`Castle`) if tagged: highest-elevation compact perimeter inner ward
     // (or bordering outer high-ground ward), just like Watabou `Model.hx` L129-135!
-    let citadel_ward = if boundary.morphology != CityMorphology::NomadicCamp
+    let citadel_sites = if boundary.morphology != CityMorphology::NomadicCamp
         && boundary.has_tag(CityFeatureTag::Citadel)
         && selected.len() >= 6
     {
-        let candidate = best_citadel_site(
+        ranked_citadel_sites(
             selected
                 .iter()
                 .copied()
@@ -1234,13 +1248,9 @@ fn grow_connected_inner_city(
                         w.mean_elev + w.centroid.distance_to(plaza_c) * 0.08 + w.compactness * 14.0,
                     )
                 }),
-        );
-        if let Some(cw) = candidate {
-            complex.wards[cw].archetype = WardArchetype::Castle;
-        }
-        candidate
+        )
     } else {
-        None
+        Vec::new()
     };
 
     let mut max_r = 120.0_f32;
@@ -1250,14 +1260,14 @@ fn grow_connected_inner_city(
         }
     }
     let inner_radius = (max_r * 0.88).clamp(130.0, terrain.world_h * 0.44);
-    (plaza_ward, citadel_ward, inner_radius, same_bank)
+    (plaza_ward, citadel_sites, inner_radius, same_bank)
 }
 
 // Never use randomized hash iteration order to decide equal sites.
-fn best_citadel_site(candidates: impl Iterator<Item = (usize, f32)>) -> Option<usize> {
-    candidates
-        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|p| p.0)
+fn ranked_citadel_sites(candidates: impl Iterator<Item = (usize, f32)>) -> Vec<usize> {
+    let mut sites: Vec<_> = candidates.collect();
+    sites.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    sites.into_iter().map(|(wid, _)| wid).collect()
 }
 
 /// 4-connected dry-land flood fill from `plaza_center`, separating the city's bank from
@@ -1694,13 +1704,8 @@ struct GateCandidate {
     incoming: Option<IncomingMacroRoad>,
 }
 
-/// Wall loops, wall edge keys, gate candidates, and optional citadel wall loop.
-type WallsAndGates = (
-    Vec<Vec<usize>>,
-    HashSet<(usize, usize)>,
-    Vec<GateCandidate>,
-    Option<Vec<usize>>,
-);
+/// Wall loops, wall edge keys and gate candidates.
+type WallsAndGates = (Vec<Vec<usize>>, HashSet<(usize, usize)>, Vec<GateCandidate>);
 
 fn extract_and_smooth_walls_and_gates(
     complex: &mut SharedWardComplex,
@@ -1743,9 +1748,11 @@ fn extract_and_smooth_walls_and_gates(
         }
     }
 
-    let citadel_wall_loop = citadel_ward
+    let citadel_verts: HashSet<_> = citadel_ward
         .filter(|_| is_walled)
-        .map(|cw| complex.wards[cw].vertex_ids.clone());
+        .into_iter()
+        .flat_map(|cw| complex.wards[cw].vertex_ids.iter().copied())
+        .collect();
 
     // Stitch directed edges into closed loop(s).
     let mut wall_loops = stitch_closed_loops(&directed);
@@ -1775,7 +1782,6 @@ fn extract_and_smooth_walls_and_gates(
     //        sweeping arc, blending land<->waterfront transitions smoothly, and fitting waterfront
     //        quays cleanly along the dry river/coastal contour (`dist_water_m ~ 7.5 m`, >= 4.5 m).
     if is_walled {
-        let citadel_verts: HashSet<usize> = citadel_wall_loop.iter().flatten().copied().collect();
         // Bilinear distance target (`sqrt(2) * cell_m`): clears diagonal raster water corners
         // across 45-degree riverbanks so front-row buildings stay strictly dry while the stone quay
         // hugs the Marching Squares shoreline ink (~0.9 cell inland, well under 18 m quay limit).
@@ -1965,7 +1971,6 @@ fn extract_and_smooth_walls_and_gates(
 
     // 3. Select Gates aligned with Sekai's real incoming macro road bearings!
     let plaza_c = complex.wards[plaza_ward].centroid;
-    let citadel_verts: HashSet<usize> = citadel_wall_loop.iter().flatten().copied().collect();
     let main_loop = wall_loops.first().cloned().unwrap_or_default();
 
     let mut land_candidates: Vec<(usize, f32)> = Vec::new();
@@ -2145,7 +2150,7 @@ fn extract_and_smooth_walls_and_gates(
         complex.refresh_geometry(terrain);
     }
 
-    (wall_loops, wall_edge_keys, gates, citadel_wall_loop)
+    (wall_loops, wall_edge_keys, gates)
 }
 
 fn is_waterfront_wall_vertex(
@@ -5037,10 +5042,49 @@ mod tests {
     }
 
     #[test]
+    fn single_neighbour_keep_yields_to_a_reachable_site() {
+        // Three dry wards in a row. Fortifying the eastern ward closes its
+        // only internal edge. The middle ward shares corners with the market.
+        let terrain = TerrainView {
+            gw: 3,
+            gh: 1,
+            world_w: 60.0,
+            world_h: 20.0,
+            cell_m: 20.0,
+            elevation_m: &[0.; 3],
+            slope_deg: &[0.; 3],
+            grad_x: &[0.; 3],
+            grad_y: &[0.; 3],
+            surface: &[CitySurfaceKind::DryLand; 3],
+            dist_water_m: &[60.; 3],
+        };
+        let seeds = [10., 30., 50.].map(|x| CityPoint2::new(x, 10.)).to_vec();
+        let mut complex = build_shared_ward_complex(seeds, CityMorphology::PlannedGrid, &terrain);
+        for ward in &mut complex.wards {
+            ward.archetype = WardArchetype::Craftsmen;
+        }
+        complex.wards[0].archetype = WardArchetype::Market;
+        let mut walls = complex
+            .edges
+            .iter()
+            .filter(|e| e.ward_b.is_none())
+            .map(|e| edge_key(e.u, e.v))
+            .collect();
+        let (site, path) =
+            streets::route_citadel(&complex, 0, [2, 1].into_iter(), &mut walls, &terrain)
+                .expect("reachable second choice");
+        assert_eq!(site, 1);
+        assert!(complex.wards[site].vertex_ids.contains(&path[0]));
+        assert!(complex.wards[0]
+            .vertex_ids
+            .contains(path.last().expect("market corner")));
+    }
+
+    #[test]
     fn equal_keep_scores_are_independent_of_candidate_order() {
         let sites = [(8, 12.0), (3, 12.0), (1, 11.0)];
-        assert_eq!(best_citadel_site(sites.into_iter()), Some(3));
-        assert_eq!(best_citadel_site(sites.into_iter().rev()), Some(3));
+        assert_eq!(ranked_citadel_sites(sites.into_iter()), [3, 8, 1]);
+        assert_eq!(ranked_citadel_sites(sites.into_iter().rev()), [3, 8, 1]);
     }
 
     #[test]

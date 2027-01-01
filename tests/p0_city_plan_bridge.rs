@@ -5,25 +5,23 @@
 //! 2. Seed 42 真实 Sekai 聚落定向导出为 `CityPlanV1` 并验证独立桥边、墙链 `gate_openings -> nodes[].id` 与多边形坊区保留；
 //! 3. `apply_local_override` 修改城门与坊区名后生效且全球真值指纹零变更。
 
+#[path = "support/city_fixture.rs"]
+mod city_fixture;
 #[path = "support/city_lots.rs"]
 mod city_lots;
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-use sekai::engine::BuildCancellation;
-use sekai::generators::human::{
-    extract_city_boundary_conditions, generate_local_city_plan, CivilizationGenerator,
-    HabitatGenerator, SettlementRouteGenerator, ToponymyGenerator,
-};
-use sekai::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
+use city_fixture::CityFixture;
+use sekai::generators::human::generate_local_city_plan;
 use sekai::world::human::{
     apply_local_override, export_local_city_plan_to_v1, format_world_fingerprint_hex,
-    CityLocalOverrideV1, CityPlanBridgeError, CityPlanGeoAnchor, CityPoint2, DistrictRenameEntryV1,
-    GateOverrideEntryV1, HumanGeographyMode, CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
-    CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_V1_SCHEMA_VERSION,
+    CityLandmarkKind, CityLocalOverrideV1, CityPlanBridgeError, CityPlanGeoAnchor, CityPoint2,
+    DistrictRenameEntryV1, GateOverrideEntryV1, LocalCityPlan,
+    CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION, CITY_PLAN_GENERATOR_VERSION,
+    CITY_PLAN_V1_SCHEMA_VERSION,
 };
-use sekai::world::natural::NaturalQualityProfile;
 
 fn signed_area_2x(pts: &[[f64; 2]]) -> f64 {
     let mut sum = 0.0;
@@ -129,96 +127,20 @@ fn p0_geo_anchor_asymmetric_sloped_window_hand_calculated_and_shear_rejected() {
 
 #[test]
 fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_global_fp() {
-    let mut req = AtlasTerrainRequest::default();
-    req.author.seed = 42;
-    req.quality = NaturalQualityProfile::Draft;
-    let cancel = BuildCancellation::new();
+    let fixture = CityFixture::seed42();
+    let fp_before = *fixture.atlas.snapshot().fingerprint();
+    let town = fixture.organic_town(true);
+    let river_plan = generate_local_city_plan(&town).expect("unwalled river town");
+    check_invalid_moves(&river_plan);
 
-    let atlas = AtlasTerrainGenerator::generate(&req, &cancel).expect("atlas seed 42");
-    let fp_before = atlas.snapshot().fingerprint();
-    let habitat = HabitatGenerator::generate(atlas.snapshot(), &cancel).expect("habitat");
-    let civ = CivilizationGenerator::generate(
-        atlas.snapshot(),
-        &habitat,
-        HumanGeographyMode::Civilization,
-        42,
-        &cancel,
-    )
-    .expect("civilization");
-    let sr = SettlementRouteGenerator::generate(atlas.snapshot(), &habitat, &civ, 42, &cancel)
-        .expect("settlement routes");
-    let names =
-        ToponymyGenerator::generate(atlas.snapshot(), &civ, &sr, 42, &cancel).expect("toponymy");
-
-    let geometry =
-        sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
-    // The v12 and v13 override regressions share the same exported Seed 42 world.
-    let sid = sekai::world::human::SettlementId::new(17);
-    let site = geometry
+    let boundary = fixture
+        .routes
         .settlements()
         .iter()
-        .find(|s| s.id == sid)
-        .expect("Orilko");
-    let town = extract_city_boundary_conditions(
-        atlas.snapshot(),
-        &habitat,
-        &civ,
-        &sr,
-        &names,
-        sid,
-        Some(site.direction),
-    )
-    .expect("Orilko site");
-    let river_plan = generate_local_city_plan(&town).expect("Orilko");
-    for (road_index, position_m, reason) in [
-        (0, [454.0, 232.0], "fixed road anchor"),
-        (3, [810.0, 470.0], "road intersection"),
-        (3, [725.0, 450.0], "canopy"),
-    ] {
-        let edit = CityLocalOverrideV1 {
-            schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
-            sekai_world_fingerprint_hex: format_world_fingerprint_hex(&town.world_fingerprint),
-            sekai_settlement_id: sid.raw(),
-            source_generator_version: river_plan.generator_version,
-            city_name_zh: None,
-            gate_overrides: Vec::new(),
-            district_renames: Vec::new(),
-            landmark_renames: Vec::new(),
-            road_junction_overrides: vec![sekai::world::human::RoadJunctionOverrideEntryV1 {
-                road_index,
-                endpoint: "end".to_owned(),
-                position_m,
-                entry_label: None,
-            }],
-        };
-        let err = apply_local_override(&river_plan, &edit)
-            .expect_err("invalid geometry must be rejected");
-        assert!(
-            matches!(&err,CityPlanBridgeError::InvalidOverride(s) if s.contains(reason)),
-            "{err}"
-        );
-        eprintln!("[override] settlement=17 road={road_index} rejected: {err}");
-    }
-    let capital = sr
-        .settlements()
-        .iter()
-        .find(|s| s.is_capital)
-        .expect("seed 42 capital");
-    let capital_anchor = geometry
-        .settlements()
-        .iter()
-        .find(|s| s.id == capital.id)
-        .expect("capital site");
-    let boundary = extract_city_boundary_conditions(
-        atlas.snapshot(),
-        &habitat,
-        &civ,
-        &sr,
-        &names,
-        capital.id,
-        Some(capital_anchor.direction),
-    )
-    .expect("capital boundary");
+        .filter(|s| s.is_capital)
+        .map(|s| fixture.boundary(s.id))
+        .find(|b| b.river.is_some() && b.has_tag(sekai::world::human::CityFeatureTag::Walled))
+        .expect("walled river capital");
     let local_plan = generate_local_city_plan(&boundary).expect("generate capital local plan");
     assert!(!local_plan.gates.is_empty(), "capital should have gates");
     assert!(
@@ -229,6 +151,16 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     let v1 = city_lots::checked_export(&local_plan);
     let anchor = v1.geo_anchor.clone();
     check_network(&v1);
+    // The microgrid still fits at these origins, but local vertices lose precision.
+    for origin in [[1_i64 << 40, 0, 0], [0, 0, -(1_i64 << 49)]] {
+        let mut distant = anchor.clone();
+        distant.origin_macro = origin;
+        distant.validate().expect("valid microgrid");
+        assert!(matches!(
+            export_local_city_plan_to_v1(&local_plan, &distant, "lossy"),
+            Err(CityPlanBridgeError::InvalidGeoAnchor(reason)) if reason.contains("round-trip")
+        ));
+    }
     // The reflected anchor reverses winding. The mapped street normal must
     // still point outwards, and the integer envelope must include both eaves.
     let (i, building) = local_plan
@@ -307,8 +239,13 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
             .road_edges
             .iter()
             .filter(|e| e.kind == "bridge")
-            .count(),
-        local_plan.bridges.len()
+            .map(|edge| edge.control_points.len() - 1)
+            .sum::<usize>(),
+        local_plan
+            .bridges
+            .iter()
+            .map(|b| b.points.len() - 1)
+            .sum::<usize>()
     );
     // A bridge replaces, rather than duplicates, the covered road span in the export.
     let source_length = local_plan
@@ -340,62 +277,44 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         assert_ne!(edge.from_node_id, edge.to_node_id);
     }
 
-    let node_kinds: HashMap<&str, &str> = v1
-        .networks
-        .nodes
-        .iter()
-        .map(|n| (n.id.as_str(), n.kind.as_str()))
-        .collect();
-
-    // 校验每条道路边端点均存在于 nodes，且桥梁边两端必为 bridgehead
-    for edge in &v1.networks.road_edges {
-        let fk = node_kinds.get(edge.from_node_id.as_str()).copied();
-        let tk = node_kinds.get(edge.to_node_id.as_str()).copied();
-        assert!(fk.is_some(), "missing from_node_id {}", edge.from_node_id);
-        assert!(tk.is_some(), "missing to_node_id {}", edge.to_node_id);
-        if edge.kind == "bridge" {
-            assert_eq!(fk, Some("bridgehead"));
-            assert_eq!(tk, Some("bridgehead"));
-        }
-    }
-
-    // 校验墙链门洞全部指向真实 gate 节点且 segment_index 合法
-    let mut total_openings = 0usize;
-    for chain in &v1.networks.linear_chains {
-        let seg_count = if chain.closed {
-            chain.points.len()
-        } else {
-            chain.points.len() - 1
-        };
-        for opening in &chain.gate_openings {
-            assert_eq!(
-                node_kinds.get(opening.node_id.as_str()).copied(),
-                Some("gate")
-            );
-            assert!(opening.segment_index < seg_count);
-            total_openings += 1;
-        }
-    }
-    assert!(
-        total_openings == local_plan.gates.len(),
-        "walled capital must bind at least one wall gate_opening to gate node"
+    assert_eq!(
+        v1.networks
+            .linear_chains
+            .iter()
+            .map(|w| w.gate_openings.len())
+            .sum::<usize>(),
+        local_plan.gates.len()
     );
 
-    // 测试 CityLocalOverride 局部回写生效且不改变全球真值指纹
-    let shifted_gate = [
-        f64::from(local_plan.gates[0].position.x_m) + 1.5,
-        f64::from(local_plan.gates[0].position.y_m) - 0.75,
-    ];
+    // Prefer a gate off the deck. A single representable step tests exact
+    // node propagation without assuming metres of clearance on either side.
+    let (gate_index, gate) = local_plan
+        .gates
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, g)| {
+            local_plan
+                .bridges
+                .iter()
+                .any(|b| b.points.contains(&g.position))
+        })
+        .expect("gate");
+    let gate_id = format!("n_gate_{gate_index}");
+    let shifted = CityPoint2::new(
+        f32::from_bits(gate.position.x_m.to_bits() + 1),
+        gate.position.y_m,
+    );
+    let shifted_gate = [f64::from(shifted.x_m), f64::from(shifted.y_m)];
     let override_doc = CityLocalOverrideV1 {
         schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
         sekai_world_fingerprint_hex: format_world_fingerprint_hex(
             &local_plan.boundary.world_fingerprint,
         ),
-        sekai_settlement_id: capital.id.raw(),
+        sekai_settlement_id: boundary.settlement_id.raw(),
         source_generator_version: local_plan.generator_version,
         city_name_zh: Some("新青岚都".to_owned()),
         gate_overrides: vec![GateOverrideEntryV1 {
-            gate_index: 0,
+            gate_index,
             position_m: shifted_gate,
             angle_rad: Some(0.25),
             name_zh: Some("靖远门".to_owned()),
@@ -417,7 +336,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
             .networks
             .road_edges
             .iter()
-            .filter(|r| r.from_node_id == "n_gate_0" || r.to_node_id == "n_gate_0")
+            .filter(|r| r.from_node_id == gate_id || r.to_node_id == gate_id)
             .count()
             >= 2
     );
@@ -427,7 +346,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     let ri = local_plan
         .roads
         .iter()
-        .position(|r| r.points[0] == local_plan.gates[0].position)
+        .position(|r| r.points[0] == gate.position)
         .expect("incident street");
     by_road
         .road_junction_overrides
@@ -438,21 +357,124 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
             entry_label: None,
         });
     let same = apply_local_override(&local_plan, &by_road).expect("move via street");
-    assert_eq!(same.gates[0].position, updated.gates[0].position);
+    assert_eq!(same.gates[gate_index].position, shifted);
     assert_eq!(same.wall_chains, updated.wall_chains);
     assert_eq!(same.roads, updated.roads);
     let mut invalid = override_doc.clone();
     invalid.gate_overrides[0].position_m = [0.0, 0.0];
     assert!(apply_local_override(&local_plan, &invalid).is_err());
     assert_eq!(updated.boundary.name_zh, "新青岚都");
-    assert_eq!(updated.gates[0].name_zh, "靖远门");
-    assert!((f64::from(updated.gates[0].position.x_m) - shifted_gate[0]).abs() < 1.0e-3);
+    assert_eq!(updated.gates[gate_index].name_zh, "靖远门");
+    assert_ne!(updated.gates[gate_index].position, gate.position);
+    assert_eq!(updated.gates[gate_index].position, shifted);
     assert_eq!(updated.districts[0].name_zh, "御匠坊");
     assert_eq!(
-        atlas.snapshot().fingerprint(),
+        *fixture.atlas.snapshot().fingerprint(),
         fp_before,
         "global world fingerprint must remain unchanged"
     );
+}
+
+fn check_invalid_moves(plan: &LocalCityPlan) {
+    let sid = plan.boundary.settlement_id;
+    let plaza = plan
+        .landmarks
+        .iter()
+        .find(|l| l.kind == CityLandmarkKind::Plaza)
+        .expect("market")
+        .center;
+    let roads = || plan.roads.iter().enumerate();
+    let free = |p: CityPoint2| {
+        plan.pick(p)
+            .is_some_and(|s| !s.surface.is_water() && !s.is_unbuildable_slope)
+            && !plan.roads.iter().any(|r| r.points.contains(&p))
+    };
+    let fixed = roads()
+        .find_map(|(i, r)| match r.points.as_slice() {
+            [.., prev, end] if *end == plaza => Some((i, *prev)),
+            _ => None,
+        })
+        .expect("street ending at the plaza");
+
+    // Reflect the penultimate point through the midpoint of an earlier segment.
+    // The relocated last segment cuts that segment at its interior, away from a junction.
+    let crossing = roads()
+        .find_map(|(i, r)| {
+            let [.., a, b, c, end] = r.points.as_slice() else {
+                return None;
+            };
+            if *end == plaza || a.distance_to(*c) >= a.distance_to(*b) + b.distance_to(*c) {
+                return None;
+            }
+            let p = CityPoint2::new(a.x_m + (b.x_m - c.x_m), a.y_m + (b.y_m - c.y_m));
+            free(p).then_some((i, p))
+        })
+        .expect("dry self-crossing of a bent street");
+
+    // Move only a leaf. Require the disk with the new segment as diameter
+    // to clear unrelated streets, so an intersection cannot mask the crown.
+    let canopy = roads()
+        .find_map(|(i, r)| {
+            let [.., pivot, end] = r.points.as_slice() else {
+                return None;
+            };
+            if *end == plaza || roads().any(|(j, other)| j != i && other.points.contains(end)) {
+                return None;
+            }
+            plan.parks
+                .iter()
+                .flat_map(|p| &p.trees)
+                .find(|(center, _)| {
+                    let mid = CityPoint2::new(
+                        (pivot.x_m + center.x_m) * 0.5,
+                        (pivot.y_m + center.y_m) * 0.5,
+                    );
+                    let radius = mid.distance_to(*center).max(mid.distance_to(*pivot));
+                    plan.roads
+                        .iter()
+                        .flat_map(|s| s.points.windows(2))
+                        .all(|s| s.contains(pivot) || mid.distance_to_segment(s[0], s[1]) > radius)
+                        && free(*center)
+                })
+                .map(|&(center, _)| (i, center))
+        })
+        .expect("a dry tree crown accessible from a street leaf");
+    for ((road_index, point), reason) in [
+        (fixed, "fixed road anchor"),
+        (crossing, "road intersection"),
+        (canopy, "canopy"),
+    ] {
+        let position_m = [f64::from(point.x_m), f64::from(point.y_m)];
+        let edit = CityLocalOverrideV1 {
+            schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
+            sekai_world_fingerprint_hex: format_world_fingerprint_hex(
+                &plan.boundary.world_fingerprint,
+            ),
+            sekai_settlement_id: sid.raw(),
+            source_generator_version: plan.generator_version,
+            city_name_zh: None,
+            gate_overrides: Vec::new(),
+            district_renames: Vec::new(),
+            landmark_renames: Vec::new(),
+            road_junction_overrides: vec![sekai::world::human::RoadJunctionOverrideEntryV1 {
+                road_index,
+                endpoint: "end".to_owned(),
+                position_m,
+                entry_label: None,
+            }],
+        };
+        let err = apply_local_override(plan, &edit)
+            .map(drop)
+            .expect_err("invalid geometry must be rejected");
+        assert!(
+            matches!(&err,CityPlanBridgeError::InvalidOverride(s) if s.contains(reason)),
+            "{err}"
+        );
+        eprintln!(
+            "[override] settlement={} road={road_index} target={position_m:?} rejected: {err}",
+            sid.raw()
+        );
+    }
 }
 
 // Check actual graph connectivity as well as node existence after every move.
@@ -467,6 +489,12 @@ fn check_network(plan: &sekai::world::human::CityPlanV1) {
         assert_ne!(a, b);
         assert_eq!(edge.control_points.first(), Some(&nodes[a].pos_xz));
         assert_eq!(edge.control_points.last(), Some(&nodes[b].pos_xz));
+        if edge.kind == "bridge" {
+            for node in [nodes[a], nodes[b]] {
+                assert!(matches!(node.kind.as_str(), "bridgehead" | "gate"));
+                assert!(node.y_override.is_some());
+            }
+        }
         links.entry(a).or_default().push(b);
         links.entry(b).or_default().push(a);
     }
@@ -478,6 +506,12 @@ fn check_network(plan: &sekai::world::human::CityPlanV1) {
         }
     }
     assert_eq!(visited.len(), graph.nodes.len());
+    for chain in &graph.linear_chains {
+        for opening in &chain.gate_openings {
+            assert_eq!(nodes[opening.node_id.as_str()].kind, "gate");
+            assert!(opening.segment_index + usize::from(!chain.closed) < chain.points.len());
+        }
+    }
     for gate in graph.nodes.iter().filter(|n| n.kind == "gate") {
         let assigned: Vec<_> = graph
             .linear_chains
@@ -503,7 +537,7 @@ fn check_network(plan: &sekai::world::human::CityPlanV1) {
 fn bridge_t_fixture(source: &sekai::world::human::LocalCityPlan, anchor: &CityPlanGeoAnchor) {
     use sekai::world::human::{CityRoadKind, CityRoadPolyline};
     let mut fixture = source.clone();
-    let original = &source.bridges[0].points;
+    let original = &source.bridges.first().expect("river crossing").points;
     let road = source
         .roads
         .iter()
@@ -520,8 +554,30 @@ fn bridge_t_fixture(source: &sekai::world::human::LocalCityPlan, anchor: &CityPl
         .position(|p| Some(p) == original.last())
         .expect("far landing");
     let path = road.points[..=tail].to_vec();
-    let tee = path[1];
-    let arm = CityPoint2::new(tee.x_m + road.width_m, tee.y_m);
+    // Place the synthetic arm normal to the approach and strictly inside
+    // the nearest wall clearance. A fixed eastward arm may cross the curtain.
+    let (tee, arm) = path
+        .windows(3)
+        .find_map(|w| {
+            let (prev, tee) = (w[0], w[1]);
+            let clearance = source
+                .wall_chains
+                .iter()
+                .flat_map(|wall| wall.points.windows(2))
+                .map(|edge| tee.distance_to_segment(edge[0], edge[1]))
+                .fold(road.width_m, f32::min);
+            let scale = 0.5 * clearance / prev.distance_to(tee);
+            let arm = CityPoint2::new(
+                tee.x_m - (tee.y_m - prev.y_m) * scale,
+                tee.y_m + (tee.x_m - prev.x_m) * scale,
+            );
+            (arm != tee
+                && [tee, arm]
+                    .iter()
+                    .all(|p| source.pick(*p).is_some_and(|s| !s.surface.is_water())))
+            .then_some((tee, arm))
+        })
+        .expect("dry T at the bridge approach");
     fixture.gates = vec![gate.clone()];
     fixture.bridges.truncate(1);
     fixture.bridges[0].points = path.clone();

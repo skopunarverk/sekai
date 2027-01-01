@@ -14,29 +14,53 @@ type RoutedStreets = (
     Vec<usize>,
 );
 
+/// Returns the highest-ranked reachable keep and its approach. Only the chosen
+/// bailey contributes to `walls`; an open town has no fortified edges.
+pub(super) fn route_citadel(
+    complex: &SharedWardComplex,
+    plaza: usize,
+    mut candidates: impl Iterator<Item = usize>,
+    walls: &mut HashSet<(usize, usize)>,
+    terrain: &TerrainView<'_>,
+) -> Option<(usize, Vec<usize>)> {
+    let center = complex.wards[plaza].centroid;
+    candidates.find_map(|ward| {
+        let mut starts = complex.wards[ward].vertex_ids.clone();
+        let mut trial = walls.clone();
+        if !trial.is_empty() {
+            trial.extend(
+                starts
+                    .iter()
+                    .zip(starts.iter().cycle().skip(1))
+                    .map(|(&a, &b)| edge_key(a, b)),
+            );
+        }
+        starts.sort_by(|&a, &b| {
+            complex.vertices[a]
+                .distance_to(center)
+                .total_cmp(&complex.vertices[b].distance_to(center))
+        });
+        let path = starts
+            .into_iter()
+            .find_map(|start| path_to_plaza(complex, start, plaza, &trial, terrain))?;
+        *walls = trial;
+        Some((ward, path))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Returns accepted continuous approaches, arterial edges, decks and entry nodes.
 pub(super) fn route_and_smooth_streets(
     complex: &mut SharedWardComplex,
     boundary: &CityBoundaryConditions,
     plaza_ward: usize,
-    citadel_ward: Option<usize>,
+    citadel: Option<(usize, Vec<usize>)>,
     gate_candidates: &[GateCandidate],
     wall_edge_keys: &HashSet<(usize, usize)>,
     outer_wall: &[usize],
     terrain: &TerrainView<'_>,
 ) -> RoutedStreets {
-    let plaza_targets: HashSet<usize> = complex.wards[plaza_ward]
-        .vertex_ids
-        .iter()
-        .copied()
-        .collect();
-    let inner_verts: HashSet<usize> = complex
-        .wards
-        .iter()
-        .filter(|w| w.archetype.is_inner())
-        .flat_map(|w| w.vertex_ids.iter().copied())
-        .collect();
+    let (citadel_ward, citadel_path) = citadel.unzip();
     let plaza_center = complex.wards[plaza_ward].centroid;
     // The dual graph forbids wall edges. A smoothed external approach can
     // still cut a concave bend, so check the final geometry before admitting it.
@@ -52,22 +76,7 @@ pub(super) fn route_and_smooth_streets(
     let outside = |(road, _): &(CityRoadPolyline, Vec<CityBridgeSegment>)| {
         road.points.windows(2).all(|w| clear(w[0], w[1]))
     };
-    let path_to_plaza = |vid| {
-        shortest_vertex_path_inner(
-            complex,
-            vid,
-            &plaza_targets,
-            &inner_verts,
-            wall_edge_keys,
-            terrain,
-        )
-        .filter(|path| {
-            path.last().is_some_and(|&v| {
-                dry_segment(complex.vertices[v], plaza_center, terrain)
-                    && clear(complex.vertices[v], plaza_center)
-            })
-        })
-    };
+    let from_entry = |vid| path_to_plaza(complex, vid, plaza_ward, wall_edge_keys, terrain);
     let inner_mask = if wall_edge_keys.is_empty() {
         Vec::new()
     } else {
@@ -79,7 +88,7 @@ pub(super) fn route_and_smooth_streets(
 
     for gate in gate_candidates {
         let point = complex.vertices[gate.vertex];
-        let Some(path) = path_to_plaza(gate.vertex) else {
+        let Some(path) = from_entry(gate.vertex) else {
             continue;
         };
         let bearing = gate.incoming.as_ref().map_or_else(
@@ -143,7 +152,7 @@ pub(super) fn route_and_smooth_streets(
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut fallback_crossing = None;
         for (_, vid, bearing) in crossings {
-            let Some(path) = path_to_plaza(vid) else {
+            let Some(path) = from_entry(vid) else {
                 continue;
             };
             let point = complex.vertices[vid];
@@ -177,16 +186,8 @@ pub(super) fn route_and_smooth_streets(
     }
 
     let n_entries = gate_vids.len();
-    if let Some(cw) = citadel_ward {
-        let mut starts = complex.wards[cw].vertex_ids.clone();
-        starts.sort_by(|&a, &b| {
-            complex.vertices[a]
-                .distance_to(plaza_center)
-                .total_cmp(&complex.vertices[b].distance_to(plaza_center))
-        });
-        if let Some(path) = starts.into_iter().find_map(path_to_plaza) {
-            inner_artery_chains.push(path);
-        }
+    if let Some(path) = citadel_path {
+        inner_artery_chains.push(path);
     }
     // Watabou shared-vertex relaxation restricted to degree-two path interiors.
     // Entries, junctions, citadel, perimeter and market corners never drift.
@@ -200,7 +201,11 @@ pub(super) fn route_and_smooth_streets(
             }
         }
     }
-    let mut locked = plaza_targets;
+    let mut locked: HashSet<_> = complex.wards[plaza_ward]
+        .vertex_ids
+        .iter()
+        .copied()
+        .collect();
     locked.extend(outer_wall);
     if let Some(cw) = citadel_ward {
         locked.extend(&complex.wards[cw].vertex_ids);
@@ -517,14 +522,14 @@ pub(super) fn dry_segment(a: CityPoint2, b: CityPoint2, terrain: &TerrainView<'_
 
 // Edge-based Dijkstra (Winter 2002, Modeling Costs of Turns in Route Planning).
 // Cost includes chordal heading change in units of one existing junction spacing.
-fn shortest_vertex_path_inner(
+fn path_to_plaza(
     complex: &SharedWardComplex,
     start: usize,
-    targets: &HashSet<usize>,
-    inner: &HashSet<usize>,
+    plaza_ward: usize,
     walls: &HashSet<(usize, usize)>,
     terrain: &TerrainView<'_>,
 ) -> Option<Vec<usize>> {
+    let plaza = &complex.wards[plaza_ward];
     let root = 2 * complex.edges.len();
     let ends = |id: usize| {
         if id == root {
@@ -551,7 +556,18 @@ fn shortest_vertex_path_inner(
             continue;
         }
         let (p, u) = ends(index);
-        if targets.contains(&u) {
+        // A blocked final spoke does not disqualify the other market corners.
+        if plaza.vertex_ids.contains(&u)
+            && dry_segment(complex.vertices[u], plaza.centroid, terrain)
+            && !walls.iter().any(|&(a, b)| {
+                crate::world::human::wall_conflict(
+                    complex.vertices[u],
+                    plaza.centroid,
+                    complex.vertices[a],
+                    complex.vertices[b],
+                )
+            })
+        {
             let mut path = vec![u];
             let mut cur = index;
             while cur != root {
@@ -567,7 +583,6 @@ fn shortest_vertex_path_inner(
             let (_, v) = ends(id);
             if p == v
                 || walls.contains(&edge_key(u, v))
-                || !inner.contains(&v)
                 || e.is_river_crossing
                 || e.is_ocean_or_lake
                 || ![e.ward_a, e.ward_b]

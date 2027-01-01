@@ -4,7 +4,7 @@
 //! - `CityPlanGeoAnchor` 使用按目标轴行存储的 2×2 带符号置换基矩阵 `[[east_x, south_x], [east_z, south_z]]`，
 //!   支持手性反射（`det = ±1`）并显式拒绝剪切与缩放；
 //! - 导入时一次性将所有坐标、标高、朝向与多边形绕序变换到声明的 `target_frame`；
-//! - 保留独立桥梁边（`kind = "bridge"` 连接两个 `bridgehead` 节点）、墙链门洞（`gate_openings[].node_id`
+//! - 保留独立桥梁边（桥头与城门同址时共用 `gate` 节点）、墙链门洞（`gate_openings[].node_id`
 //!   指向 `gate` 节点）以及多 polygon 坊区成员结构；
 //! - `apply_local_override` 仅作用于局部 `LocalCityPlan` 副本，绝不修改全球真值层 T 快照与指纹。
 
@@ -540,6 +540,38 @@ pub fn export_local_city_plan_to_v1(
         )));
     }
 
+    // An addressable microgrid does not guarantee that nearby source vertices
+    // remain distinct after translation. Test the actual unquantized geometry.
+    let check_xz = |p: CityPoint2| {
+        let (x, y) = anchor.inverse_xz_f64(anchor.forward_xz(p));
+        if CityPoint2::new(x as f32, y as f32) != p {
+            return Err(CityPlanBridgeError::InvalidGeoAnchor(
+                "local coordinates cannot round-trip at this origin_macro",
+            ));
+        }
+        Ok(())
+    };
+    plan.roads
+        .iter()
+        .flat_map(|r| &r.points)
+        .chain(plan.wall_chains.iter().flat_map(|w| &w.points))
+        .chain(plan.gates.iter().map(|g| &g.position))
+        .chain(
+            plan.districts
+                .iter()
+                .flat_map(|d| d.polygons.iter().flatten().chain([&d.anchor])),
+        )
+        .chain(plan.landmarks.iter().flat_map(|l| {
+            l.parts
+                .iter()
+                .flatten()
+                .chain(&l.polygon)
+                .chain([&l.center])
+        }))
+        .chain(plan.buildings.iter().flat_map(|b| &b.footprint))
+        .copied()
+        .try_for_each(check_xz)?;
+
     // Check the vertical range before any float-to-integer conversion or
     // addition of building heights. Rust's saturating casts can hide overflow.
     let (low, high) = plan
@@ -783,6 +815,8 @@ pub fn export_local_city_plan_to_v1(
             pier.base.x_m + pier.angle_rad.cos() * pier.length_m,
             pier.base.y_m + pier.angle_rad.sin() * pier.length_m,
         );
+        check_xz(pier.base)?;
+        check_xz(tip)?;
         linear_chains.push(CityPlanLinearChainV1 {
             id: format!("pier_{pi}"),
             kind: "pier".to_owned(),
