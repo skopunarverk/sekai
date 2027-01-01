@@ -300,12 +300,20 @@ impl CityPlanViewerState {
             );
             ui.checkbox(
                 &mut self.show_unbuildable_slope,
-                tr("坡度禁建区(>20.5°)", "Steep Slope (>20.5°)"),
+                format!(
+                    "{} (>{}°)",
+                    tr("坡度禁建区", "Steep Slope"),
+                    crate::world::human::CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
+                ),
             );
             ui.checkbox(
                 &mut self.show_tensor_field,
-                tr("街道走向", "Street Directions"),
-            );
+                tr("街道参考方向", "Street orientation"),
+            )
+            .on_hover_text(tr(
+                "靠近街道时显示最近街段方向，远离街道时显示地形参考方向",
+                "Nearest street tangent, or terrain guidance away from streets",
+            ));
             ui.checkbox(&mut self.show_zones, tr("城区 & 农垦", "Zones & Farms"));
             ui.checkbox(&mut self.show_buildings, tr("建筑轮廓", "Buildings"));
             ui.checkbox(
@@ -321,15 +329,7 @@ impl CityPlanViewerState {
                 self.pan_m = Vec2::ZERO;
             }
             if ui.button(tr("导出 SVG", "Export SVG")).clicked() {
-                let opts = CityPlanSvgOptions {
-                    width_px: 1_280,
-                    show_contours: self.show_contours,
-                    show_unbuildable_slope: self.show_unbuildable_slope,
-                    show_zones: self.show_zones,
-                    show_buildings: self.show_buildings,
-                    show_building_shading: self.show_building_shading,
-                    show_labels: self.show_labels,
-                };
+                let opts = self.options(CityPlanSvgOptions::default().width_px);
                 self.record_city_export(export_city_plan_svg(ctx, &plan, &opts));
             }
             let png_supported = !cfg!(target_arch = "wasm32");
@@ -550,10 +550,10 @@ impl CityPlanViewerState {
         if self.show_tensor_field {
             paint_tensor_field(&painter, &plan, &world_to_screen);
         }
-        let hover_reading = response.hover_pos().filter(|&p| rect.contains(p)).map(|p| {
-            let w = screen_to_world(p);
-            plan.sample_point(w.x_m, w.y_m)
-        });
+        let hover_reading = response
+            .hover_pos()
+            .filter(|&p| rect.contains(p))
+            .and_then(|p| plan.pick(screen_to_world(p)));
         if let Some(di) =
             ward_preview.or_else(|| hover_reading.as_ref().and_then(|r| r.district_index))
         {
@@ -805,12 +805,10 @@ fn show_city_dossier_panel(
         Some(tr("坊区与城郊土地利用", "Wards, Suburbs & Farmland")),
         |ui| {
             let mut suburb_b = 0usize;
-            let mut farm_b = 0usize;
             let mut dock_b = 0usize;
             for bld in &plan.buildings {
                 match bld.zone {
                     CityBuildingZone::Suburb => suburb_b += 1,
-                    CityBuildingZone::Farmstead => farm_b += 1,
                     CityBuildingZone::Dockside => dock_b += 1,
                     _ => {}
                 }
@@ -823,12 +821,12 @@ fn show_city_dossier_panel(
             ui.label(
                 egui::RichText::new(if en {
                     format!(
-                        "{wall_text} · {} buildings ({suburb_b} suburb, {farm_b} farmstead, {dock_b} dockside)",
+                        "{wall_text} · {} buildings ({suburb_b} suburb, {dock_b} dockside)",
                         plan.buildings.len()
                     )
                 } else {
                     format!(
-                        "{wall_text} · 共 {} 栋建筑（关厢外郭 {suburb_b} · 农庄 {farm_b} · 港埠 {dock_b}）",
+                        "{wall_text} · 共 {} 栋建筑（关厢外郭 {suburb_b} · 港埠 {dock_b}）",
                         plan.buildings.len()
                     )
                 })
@@ -1433,6 +1431,7 @@ fn localized_city_zone_label_for_lang(zone_zh: &str, english: bool) -> &str {
         "要塞高地" => "Citadel Heights",
         "圣殿区" => "Temple Precinct",
         "中心集市" => "Central Market Plaza",
+        "石桥" => "Stone Bridge",
         "城门关口" => "City Gatehouse",
         "城内园林" => "Urban Park",
         "城郊林地" => "Woodland",

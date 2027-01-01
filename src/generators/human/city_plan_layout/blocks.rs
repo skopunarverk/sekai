@@ -1,14 +1,13 @@
 //! Planar subdivision of dissolved districts. A cut produces two closed faces with a
 //! common road index. Both sides register their T junctions on that same centerline.
-use crate::world::human::{CityFeatureTag, BLOCK_DEPTH_RATIO};
+use crate::world::human::BLOCK_DEPTH_RATIO;
 use std::collections::{HashMap, VecDeque};
 
 use super::{
     compute_min_area_obb, districts::DistrictCluster, dry_segment, edge_key, norm2,
-    point_in_polygon, polygon_self_intersects, signed_area, streets::lerp, CityBoundaryConditions,
-    CityBuildingZone, CityMorphology, CityPoint2, CityRoadKind, CityRoadPolyline,
-    SharedWardComplex, TerrainView, CITY_PLAN_MIN_FRONTAGE_M, GRID_MAX_SLOPE_DEG,
-    MIN_JUNCTION_EDGE_M, REGULAR_STREET_HALF_M,
+    point_in_polygon, polygon_self_intersects, signed_area, streets::lerp, CityBuildingZone,
+    CityMorphology, CityPoint2, CityRoadKind, CityRoadPolyline, SharedWardComplex, TerrainView,
+    CITY_PLAN_MIN_FRONTAGE_M, GRID_MAX_SLOPE_DEG, MIN_JUNCTION_EDGE_M, REGULAR_STREET_HALF_M,
 };
 
 #[derive(Clone, Copy)]
@@ -26,6 +25,15 @@ pub(super) struct Block {
 }
 
 impl Block {
+    fn usable_frontage(&self) -> f32 {
+        self.sides
+            .iter()
+            .filter(|side| side.street.is_some())
+            .map(|side| side.a.distance_to(side.b) - 2.0 * REGULAR_STREET_HALF_M)
+            .filter(|&length| self.zone.frontage_count(length).is_some())
+            .sum()
+    }
+
     /// Returns the implicitly closed contour in block order.
     pub(super) fn polygon(&self) -> Vec<CityPoint2> {
         self.sides.iter().map(|s| s.a).collect()
@@ -108,19 +116,23 @@ fn fabric(
     Fabric::Organic
 }
 
-type Coord = (u32, u32);
-fn key(p: CityPoint2) -> Coord {
-    (p.x_m.to_bits(), p.y_m.to_bits())
-}
-
 // Preserve original metric coordinates on both sides of each shared interface.
 struct Network<'a> {
     roads: &'a mut Vec<CityRoadPolyline>,
     ports: HashMap<usize, Vec<CityPoint2>>,
     terrain: &'a TerrainView<'a>,
+    walls: Vec<(CityPoint2, CityPoint2)>,
 }
 
 impl Network<'_> {
+    fn passable(&self, a: CityPoint2, b: CityPoint2) -> bool {
+        dry_segment(a, b, self.terrain)
+            && !self
+                .walls
+                .iter()
+                .any(|&(u, v)| crate::world::human::wall_conflict(a, b, u, v))
+    }
+
     fn add(&mut self, points: Vec<CityPoint2>, kind: CityRoadKind) -> usize {
         let id = self.roads.len();
         self.roads.push(CityRoadPolyline {
@@ -154,16 +166,16 @@ impl Network<'_> {
         }
         // ProbableTrain/MapGenerator-style endpoint joining. Only the component
         // containing the market can confer frontage on a block.
-        let mut incidence: HashMap<Coord, Vec<usize>> = HashMap::new();
+        let mut incidence: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         for (i, r) in self.roads.iter().enumerate() {
             for &p in &r.points {
-                incidence.entry(key(p)).or_default().push(i);
+                incidence.entry(p.key()).or_default().push(i);
             }
         }
         let mut queue = VecDeque::from([plaza]);
         let mut reached = vec![false; self.roads.len()];
         while let Some(p) = queue.pop_front() {
-            if let Some(ids) = incidence.remove(&key(p)) {
+            if let Some(ids) = incidence.remove(&p.key()) {
                 for i in ids {
                     if !reached[i] {
                         reached[i] = true;
@@ -198,18 +210,23 @@ impl Network<'_> {
 pub(super) fn build_blocks(
     c: &SharedWardComplex,
     groups: &[DistrictCluster],
-    boundary: &CityBoundaryConditions,
+    context: (CityMorphology, &std::collections::HashSet<(usize, usize)>),
     roads: &mut Vec<CityRoadPolyline>,
     terrain: &TerrainView<'_>,
 ) -> Vec<Block> {
+    let (morphology, walls) = context;
     let mut net = Network {
         roads,
         ports: HashMap::new(),
+        walls: walls
+            .iter()
+            .map(|&(a, b)| (c.vertices[a], c.vertices[b]))
+            .collect(),
         terrain,
     };
     let mut street_ids = HashMap::new();
     let mut blocks = Vec::new();
-    let mut budget = match boundary.morphology {
+    let mut budget = match morphology {
         CityMorphology::PlannedGrid => groups.len(),
         CityMorphology::WaterfrontSpine | CityMorphology::OrganicMarket => net
             .roads
@@ -220,11 +237,14 @@ pub(super) fn build_blocks(
         CityMorphology::NomadicCamp | CityMorphology::PassRibbon => 0,
     };
     for g in groups.iter().filter(|g| g.zone != CityBuildingZone::Suburb) {
-        let style = fabric(g, c, net.roads, boundary.morphology, &mut budget, terrain);
+        let style = fabric(g, c, net.roads, morphology, &mut budget, terrain);
         let mut sides = Vec::new();
         for (&u, &v) in g.ring.iter().zip(g.ring.iter().cycle().skip(1)) {
             let (a, b) = (c.vertices[u], c.vertices[v]);
             let street = *street_ids.entry(edge_key(u, v)).or_insert_with(|| {
+                if walls.contains(&edge_key(u, v)) {
+                    return None;
+                }
                 if let Some(i) = net
                     .roads
                     .iter()
@@ -239,7 +259,7 @@ pub(super) fn build_blocks(
                 if ![edge.ward_a, edge.ward_b]
                     .iter()
                     .all(|j| j.is_some_and(|i| c.wards[i].archetype.is_inner()))
-                    || !dry_segment(a, b, terrain)
+                    || !net.passable(a, b)
                 {
                     return None;
                 }
@@ -258,7 +278,7 @@ pub(super) fn build_blocks(
                 }
                 if super::is_waterfront_wall_edge(c, u, v, terrain) {
                     super::QUAY_CLEARANCE_M + REGULAR_STREET_HALF_M
-                } else if boundary.has_tag(CityFeatureTag::Walled) {
+                } else if walls.contains(&edge_key(u, v)) {
                     super::WALL_CLEARANCE_M + REGULAR_STREET_HALF_M
                 } else {
                     0.0
@@ -323,7 +343,7 @@ fn inset_patrol_lanes(sides: &mut [Side], offsets: &[f32], net: &mut Network<'_>
     for (i, s) in sides.iter().enumerate() {
         let (a, b) = (corners[i], corners[(i + 1) % n]);
         if (s.b.x_m - s.a.x_m) * (b.x_m - a.x_m) + (s.b.y_m - s.a.y_m) * (b.y_m - a.y_m) <= 0.0
-            || offsets[i] > 0.0 && !dry_segment(a, b, net.terrain)
+            || offsets[i] > 0.0 && !net.passable(a, b)
         {
             return;
         }
@@ -420,10 +440,7 @@ fn subdivide(block: Block, style: Fabric, net: &mut Network<'_>, out: &mut Vec<B
                 }
             }
             line.push(b);
-            if line
-                .windows(2)
-                .any(|w| !dry_segment(w[0], w[1], net.terrain))
-            {
+            if line.windows(2).any(|w| !net.passable(w[0], w[1])) {
                 continue;
             }
             let id = net.roads.len();
@@ -462,6 +479,11 @@ fn subdivide(block: Block, style: Fabric, net: &mut Network<'_>, out: &mut Vec<B
                 let p = f.polygon();
                 signed_area(&p) < depth * MIN_JUNCTION_EDGE_M || polygon_self_intersects(&p)
             }) {
+                continue;
+            }
+            // A new lane must improve the length of feasible strip fronts.
+            // Otherwise try the other axis instead of creating two vacant courts.
+            if children.iter().map(Block::usable_frontage).sum::<f32>() <= block.usable_frontage() {
                 continue;
             }
             if let Some(r) = left.street {

@@ -188,6 +188,32 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
 
     let v1 = export_local_city_plan_to_v1(&local_plan, &anchor, "seed42_capital_p0")
         .expect("export capital");
+    check_network(&v1);
+    bridge_t_fixture(&local_plan, &anchor);
+    let mut stale = anchor.clone();
+    stale.sekai_generator_version = Some(local_plan.generator_version - 1);
+    assert!(matches!(
+        export_local_city_plan_to_v1(&local_plan, &stale, "old"),
+        Err(CityPlanBridgeError::AnchorMismatch(_))
+    ));
+    for (i, lm) in local_plan.landmarks.iter().enumerate() {
+        let id = format!("d_lm_{i}");
+        let district = v1
+            .districts
+            .iter()
+            .find(|d| d.id == id)
+            .expect("landmark site");
+        assert_eq!(district.is_inner, lm.is_inner);
+        let lots: Vec<_> = v1
+            .lots
+            .iter()
+            .filter(|l| l.district_id.as_deref() == Some(&id))
+            .collect();
+        assert_eq!(lots.len(), lm.parts.len());
+        for (lot, part) in lots.into_iter().zip(&lm.parts) {
+            assert_eq!(lot.footprint_xz, anchor.forward_polygon_xz(part));
+        }
+    }
     assert_eq!(v1.schema_version, CITY_PLAN_V1_SCHEMA_VERSION);
     assert!(!v1.districts.is_empty());
     assert!(!v1.massings.is_empty());
@@ -272,7 +298,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         }
     }
     assert!(
-        total_openings > 0,
+        total_openings == local_plan.gates.len(),
         "walled capital must bind at least one wall gate_opening to gate node"
     );
 
@@ -304,6 +330,41 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     };
 
     let updated = apply_local_override(&local_plan, &override_doc).expect("apply local override");
+    let exported =
+        export_local_city_plan_to_v1(&updated, &v1.geo_anchor, "moved").expect("re-export gate");
+    check_network(&exported);
+    assert!(
+        exported
+            .networks
+            .road_edges
+            .iter()
+            .filter(|r| r.from_node_id == "n_gate_0" || r.to_node_id == "n_gate_0")
+            .count()
+            >= 2
+    );
+    // Move the same node from its road endpoint instead of the gate index.
+    let mut by_road = override_doc.clone();
+    by_road.gate_overrides.clear();
+    let ri = local_plan
+        .roads
+        .iter()
+        .position(|r| r.points[0] == local_plan.gates[0].position)
+        .expect("incident street");
+    by_road
+        .road_junction_overrides
+        .push(sekai::world::human::RoadJunctionOverrideEntryV1 {
+            road_index: ri,
+            endpoint: "start".to_owned(),
+            position_m: shifted_gate,
+            entry_label: None,
+        });
+    let same = apply_local_override(&local_plan, &by_road).expect("move via street");
+    assert_eq!(same.gates[0].position, updated.gates[0].position);
+    assert_eq!(same.wall_chains, updated.wall_chains);
+    assert_eq!(same.roads, updated.roads);
+    let mut invalid = override_doc.clone();
+    invalid.gate_overrides[0].position_m = [0.0, 0.0];
+    assert!(apply_local_override(&local_plan, &invalid).is_err());
     assert_eq!(updated.boundary.name_zh, "新青岚都");
     assert_eq!(updated.gates[0].name_zh, "靖远门");
     assert!((f64::from(updated.gates[0].position.x_m) - shifted_gate[0]).abs() < 1.0e-3);
@@ -313,4 +374,103 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         fp_before,
         "global world fingerprint must remain unchanged"
     );
+}
+
+// Check actual graph connectivity as well as node existence after every move.
+// Coincident gate and landing share the gate ID, with elevation from the deck.
+fn check_network(plan: &sekai::world::human::CityPlanV1) {
+    let graph = &plan.networks;
+    let mut links = HashMap::<&str, Vec<&str>>::new();
+    let nodes: HashMap<_, _> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+    for edge in &graph.road_edges {
+        let a = edge.from_node_id.as_str();
+        let b = edge.to_node_id.as_str();
+        assert_ne!(a, b);
+        assert_eq!(edge.control_points.first(), Some(&nodes[a].pos_xz));
+        assert_eq!(edge.control_points.last(), Some(&nodes[b].pos_xz));
+        links.entry(a).or_default().push(b);
+        links.entry(b).or_default().push(a);
+    }
+    let mut visited = std::collections::HashSet::new();
+    let mut todo = vec![graph.nodes[0].id.as_str()];
+    while let Some(p) = todo.pop() {
+        if visited.insert(p) {
+            todo.extend(&links[p]);
+        }
+    }
+    assert_eq!(visited.len(), graph.nodes.len());
+    for gate in graph.nodes.iter().filter(|n| n.kind == "gate") {
+        let assigned: Vec<_> = graph
+            .linear_chains
+            .iter()
+            .flat_map(|w| {
+                w.gate_openings
+                    .iter()
+                    .filter(|g| g.node_id == gate.id)
+                    .map(move |g| (w, g))
+            })
+            .collect();
+        assert_eq!(assigned.len(), 1, "exactly one wall owner");
+        let (w, g) = assigned[0];
+        assert!(
+            w.points[g.segment_index] == gate.pos_xz
+                || w.points[(g.segment_index + 1) % w.points.len()] == gate.pos_xz
+        );
+    }
+}
+
+// A small fixture embedded in the existing world test to avoid a second global
+// build. The dry T lies inside the bridge's approach, with its head at the gate.
+fn bridge_t_fixture(source: &sekai::world::human::LocalCityPlan, anchor: &CityPlanGeoAnchor) {
+    use sekai::world::human::{CityRoadKind, CityRoadPolyline};
+    let mut fixture = source.clone();
+    let original = &source.bridges[0].points;
+    let road = source
+        .roads
+        .iter()
+        .find(|r| r.points.windows(original.len()).any(|w| w == original))
+        .expect("bridge owner");
+    let gate = source
+        .gates
+        .iter()
+        .find(|g| g.position == road.points[0])
+        .expect("bridge entrance");
+    let tail = road
+        .points
+        .iter()
+        .position(|p| Some(p) == original.last())
+        .expect("far landing");
+    let path = road.points[..=tail].to_vec();
+    let tee = path[1];
+    let arm = CityPoint2::new(tee.x_m + road.width_m, tee.y_m);
+    fixture.gates = vec![gate.clone()];
+    fixture.bridges.truncate(1);
+    fixture.bridges[0].points = path.clone();
+    fixture.roads = vec![
+        CityRoadPolyline {
+            points: path.clone(),
+            ..road.clone()
+        },
+        CityRoadPolyline {
+            kind: CityRoadKind::SecondarySuburb,
+            points: vec![tee, arm],
+            width_m: road.width_m,
+            entry_label: None,
+        },
+    ];
+    let plan = export_local_city_plan_to_v1(&fixture, anchor, "tee").expect("split bridge");
+    check_network(&plan);
+    let edges = &plan.networks.road_edges;
+    assert_eq!(edges.len(), 3);
+    assert_eq!(edges.iter().filter(|e| e.kind == "bridge").count(), 2);
+    assert_eq!(
+        edges
+            .iter()
+            .map(|e| e.control_points.len() - 1)
+            .sum::<usize>(),
+        path.len()
+    );
+    assert_eq!(edges[0].from_node_id, "n_gate_0");
+    assert_eq!(edges[0].to_node_id, edges[1].from_node_id);
+    assert_eq!(edges[0].to_node_id, edges[2].from_node_id);
 }

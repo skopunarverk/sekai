@@ -217,6 +217,39 @@ fn spine(poly: &[CityPoint2], terrain: &TerrainView<'_>, min_len: f32) -> Option
     best
 }
 
+// Suburbs have no dense polygon interior. Use the longest occupied chord
+// whose successive samples remain within one broadside lot of another roof.
+fn occupied_spine(
+    poly: &[CityPoint2],
+    homes: &[CityPoint2],
+    terrain: &TerrainView<'_>,
+    min_len: f32,
+) -> Option<Vec<CityPoint2>> {
+    let mut best = None;
+    let mut length = min_len;
+    for (i, &a) in homes.iter().enumerate() {
+        for &b in &homes[..i] {
+            let d = a.distance_to(b);
+            if d <= length || !inside_segment(a, b, poly, terrain) {
+                continue;
+            }
+            let (p, q) = if a.x_m <= b.x_m { (a, b) } else { (b, a) };
+            let samples = (d / crate::world::human::COTTAGE_WIDTH_M.start()).ceil() as usize;
+            if !(0..=samples).all(|i| {
+                let at = p.lerp(q, i as f32 / samples as f32);
+                homes
+                    .iter()
+                    .any(|&h| at.distance_to(h) <= *crate::world::human::COTTAGE_WIDTH_M.end())
+            }) {
+                continue;
+            }
+            best = Some((0..=8).map(|j| p.lerp(q, j as f32 / 8.0)).collect());
+            length = d;
+        }
+    }
+    best
+}
+
 fn inside_segment(
     a: CityPoint2,
     b: CityPoint2,
@@ -283,11 +316,21 @@ pub(super) fn build_city_districts(
             terrain,
             &mut names,
         );
-        let Some(label_spine) = spine(
-            &poly,
-            terrain,
-            name_zh.chars().count() as f32 * CITY_PLAN_MIN_FRONTAGE_M,
-        ) else {
+        let min_len = name_zh.chars().count() as f32 * CITY_PLAN_MIN_FRONTAGE_M;
+        let houses: Vec<_> = if is_inner {
+            Vec::new()
+        } else {
+            buildings
+                .iter()
+                .filter(|b| b.zone == g.zone && point_in_polygon(b.center, &poly))
+                .map(|b| b.center)
+                .collect()
+        };
+        let Some(label_spine) = (if is_inner {
+            spine(&poly, terrain, min_len)
+        } else {
+            occupied_spine(&poly, &houses, terrain, min_len)
+        }) else {
             continue;
         };
         districts.push(CityDistrict {
@@ -298,10 +341,9 @@ pub(super) fn build_city_districts(
                 label_spine[label_spine.len() / 2]
             } else {
                 let mid = label_spine[label_spine.len() / 2];
-                buildings
+                houses
                     .iter()
-                    .filter(|b| b.zone == g.zone && point_in_polygon(b.center, &poly))
-                    .map(|b| b.center)
+                    .copied()
                     .min_by(|a, b| a.distance_to(mid).total_cmp(&b.distance_to(mid)))
                     .unwrap_or(mid)
             },

@@ -21,8 +21,9 @@ pub use cartography::{
     MAX_MAP_INSCRIPTIONS, MAX_OVERRIDE_NAME_CHARS,
 };
 pub(crate) use city_plan::{
-    point_in_polygon, BLOCK_DEPTH_RATIO, COTTAGE_DEPTH_M, COTTAGE_WIDTH_M, GRID_MAX_SLOPE_DEG,
-    MAIN_STREET_HALF_M, REGULAR_STREET_HALF_M,
+    corridor_intersects, point_in_polygon, segments_strictly_intersect, wall_conflict,
+    BLOCK_DEPTH_RATIO, CITY_PLAN_FRONTAGE_EPS_M, COTTAGE_DEPTH_M, COTTAGE_WIDTH_M,
+    GRID_MAX_SLOPE_DEG, MAIN_STREET_HALF_M, REGULAR_STREET_HALF_M, WALL_CLEARANCE_M,
 };
 pub use city_plan::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,

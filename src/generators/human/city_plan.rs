@@ -613,10 +613,10 @@ pub fn generate_local_city_plan(
 ) -> Result<LocalCityPlan, CityPlanValidationError> {
     let gw = CITY_PLAN_GRID_WIDTH;
     let gh = CITY_PLAN_GRID_HEIGHT;
-    let total = gw * gh;
     let world_w = boundary.window_width_m;
     let world_h = boundary.window_height_m;
     let cell_m = world_w / gw as f32;
+    let total = boundary.grid_len(gw, gh, cell_m)?;
 
     let mut rng = ChaCha8Rng::seed_from_u64(boundary.seed);
 
@@ -656,24 +656,31 @@ pub fn generate_local_city_plan(
         while wx < world_w - step * 0.7 {
             let idx = grid_index(wx, wy, gw, gh, cell_m);
             if surface[idx] == CitySurfaceKind::DryLand {
+                // The glyph represents the nearest physical street in its
+                // sample footprint. Outside it only the terrain reference remains.
+                let position = CityPoint2::new(wx, wy);
+                let mut nearest = step * 0.5;
+                let mut direction = None;
+                for road in &layout.roads {
+                    for w in road.points.windows(2) {
+                        let d = position.distance_to_segment(w[0], w[1]);
+                        if d < nearest {
+                            nearest = d;
+                            direction = Some((w[1].y_m - w[0].y_m).atan2(w[1].x_m - w[0].x_m));
+                        }
+                    }
+                }
                 tensor_samples.push(CityTensorSample {
-                    position: CityPoint2::new(wx, wy),
-                    angle_rad: sample_tensor_angle(
-                        wx,
-                        wy,
-                        layout.plaza_center,
-                        boundary.morphology,
-                        primary_axis,
-                        &grad_x,
-                        &grad_y,
-                        &slope_deg,
-                        &dist_water_m,
-                        &water_gx,
-                        &water_gy,
-                        gw,
-                        gh,
-                        cell_m,
-                    ),
+                    position,
+                    angle_rad: direction.unwrap_or_else(|| {
+                        terrain_reference(
+                            primary_axis,
+                            (grad_x[idx], grad_y[idx]),
+                            slope_deg[idx],
+                            (water_gx[idx], water_gy[idx]),
+                            dist_water_m[idx],
+                        )
+                    }),
                 });
             }
             wx += step;
@@ -1243,27 +1250,15 @@ fn compute_water_distance_field(
     (dist, wgx, wgy)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn sample_tensor_angle(
-    wx: f32,
-    wy: f32,
-    plaza: CityPoint2,
-    morphology: CityMorphology,
+// Chen et al. (2008) fourfold orientation on cells outside a nearby
+// street's footprint. Flat sites without a shoreline retain the macro axis.
+fn terrain_reference(
     primary_axis: f32,
-    grad_x: &[f32],
-    grad_y: &[f32],
-    slope_deg: &[f32],
-    dist_water_m: &[f32],
-    water_gx: &[f32],
-    water_gy: &[f32],
-    gw: usize,
-    gh: usize,
-    cell_m: f32,
+    (gx, gy): (f32, f32),
+    sl: f32,
+    (wgx, wgy): (f32, f32),
+    dw: f32,
 ) -> f32 {
-    let idx = grid_index(wx, wy, gw, gh, cell_m);
-    let sl = slope_deg[idx];
-    let gx = grad_x[idx];
-    let gy = grad_y[idx];
     let contour_ang = if gx.hypot(gy) > 1e-4 {
         gx.atan2(-gy)
     } else {
@@ -1271,9 +1266,6 @@ fn sample_tensor_angle(
     };
     let w_slope = smoothstep(2.5, 11.0, sl) * 2.4;
 
-    let dw = dist_water_m[idx];
-    let wgx = water_gx[idx];
-    let wgy = water_gy[idx];
     let shore_ang = if wgx.hypot(wgy) > 1e-4 {
         wgx.atan2(-wgy)
     } else {
@@ -1281,21 +1273,11 @@ fn sample_tensor_angle(
     };
     let w_shore = smoothstep(160.0, 20.0, dw) * 2.8;
 
-    let core_ang = match morphology {
-        CityMorphology::PlannedGrid
-        | CityMorphology::WaterfrontSpine
-        | CityMorphology::PassRibbon => primary_axis,
-        CityMorphology::OrganicMarket | CityMorphology::NomadicCamp => {
-            (wy - plaza.y_m).atan2(wx - plaza.x_m) + FRAC_PI_2
-        }
-    };
-    let w_core = 1.4_f32;
-    let sx = (4.0 * contour_ang).cos() * w_slope
-        + (4.0 * shore_ang).cos() * w_shore
-        + (4.0 * core_ang).cos() * w_core;
-    let sy = (4.0 * contour_ang).sin() * w_slope
-        + (4.0 * shore_ang).sin() * w_shore
-        + (4.0 * core_ang).sin() * w_core;
+    if w_shore + w_slope == 0.0 {
+        return primary_axis;
+    }
+    let sx = (4.0 * contour_ang).cos() * w_slope + (4.0 * shore_ang).cos() * w_shore;
+    let sy = (4.0 * contour_ang).sin() * w_slope + (4.0 * shore_ang).sin() * w_shore;
     sy.atan2(sx) * 0.25
 }
 
@@ -1466,7 +1448,75 @@ mod tests {
     }
 
     #[test]
-    fn morphologies_differentiate_planned_grid_pass_ribbon_and_nomadic_camp() {
+    fn nomadic_tents_clear_streets_and_market_without_stone_landmarks() {
+        let mut nomad = synthetic_boundary(
+            SettlementTier::Town,
+            Some(CultureArchetype::Nomadic),
+            false,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(nomad.morphology, CityMorphology::NomadicCamp);
+        nomad
+            .tags
+            .extend([CityFeatureTag::Citadel, CityFeatureTag::Temple]);
+        let nomad_plan = generate_local_city_plan(&nomad).expect("nomad");
+        assert!(nomad_plan.wall_chains.is_empty());
+        assert!(nomad_plan
+            .buildings
+            .iter()
+            .all(|b| b.zone == crate::world::human::CityBuildingZone::NomadTent));
+
+        assert!(!nomad_plan.buildings.is_empty());
+        assert!(nomad_plan
+            .landmarks
+            .iter()
+            .all(|l| l.kind == crate::world::human::CityLandmarkKind::Plaza && l.parts.is_empty()));
+        for tent in &nomad_plan.buildings {
+            assert!(nomad_plan
+                .roads
+                .iter()
+                .all(|r| !r.crosses_footprint(&tent.footprint)));
+            assert!(!crate::world::human::point_in_polygon(
+                tent.center,
+                &nomad_plan.landmarks[0].polygon
+            ));
+        }
+    }
+
+    #[test]
+    fn invalid_window_and_wet_landmark_are_rejected_before_picking() {
+        let boundary = synthetic_boundary(
+            SettlementTier::Town,
+            Some(CultureArchetype::Woodland),
+            false,
+            false,
+            None,
+            None,
+        );
+        let mut plan = generate_local_city_plan(&boundary).expect("dry site");
+        let original = plan.grid_width;
+        for n in [0, usize::MAX] {
+            plan.grid_width = n;
+            assert!(plan.pick(CityPoint2::new(0.0, 0.0)).is_none());
+            assert_eq!(plan.validate(), Err(CityPlanValidationError::InvalidWindow));
+        }
+        plan.grid_width = original;
+        assert!(plan.pick(CityPoint2::new(-1.0, 0.0)).is_none());
+        let p = plan.landmarks[0].parts[0][0];
+        let i = plan.grid_index_at(p.x_m, p.y_m);
+        plan.surface[i] = CitySurfaceKind::River;
+        assert!(matches!(
+            plan.validate(),
+            Err(CityPlanValidationError::LandmarkTerrainViolation { .. })
+        ));
+        plan.boundary.window_width_m = 0.0;
+        assert_eq!(plan.validate(), Err(CityPlanValidationError::InvalidWindow));
+    }
+
+    #[test]
+    fn morphologies_differentiate_planned_grid_and_pass_ribbon() {
         let imperial = synthetic_boundary(
             SettlementTier::Metropolis,
             Some(CultureArchetype::Agrarian),
@@ -1480,22 +1530,6 @@ mod tests {
         assert!(!imp_plan.wall_chains.is_empty() && imp_plan.wall_chains.len() <= 2);
         assert!(imp_plan.buildings.len() >= 200);
         assert!(!imp_plan.parks.is_empty());
-
-        let nomad = synthetic_boundary(
-            SettlementTier::Town,
-            Some(CultureArchetype::Nomadic),
-            false,
-            false,
-            None,
-            None,
-        );
-        assert_eq!(nomad.morphology, CityMorphology::NomadicCamp);
-        let nomad_plan = generate_local_city_plan(&nomad).expect("nomad");
-        assert!(nomad_plan.wall_chains.is_empty());
-        assert!(nomad_plan
-            .buildings
-            .iter()
-            .all(|b| b.zone == crate::world::human::CityBuildingZone::NomadTent));
 
         let pass = synthetic_boundary(
             SettlementTier::RegionalCenter,

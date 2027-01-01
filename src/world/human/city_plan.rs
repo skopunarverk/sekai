@@ -22,7 +22,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 11;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 12;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -204,6 +204,19 @@ impl CityBuildingZone {
         lo * depth..=hi * depth
     }
 
+    /// Legal count interval from the author frontage range (Vanegas §4).
+    /// A vacant interval is left as a court, never filled by widening a house.
+    pub(crate) fn frontage_count(self, length: f32) -> Option<usize> {
+        let range = self.frontage_range();
+        let (min, max) = (*range.start(), *range.end());
+        let least = (length / max).ceil() as usize;
+        let most = (length / min).floor() as usize;
+        if least == 0 || least > most {
+            return None;
+        }
+        Some(((length / ((min + max) * 0.5)).round() as usize).clamp(least, most))
+    }
+
     /// R15 strip depth (metres), midpoint of the requested functional depth bands.
     pub(crate) const fn strip_depth(self) -> f32 {
         match self {
@@ -247,6 +260,8 @@ pub enum CityRoadKind {
 /// R15 uses this same spatial unit for successive outward density observations.
 pub const CITY_PLAN_SUBURB_BAND_M: f32 = 4.0 * CityBuildingZone::Suburb.strip_depth();
 
+/// Tight parapet clearance inside stone curtain walls and citadel walls.
+pub(crate) const WALL_CLEARANCE_M: f32 = 2.35;
 /// R15 second pass, author-specified ratio of block span to normal row depth.
 /// Measured against the first-pass five-city corpus before changing subdivision.
 pub(crate) const BLOCK_DEPTH_RATIO: f32 = 2.85;
@@ -256,6 +271,8 @@ pub(crate) const COTTAGE_DEPTH_M: std::ops::RangeInclusive<f32> = 6.5..=10.5;
 
 /// R15 needle diagnostic for rectangular lots and compound wings.
 pub const CITY_PLAN_MAX_LOT_ASPECT: f32 = 5.5;
+/// Single-precision street projection allowance used only on the owning street.
+pub(crate) const CITY_PLAN_FRONTAGE_EPS_M: f32 = 0.001;
 /// R15 minimum continuous frontage in metres, specified for ordinary street lots.
 pub const CITY_PLAN_MIN_FRONTAGE_M: f32 = 3.0;
 
@@ -291,6 +308,59 @@ pub struct CityPoint2 {
 }
 
 impl CityPoint2 {
+    /// Returns the exact coordinate key for a shared junction.
+    pub(crate) fn key(self) -> (u32, u32) {
+        (self.x_m.to_bits(), self.y_m.to_bits())
+    }
+
+    /// Returns the affine point at fraction t on the line to b.
+    pub(crate) fn lerp(self, b: Self, t: f32) -> Self {
+        Self::new(
+            self.x_m + (b.x_m - self.x_m) * t,
+            self.y_m + (b.y_m - self.y_m) * t,
+        )
+    }
+    /// Amanatides and Woo (1987). Visits the open raster intervals between
+    /// endpoints, returning false at the first interval rejected by visit.
+    pub(crate) fn visit_cells(
+        self,
+        b: CityPoint2,
+        cell_m: f32,
+        mut visit: impl FnMut(CityPoint2) -> bool,
+    ) -> bool {
+        let a = self;
+        let step = |x: f32, y: f32| {
+            let dx = (y - x) / cell_m;
+            if dx == 0.0 {
+                return (f32::INFINITY, f32::INFINITY);
+            }
+            let u = x / cell_m;
+            let next = if dx > 0.0 {
+                u.floor() + 1.0
+            } else {
+                u.ceil() - 1.0
+            };
+            ((next - u) / dx, 1.0 / dx.abs())
+        };
+        let (mut tx, sx) = step(a.x_m, b.x_m);
+        let (mut ty, sy) = step(a.y_m, b.y_m);
+        let mut t = 0.0;
+        while t < 1.0 {
+            let end = tx.min(ty).min(1.0);
+            if end > t && !visit(a.lerp(b, (end + t) * 0.5)) {
+                return false;
+            }
+            if end == tx {
+                tx += sx;
+            }
+            if end == ty {
+                ty += sy;
+            }
+            t = end;
+        }
+        true
+    }
+
     fn finite(self) -> bool {
         self.x_m.is_finite() && self.y_m.is_finite()
     }
@@ -309,11 +379,16 @@ impl CityPoint2 {
             .sqrt()
     }
 
-    fn segment_distance_squared(self, a: Self, b: Self) -> f32 {
+    /// Fraction of the nearest point on a closed segment, zero for a point.
+    pub(crate) fn projection(self, a: Self, b: Self) -> f32 {
         let (dx, dy) = (b.x_m - a.x_m, b.y_m - a.y_m);
-        let t = (((self.x_m - a.x_m) * dx + (self.y_m - a.y_m) * dy)
+        (((self.x_m - a.x_m) * dx + (self.y_m - a.y_m) * dy)
             / (dx * dx + dy * dy).max(f32::MIN_POSITIVE))
-        .clamp(0.0, 1.0);
+        .clamp(0.0, 1.0)
+    }
+    fn segment_distance_squared(self, a: Self, b: Self) -> f32 {
+        let t = self.projection(a, b);
+        let (dx, dy) = (b.x_m - a.x_m, b.y_m - a.y_m);
         let x = self.x_m - (a.x_m + t * dx);
         let y = self.y_m - (a.y_m + t * dy);
         x * x + y * y
@@ -497,6 +572,27 @@ pub struct CityBoundaryConditions {
 }
 
 impl CityBoundaryConditions {
+    /// Checks raster dimensions, cell pitch and local window before any indexing.
+    /// Returns the element count or an invalid-window error on overflow or empty input.
+    pub(crate) fn grid_len(
+        &self,
+        width: usize,
+        height: usize,
+        pitch: f32,
+    ) -> Result<usize, CityPlanValidationError> {
+        if width == 0
+            || height == 0
+            || [pitch, self.window_width_m, self.window_height_m]
+                .iter()
+                .any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return Err(CityPlanValidationError::InvalidWindow);
+        }
+        width
+            .checked_mul(height)
+            .ok_or(CityPlanValidationError::InvalidWindow)
+    }
+
     /// Returns the window dimensions `(width_m, height_m)` corresponding to a [`SettlementTier`].
     pub const fn window_dimensions_for_tier(tier: SettlementTier) -> (f32, f32) {
         let width_m = match tier {
@@ -528,6 +624,19 @@ pub struct CityRoadPolyline {
 }
 
 impl CityRoadPolyline {
+    /// Tests a closed polygon against the full reserved corridor of this road.
+    pub fn crosses_footprint(&self, poly: &[CityPoint2]) -> bool {
+        self.points
+            .windows(2)
+            .any(|w| corridor_intersects(poly, w[0], w[1], self.width_m * 0.5))
+    }
+
+    /// Checks that the full facade from a to b still meets this street's edge.
+    pub fn serves_frontage(&self, a: CityPoint2, b: CityPoint2) -> bool {
+        [a, a.lerp(b, 0.5), b].into_iter().all(|p| {
+            (p.distance_to_path(&self.points) - self.width_m * 0.5).abs() < CITY_PLAN_FRONTAGE_EPS_M
+        })
+    }
     /// Returns whether the closed corridor, including round end caps, contains point p.
     pub fn contains(&self, p: CityPoint2) -> bool {
         self.points
@@ -536,11 +645,91 @@ impl CityRoadPolyline {
     }
 }
 
+/// True for a proper crossing, excluding endpoint touches.
+pub(crate) fn segments_strictly_intersect(
+    a: CityPoint2,
+    b: CityPoint2,
+    c: CityPoint2,
+    d: CityPoint2,
+) -> bool {
+    let cross = |p: CityPoint2, q: CityPoint2, r: CityPoint2| -> f32 {
+        (q.x_m - p.x_m) * (r.y_m - p.y_m) - (q.y_m - p.y_m) * (r.x_m - p.x_m)
+    };
+    let d1 = cross(a, b, c);
+    let d2 = cross(a, b, d);
+    let d3 = cross(c, d, a);
+    let d4 = cross(c, d, b);
+    ((d1 > 1e-3 && d2 < -1e-3) || (d1 < -1e-3 && d2 > 1e-3))
+        && ((d3 > 1e-3 && d4 < -1e-3) || (d3 < -1e-3 && d4 > 1e-3))
+}
+
+/// A single shared endpoint is legal. Proper crossings and a positive overlap
+/// of the road and wall axes are not, even if either chain is subdivided.
+pub(crate) fn wall_conflict(a: CityPoint2, b: CityPoint2, u: CityPoint2, v: CityPoint2) -> bool {
+    if a.x_m.max(b.x_m) < u.x_m.min(v.x_m)
+        || a.x_m.min(b.x_m) > u.x_m.max(v.x_m)
+        || a.y_m.max(b.y_m) < u.y_m.min(v.y_m)
+        || a.y_m.min(b.y_m) > u.y_m.max(v.y_m)
+    {
+        return false;
+    }
+    if segments_strictly_intersect(a, b, u, v) {
+        return true;
+    }
+    let (dx, dy) = (b.x_m - a.x_m, b.y_m - a.y_m);
+    let on_line = |p: CityPoint2| {
+        ((p.x_m - a.x_m) * dy - (p.y_m - a.y_m) * dx).abs()
+            <= CITY_PLAN_FRONTAGE_EPS_M * a.distance_to(b)
+    };
+    if !on_line(u) || !on_line(v) {
+        return false;
+    }
+    let (i, j) = (u.projection(a, b), v.projection(a, b));
+    (i - j).abs() * a.distance_to(b) > CITY_PLAN_FRONTAGE_EPS_M
+}
+
+/// Exact minimum-distance test including crossings whose endpoints are outside.
+pub(crate) fn corridor_intersects(
+    poly: &[CityPoint2],
+    a: CityPoint2,
+    b: CityPoint2,
+    radius: f32,
+) -> bool {
+    poly.iter()
+        .zip(poly.iter().cycle().skip(1))
+        .any(|(&p, &q)| {
+            segments_strictly_intersect(a, b, p, q)
+                || p.distance_to_segment(a, b) < radius
+                || a.distance_to_segment(p, q) < radius
+                || b.distance_to_segment(p, q) < radius
+        })
+        || point_in_polygon(a, poly)
+}
+
 /// Stone arched bridge segment where an arterial road crosses a river channel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityBridgeSegment {
     /// Bridge deck centerline vertices spanning bank-to-bank.
     pub points: Vec<CityPoint2>,
+}
+
+impl CityBridgeSegment {
+    /// Locates the owner and half-open range of covered segment indices.
+    pub(crate) fn span(
+        &self,
+        roads: &[CityRoadPolyline],
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        let n = self.points.len();
+        if n < 2 {
+            return None;
+        }
+        roads.iter().enumerate().find_map(|(i, r)| {
+            r.points
+                .windows(n)
+                .position(|w| w == self.points)
+                .map(|start| (i, start..start + n - 1))
+        })
+    }
 }
 
 /// Continuous Marching-Squares defensive wall or waterfront quay chain.
@@ -588,6 +777,8 @@ pub struct CityBuildingFootprint {
 /// Major civic, military, or religious landmark occupying a dedicated ward polygon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityLandmark {
+    /// True when the assigned site belongs to the urban core.
+    pub is_inner: bool,
     /// Functional landmark type.
     pub kind: CityLandmarkKind,
     /// Deterministic localized Chinese landmark name (e.g. `王城内堡`, `海潮圣殿`, `港市广场`).
@@ -599,7 +790,7 @@ pub struct CityLandmark {
     pub parts: Vec<Vec<CityPoint2>>,
     /// Landmark centroid in local window metres.
     pub center: CityPoint2,
-    /// Local orientation angle in radians.
+    /// Local orientation in radians. Civic sites store their outward frontage normal.
     pub angle_rad: f32,
     /// Effective half-extent in metres.
     pub radius_m: f32,
@@ -632,7 +823,7 @@ pub struct CityDistrict {
 pub struct CityParkPatch {
     /// Natural canopy cluster instead of a formal garden.
     pub is_woodland: bool,
-    /// Inset green garden bed polygons in local window metres.
+    /// Formal garden beds or enclosed canopy pockets in local window metres.
     pub beds: Vec<Vec<CityPoint2>>,
     /// Deterministic leafy tree canopies `(center, radius_m)` placed inside the garden beds.
     pub trees: Vec<(CityPoint2, f32)>,
@@ -695,6 +886,15 @@ pub struct CityPointReading {
 /// Validation failures for [`LocalCityPlan`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CityPlanValidationError {
+    /// Empty, overflowing or non-positive local window.
+    #[error("invalid local window or grid dimensions")]
+    InvalidWindow,
+    /// A physical landmark wing violates the same terrain rule as housing.
+    #[error("landmark {index} is not on buildable terrain")]
+    LandmarkTerrainViolation { index: usize },
+    /// A street follows or cuts through a physical wall.
+    #[error("street crosses masonry outside a wall opening")]
+    WallConflict,
     /// One of the terrain scalar grids does not match `grid_width * grid_height`.
     #[error("city-plan grid array length mismatch: expected {expected}, found {actual}")]
     GridLengthMismatch { expected: usize, actual: usize },
@@ -738,7 +938,7 @@ pub struct LocalCityPlan {
     pub urban_dist_m: Vec<f32>,
     /// Wall cutoff radius in metres used to extract fortified perimeters.
     pub wall_radius_m: f32,
-    /// Major A* arterials, citadel approach, and tensor-field secondary streets.
+    /// Major approaches, civic axes, shared inner streets and local lanes.
     pub roads: Vec<CityRoadPolyline>,
     /// Stone arched bridges where arterials cross rivers.
     pub bridges: Vec<CityBridgeSegment>,
@@ -762,7 +962,7 @@ pub struct LocalCityPlan {
     pub river_centerline: Vec<CityPoint2>,
     /// Open-water anchor for placing the M5 sea/ocean name inside the viewport, if present.
     pub coast_label_anchor: Option<CityPoint2>,
-    /// Subsampled Chen (2008) tensor guidance orientations for optional overlay inspection.
+    /// Nearest street bearings with terrain guidance outside the sample radius.
     pub tensor_samples: Vec<CityTensorSample>,
 }
 
@@ -774,6 +974,26 @@ impl LocalCityPlan {
         let gy = ((y_m / self.cell_size_m).floor() as isize)
             .clamp(0, self.grid_height.saturating_sub(1) as isize) as usize;
         gy * self.grid_width + gx
+    }
+
+    /// Picks inside the published window only. Margins and empty or incomplete
+    /// terrain buffers yield no reading rather than a clamped edge measurement.
+    pub fn pick(&self, p: CityPoint2) -> Option<CityPointReading> {
+        let n = self
+            .boundary
+            .grid_len(self.grid_width, self.grid_height, self.cell_size_m)
+            .ok()?;
+        ((0.0..=self.boundary.window_width_m).contains(&p.x_m)
+            && (0.0..=self.boundary.window_height_m).contains(&p.y_m)
+            && [
+                self.surface.len(),
+                self.slope_deg.len(),
+                self.elevation_m.len(),
+                self.urban_dist_m.len(),
+            ]
+            .iter()
+            .all(|&len| len == n))
+        .then(|| self.sample_point(p.x_m, p.y_m))
     }
 
     /// Returns the same-source point inspection reading at `(x_m, y_m)` for the interactive HUD.
@@ -813,7 +1033,14 @@ impl LocalCityPlan {
             None
         };
 
-        let (zone_label_zh, place_name_zh) = if surface.is_water() {
+        let bridge = self.bridges.iter().any(|deck| {
+            deck.span(&self.roads).is_some_and(|(i, _)| {
+                pt.distance_to_path(&deck.points) <= self.roads[i].width_m * 0.5
+            })
+        });
+        let (zone_label_zh, place_name_zh) = if bridge {
+            ("石桥", None)
+        } else if surface.is_water() {
             let water_name = match surface {
                 CitySurfaceKind::River => {
                     self.boundary.river.as_ref().and_then(|r| r.name_zh.clone())
@@ -917,7 +1144,9 @@ impl LocalCityPlan {
     /// non-finite, or any building footprint falls on water or exceeds
     /// [`CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG`].
     pub fn validate(&self) -> Result<(), CityPlanValidationError> {
-        let expected = self.grid_width * self.grid_height;
+        let expected =
+            self.boundary
+                .grid_len(self.grid_width, self.grid_height, self.cell_size_m)?;
         for actual in [
             self.elevation_m.len(),
             self.slope_deg.len(),
@@ -931,17 +1160,31 @@ impl LocalCityPlan {
                 return Err(CityPlanValidationError::GridLengthMismatch { expected, actual });
             }
         }
-        if !self.cell_size_m.is_finite() || self.cell_size_m <= 0.0 {
-            return Err(CityPlanValidationError::NonFiniteValue {
-                context: "cell_size_m",
-            });
-        }
         if self.elevation_m.iter().any(|v| !v.is_finite())
             || self.slope_deg.iter().any(|v| !v.is_finite())
         {
             return Err(CityPlanValidationError::NonFiniteValue {
                 context: "elevation_m or slope_deg",
             });
+        }
+        let buildable = |p: &CityPoint2| {
+            let i = self.grid_index_at(p.x_m, p.y_m);
+            (0.0..=self.boundary.window_width_m).contains(&p.x_m)
+                && (0.0..=self.boundary.window_height_m).contains(&p.y_m)
+                && !self.surface[i].is_water()
+                && self.slope_deg[i] <= CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
+        };
+        for (index, lm) in self.landmarks.iter().enumerate() {
+            for part in &lm.parts {
+                let n = part.len() as f32;
+                let center = CityPoint2::new(
+                    part.iter().map(|p| p.x_m).sum::<f32>() / n,
+                    part.iter().map(|p| p.y_m).sum::<f32>() / n,
+                );
+                if part.len() < 3 || !buildable(&center) || !part.iter().all(buildable) {
+                    return Err(CityPlanValidationError::LandmarkTerrainViolation { index });
+                }
+            }
         }
         for (index, b) in self.buildings.iter().enumerate() {
             if b.footprint.len() < 3
@@ -972,10 +1215,7 @@ impl LocalCityPlan {
                 _ => return Err(CityPlanValidationError::InvalidFrontage { index }),
             }
             for p in std::iter::once(&b.center).chain(&b.footprint) {
-                let i = self.grid_index_at(p.x_m, p.y_m);
-                if self.surface[i].is_water()
-                    || self.slope_deg[i] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
-                {
+                if !buildable(p) {
                     return Err(CityPlanValidationError::BuildingTerrainViolation {
                         index,
                         reason: "building on water or excessive slope",
@@ -1000,6 +1240,19 @@ impl LocalCityPlan {
             return Err(CityPlanValidationError::NonFiniteValue {
                 context: "street, bridge or landmark",
             });
+        }
+        if self
+            .wall_chains
+            .iter()
+            .flat_map(|wall| wall.points.windows(2))
+            .any(|w| {
+                self.roads
+                    .iter()
+                    .flat_map(|r| r.points.windows(2))
+                    .any(|r| wall_conflict(r[0], r[1], w[0], w[1]))
+            })
+        {
+            return Err(CityPlanValidationError::WallConflict);
         }
         for d in &self.districts {
             if !(5..=9).contains(&d.label_spine.len())

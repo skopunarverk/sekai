@@ -25,6 +25,7 @@ use crate::world::human::{
 use districts::build_city_districts;
 use streets::{dry_segment, ray_to_window_border, route_and_smooth_streets};
 
+use crate::world::human::{segments_strictly_intersect, WALL_CLEARANCE_M};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -52,8 +53,6 @@ const DIRS_8: [(isize, isize, f32); 8] = [
     (1, 1, std::f32::consts::SQRT_2),
 ];
 
-/// Tight parapet clearance inside stone curtain walls and citadel walls.
-const WALL_CLEARANCE_M: f32 = 2.35;
 /// Waterfront stone quay promenade clearance.
 const QUAY_CLEARANCE_M: f32 = 3.4;
 /// Watabou `Model.optimizeJunctions` minimum ward-edge threshold in metres.
@@ -125,7 +124,6 @@ impl<'a> TerrainView<'a> {
 
 /// Complete urban geometry output assembled by the Watabou topological layout engine.
 pub(super) struct GeneratedUrbanLayout {
-    pub(super) plaza_center: CityPoint2,
     pub(super) inner_radius: f32,
     pub(super) urban_dist_m: Vec<f32>,
     pub(super) roads: Vec<CityRoadPolyline>,
@@ -428,7 +426,8 @@ pub(super) fn build_watabou_city_layout(
 
     // 6. Extract single continuous curtain wall + IN-PLACE shared-vertex wall smoothing
     //    + real-road-aligned Gates + Watabou outer-ward gate splitting!
-    let is_walled = boundary.has_tag(CityFeatureTag::Walled);
+    let is_walled = boundary.has_tag(CityFeatureTag::Walled)
+        && boundary.morphology != CityMorphology::NomadicCamp;
     let (wall_loops, core_perimeter_edges, gate_candidates, citadel_wall_loop) =
         extract_and_smooth_walls_and_gates(
             &mut complex,
@@ -535,21 +534,31 @@ pub(super) fn build_watabou_city_layout(
         terrain,
     );
     let buildings = if boundary.morphology == CityMorphology::NomadicCamp {
-        parcels::place_tents(&complex, plaza_center, terrain, rng)
+        for lm in &mut landmarks {
+            lm.parts.clear();
+        }
+        parcels::place_tents(&complex, &roads, &landmarks, terrain, rng)
     } else {
-        let blocks = blocks::build_blocks(&complex, &clusters, boundary, &mut roads, terrain);
+        let blocks = blocks::build_blocks(
+            &complex,
+            &clusters,
+            (boundary.morphology, &fortified_wall_edges),
+            &mut roads,
+            terrain,
+        );
         let branches = parcels::branch_roads(&roads, &bridgehead_pts, &complex, terrain);
         let first_branch = roads.len();
-        outer_road_polylines.extend(branches.iter().map(|r| r.points.clone()));
+
         roads.extend(branches);
-        let before = roads.len();
+
         let fringe_uses = if is_walled {
             Vec::new()
         } else {
             parcels::extend_open_wards(&mut roads, &blocks, terrain, rng)
         };
-        outer_road_polylines.extend(roads[before..].iter().map(|r| r.points.clone()));
-        let mut houses = parcels::build_rows(
+
+        site_landmark_wings(&mut landmarks, &roads, terrain);
+        let (mut houses, occupation) = parcels::build_rows(
             &blocks,
             parcels::Streets {
                 roads: &roads,
@@ -560,6 +569,12 @@ pub(super) fn build_watabou_city_layout(
             },
             terrain,
             rng,
+        );
+        parcels::trim_leaves(
+            &mut roads,
+            occupation,
+            first_branch,
+            &mut outer_road_polylines,
         );
         parcels::place_civic_nodes(
             boundary,
@@ -594,7 +609,7 @@ pub(super) fn build_watabou_city_layout(
     );
     parks.extend(woodlands);
 
-    let districts = build_city_districts(
+    let mut districts = build_city_districts(
         clusters,
         &complex,
         boundary,
@@ -606,8 +621,24 @@ pub(super) fn build_watabou_city_layout(
         terrain,
     );
 
+    // A promoted civic building owns its own hover name. Keep the ward's
+    // interactive anchor on a different section of the same interior spine.
+    for d in &mut districts {
+        let clear = |p: CityPoint2| !landmarks.iter().any(|lm| point_in_polygon(p, &lm.polygon));
+        if !clear(d.anchor) {
+            if let Some(p) = d
+                .label_spine
+                .iter()
+                .copied()
+                .filter(|&p| clear(p))
+                .min_by(|a, b| a.distance_to(d.anchor).total_cmp(&b.distance_to(d.anchor)))
+            {
+                d.anchor = p;
+            }
+        }
+    }
+
     GeneratedUrbanLayout {
-        plaza_center,
         inner_radius,
         urban_dist_m,
         roads,
@@ -1170,27 +1201,31 @@ fn grow_connected_inner_city(
 
     // Select Citadel (`Castle`) if tagged: highest-elevation compact perimeter inner ward
     // (or bordering outer high-ground ward), just like Watabou `Model.hx` L129-135!
-    let citadel_ward = if boundary.has_tag(CityFeatureTag::Citadel) && selected.len() >= 6 {
-        let candidate = selected
-            .iter()
-            .copied()
-            .filter(|&wid| {
-                wid != plaza_ward
-                    && !rescued_water_wards.contains(&wid)
-                    && complex.wards[wid].compactness >= 0.56
-                    && complex.wards[wid].neighbors.iter().any(|nb| {
-                        !selected.contains(nb) && complex.wards[*nb].terrain != WardTerrain::Water
-                    })
-            })
-            .max_by(|&a, &b| {
-                let sa = complex.wards[a].mean_elev
-                    + complex.wards[a].centroid.distance_to(plaza_c) * 0.08
-                    + complex.wards[a].compactness * 14.0;
-                let sb = complex.wards[b].mean_elev
-                    + complex.wards[b].centroid.distance_to(plaza_c) * 0.08
-                    + complex.wards[b].compactness * 14.0;
-                sa.total_cmp(&sb)
-            });
+    let citadel_ward = if boundary.morphology != CityMorphology::NomadicCamp
+        && boundary.has_tag(CityFeatureTag::Citadel)
+        && selected.len() >= 6
+    {
+        let candidate = best_citadel_site(
+            selected
+                .iter()
+                .copied()
+                .filter(|&wid| {
+                    wid != plaza_ward
+                        && !rescued_water_wards.contains(&wid)
+                        && complex.wards[wid].compactness >= 0.56
+                        && complex.wards[wid].neighbors.iter().any(|nb| {
+                            !selected.contains(nb)
+                                && complex.wards[*nb].terrain != WardTerrain::Water
+                        })
+                })
+                .map(|wid| {
+                    let w = &complex.wards[wid];
+                    (
+                        wid,
+                        w.mean_elev + w.centroid.distance_to(plaza_c) * 0.08 + w.compactness * 14.0,
+                    )
+                }),
+        );
         if let Some(cw) = candidate {
             complex.wards[cw].archetype = WardArchetype::Castle;
         }
@@ -1207,6 +1242,13 @@ fn grow_connected_inner_city(
     }
     let inner_radius = (max_r * 0.88).clamp(130.0, terrain.world_h * 0.44);
     (plaza_ward, citadel_ward, inner_radius, same_bank)
+}
+
+// Never use randomized hash iteration order to decide equal sites.
+fn best_citadel_site(candidates: impl Iterator<Item = (usize, f32)>) -> Option<usize> {
+    candidates
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|p| p.0)
 }
 
 /// 4-connected dry-land flood fill from `plaza_center`, separating the city's bank from
@@ -1923,6 +1965,19 @@ fn extract_and_smooth_walls_and_gates(
         let prev_id = main_loop[(i + n_main - 1) % n_main];
         let vid = main_loop[i];
         let next_id = main_loop[(i + 1) % n_main];
+        // A subdivided curtain vertex with no inward edge cannot serve as an entry.
+        if is_walled
+            && !complex.vertex_edges[vid].iter().any(|&ei| {
+                let e = complex.edges[ei];
+                !wall_edge_keys.contains(&edge_key(e.u, e.v))
+                    && [e.ward_a, e.ward_b]
+                        .iter()
+                        .flatten()
+                        .any(|&i| complex.wards[i].archetype.is_inner())
+            })
+        {
+            continue;
+        }
         if citadel_verts.contains(&vid)
             || is_waterfront_wall_vertex(complex, prev_id, vid, next_id, terrain)
         {
@@ -2843,6 +2898,7 @@ fn build_watabou_landmarks(
         };
         let parts = vec![monument];
         landmarks.push(CityLandmark {
+            is_inner: true,
             kind: CityLandmarkKind::Plaza,
             name_zh: plaza_name.to_owned(),
             polygon: plaza_block,
@@ -2909,6 +2965,7 @@ fn build_watabou_landmarks(
             };
             let (yard_area, center) = polygon_area_and_centroid(&yard);
             landmarks.push(CityLandmark {
+                is_inner: true,
                 kind: CityLandmarkKind::Citadel,
                 name_zh: citadel_name.to_owned(),
                 polygon: yard,
@@ -2950,6 +3007,7 @@ fn build_watabou_landmarks(
                 Some(CultureArchetype::Agrarian) | None => "大圣殿",
             };
             landmarks.push(CityLandmark {
+                is_inner: true,
                 kind: CityLandmarkKind::Temple,
                 name_zh: temple_name.to_owned(),
                 polygon: block,
@@ -2962,6 +3020,70 @@ fn build_watabou_landmarks(
     }
 
     landmarks
+}
+
+// Keep the public paving node fixed and fit the physical wings separately,
+// preserving their relative arrangement, like a rigid site plan on a setback lot.
+fn site_landmark_wings(
+    landmarks: &mut [CityLandmark],
+    roads: &[CityRoadPolyline],
+    terrain: &TerrainView<'_>,
+) {
+    for lm in landmarks {
+        let outlines: Vec<_> = lm.parts.iter().flatten().copied().collect();
+        let origin = compute_min_area_obb(&outlines).center;
+        let mut candidates = vec![origin, lm.center];
+        for (&a, &b) in lm.polygon.iter().zip(lm.polygon.iter().cycle().skip(1)) {
+            candidates.push(lm.center.lerp(a, 0.5));
+            candidates.push(lm.center.lerp(a.lerp(b, 0.5), 0.5));
+        }
+        let mut scale = 1.0;
+        let extent = outlines
+            .iter()
+            .map(|&p| p.distance_to(origin))
+            .fold(0.0, f32::max);
+        let mut accepted = None;
+        while extent * scale >= CITY_PLAN_MIN_FRONTAGE_M * 0.5 {
+            for &center in &candidates {
+                let parts: Vec<Vec<_>> = lm
+                    .parts
+                    .iter()
+                    .map(|wing| {
+                        wing.iter()
+                            .map(|p| {
+                                CityPoint2::new(
+                                    center.x_m + (p.x_m - origin.x_m) * scale,
+                                    center.y_m + (p.y_m - origin.y_m) * scale,
+                                )
+                            })
+                            .collect()
+                    })
+                    .collect();
+                if parts.iter().all(|wing| {
+                    let (_, mid) = polygon_area_and_centroid(wing);
+                    let dry = |p| terrain.is_dry_buildable(p, 0.0);
+                    dry(mid)
+                        && wing
+                            .iter()
+                            .zip(wing.iter().cycle().skip(1))
+                            .all(|(&a, &b)| {
+                                point_in_polygon(a, &lm.polygon)
+                                    && dry(a)
+                                    && a.visit_cells(b, terrain.cell_m, dry)
+                            })
+                        && !roads.iter().any(|road| road.crosses_footprint(wing))
+                }) {
+                    accepted = Some(parts);
+                    break;
+                }
+            }
+            if accepted.is_some() {
+                break;
+            }
+            scale *= 0.5;
+        }
+        lm.parts = accepted.unwrap_or_default();
+    }
 }
 
 fn build_watabou_parks(
@@ -3690,7 +3812,7 @@ fn build_hillside_and_cliff_woodlands(
     if !inner_cliff_trees.is_empty() {
         out.push(CityParkPatch {
             is_woodland: true,
-            beds: Vec::new(),
+            beds: woodland_pockets(&inner_cliff_trees),
             trees: inner_cliff_trees,
         });
     }
@@ -3721,9 +3843,11 @@ fn build_hillside_and_cliff_woodlands(
                 continue;
             }
             let r = rng.random_range(7.2..12.8);
-            if grove
-                .iter()
-                .all(|(p, or)| p.distance_to(cand) >= (r + *or) * 0.42)
+            // Parent and child crowns overlap by at least the original 40% design budget.
+            if parent.distance_to(cand) <= (pr + r) * 0.60
+                && grove
+                    .iter()
+                    .all(|(p, or)| p.distance_to(cand) >= (r + *or) * 0.42)
                 && is_valid_rural_tree(cand)
             {
                 grove.push((cand, r));
@@ -3732,12 +3856,69 @@ fn build_hillside_and_cliff_woodlands(
         if grove.len() >= 5 {
             out.push(CityParkPatch {
                 is_woodland: true,
-                beds: Vec::new(),
+                beds: woodland_pockets(&grove),
                 trees: grove,
             });
         }
     }
     out
+}
+
+// Overlapping discs form a graph whose center-to-center segments lie in the
+// canopy union. Each non-tree edge closes a fundamental cycle (Paton, 1969).
+// Store the bounded pockets once so picking and all renderers share the fill.
+fn woodland_pockets(trees: &[(CityPoint2, f32)]) -> Vec<Vec<CityPoint2>> {
+    let mut links = vec![Vec::new(); trees.len()];
+    let mut pockets = Vec::new();
+    let mut parent = vec![None; trees.len()];
+    let mut queue = VecDeque::new();
+    for (i, &(p, r)) in trees.iter().enumerate() {
+        for (j, &(q, s)) in trees[..i].iter().enumerate() {
+            if p.distance_to(q) <= r + s {
+                links[i].push(j);
+            }
+        }
+        parent.fill(None);
+        for &root in &links[i] {
+            if parent[root].is_some() {
+                continue;
+            }
+            queue.push_back(root);
+            parent[root] = Some(root);
+            while let Some(j) = queue.pop_front() {
+                for &k in &links[j] {
+                    if parent[k].is_none() {
+                        parent[k] = Some(j);
+                        queue.push_back(k);
+                    }
+                }
+            }
+        }
+        for edge in 0..links[i].len() {
+            let j = links[i][edge];
+            links[j].push(i);
+            let mut path = vec![p, trees[j].0];
+            let mut cursor = j;
+            while let Some(k) = parent[cursor] {
+                if k == cursor {
+                    break;
+                }
+                path.push(trees[k].0);
+                cursor = k;
+            }
+            if path.len() < 3 || polygon_self_intersects(&path) {
+                continue;
+            }
+            let (_, center) = polygon_area_and_centroid(&path);
+            if trees
+                .iter()
+                .any(|&(q, radius)| center.distance_to(q) <= 2.0 * radius)
+            {
+                pockets.push(path);
+            }
+        }
+    }
+    pockets
 }
 
 fn rasterize_ward_urban_distance(
@@ -3989,18 +4170,6 @@ fn polygon_self_intersects(poly: &[CityPoint2]) -> bool {
         }
     }
     false
-}
-
-fn segments_strictly_intersect(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: CityPoint2) -> bool {
-    let cross = |p: CityPoint2, q: CityPoint2, r: CityPoint2| -> f32 {
-        (q.x_m - p.x_m) * (r.y_m - p.y_m) - (q.y_m - p.y_m) * (r.x_m - p.x_m)
-    };
-    let d1 = cross(a, b, c);
-    let d2 = cross(a, b, d);
-    let d3 = cross(c, d, a);
-    let d4 = cross(c, d, b);
-    ((d1 > 1e-3 && d2 < -1e-3) || (d1 < -1e-3 && d2 > 1e-3))
-        && ((d3 > 1e-3 && d4 < -1e-3) || (d3 < -1e-3 && d4 > 1e-3))
 }
 
 fn poly_bounds(poly: &[CityPoint2]) -> (f32, f32, f32, f32) {
@@ -4732,5 +4901,29 @@ fn compass_4_zh(angle_rad: f32) -> &'static str {
         "西"
     } else {
         "北"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_keep_scores_are_independent_of_candidate_order() {
+        let sites = [(8, 12.0), (3, 12.0), (1, 11.0)];
+        assert_eq!(best_citadel_site(sites.into_iter()), Some(3));
+        assert_eq!(best_citadel_site(sites.into_iter().rev()), Some(3));
+    }
+
+    #[test]
+    fn woodland_closes_a_four_crown_pinhole_but_leaves_an_open_arc() {
+        // No three circles intersect pairwise, so a triangle-only fill misses this hole.
+        let trees = [(0.0, 0.0), (18.0, 0.0), (18.0, 18.0), (0.0, 18.0)]
+            .map(|(x, y)| (CityPoint2::new(x, y), 10.0));
+        let gap = CityPoint2::new(9.0, 9.0);
+        assert!(woodland_pockets(&trees)
+            .iter()
+            .any(|p| point_in_polygon(gap, p)));
+        assert!(woodland_pockets(&trees[..3]).is_empty());
     }
 }

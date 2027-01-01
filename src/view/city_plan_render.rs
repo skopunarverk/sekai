@@ -157,6 +157,9 @@ impl Relief {
     /// Extracts the city terrain contours and the full wet mask, including frame edges.
     pub(crate) fn build(plan: &LocalCityPlan) -> Self {
         let (w, h) = (plan.grid_width, plan.grid_height);
+        if w == 0 || h == 0 || w.checked_mul(h) != Some(plan.surface.len()) {
+            return Self::default();
+        }
         let mut out = Self::default();
         let mut lo = f32::INFINITY;
         let mut hi = f32::NEG_INFINITY;
@@ -576,36 +579,33 @@ fn paint_ground(
 
 fn paint_streets(canvas: &mut impl Canvas, plan: &LocalCityPlan, map: Map) {
     canvas.layer("roads-bridges");
-    for r in &plan.roads {
-        let width = r.width_m * map.scale;
-        let pen = if matches!(
+    // Match continuations by their actual reserved width. Primary inner links
+    // and approach roads share a light core, even at mixed-class junctions.
+    let main = |r: &crate::world::human::CityRoadPolyline| {
+        matches!(
             r.kind,
             CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach
-        ) {
-            (width, PAL.road_major_casing)
+        ) || r.width_m >= 2.0 * crate::world::human::MAIN_STREET_HALF_M
+    };
+    for r in plan.roads.iter().filter(|r| main(r)) {
+        canvas.line(
+            &map.path(&r.points),
+            (r.width_m * map.scale, PAL.road_major_casing),
+        );
+    }
+    for r in &plan.roads {
+        let pen = if main(r) {
+            (r.width_m * map.scale * 0.75, opaque(PAL.road_major_core))
         } else {
-            (width, PAL.road_inner_tint)
+            (r.width_m * map.scale, PAL.road_inner_tint)
         };
         canvas.line(&map.path(&r.points), pen);
     }
-    // Casing pass covers all junctions before a single road receives its light core.
-    for r in &plan.roads {
-        if matches!(
-            r.kind,
-            CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach
-        ) {
-            canvas.line(
-                &map.path(&r.points),
-                (r.width_m * map.scale * 0.75, opaque(PAL.road_major_core)),
-            );
-        }
-    }
     for b in &plan.bridges {
-        let width = plan
-            .roads
-            .iter()
-            .find(|r| r.points.contains(&b.points[0]))
-            .map_or(0.0, |r| r.width_m * map.scale);
+        let Some((i, _)) = b.span(&plan.roads) else {
+            continue;
+        };
+        let width = plan.roads[i].width_m * map.scale;
         let path = map.path(&b.points);
         canvas.line(&path, (width + 2.0, opaque(PAL.bridge_casing)));
         canvas.line(&path, (width, opaque(PAL.bridge_deck)));
@@ -631,7 +631,7 @@ fn paint_streets(canvas: &mut impl Canvas, plan: &LocalCityPlan, map: Map) {
 
 fn paint_gardens(canvas: &mut impl Canvas, plan: &LocalCityPlan, map: Map) {
     canvas.layer("parks");
-    for p in &plan.parks {
+    for p in plan.parks.iter().filter(|p| !p.is_woodland) {
         for bed in &p.beds {
             canvas.polygon(
                 &map.path(bed),
@@ -644,6 +644,11 @@ fn paint_gardens(canvas: &mut impl Canvas, plan: &LocalCityPlan, map: Map) {
     let line = (0.65 * map.scale).clamp(0.65, 1.4);
     for pass in 0..3 {
         for p in &plan.parks {
+            if pass == 2 && p.is_woodland {
+                for pocket in &p.beds {
+                    canvas.polygon(&map.path(pocket), Some(PAL.tree_canopy), None);
+                }
+            }
             for &(center, r) in &p.trees {
                 let q = map.at(center);
                 let radius = r * map.scale;
@@ -880,6 +885,9 @@ impl Bounds {
     }
 }
 
+// R15 review: keep both river and district text within the reading cone.
+const MAX_LABEL_ANGLE_RAD: f32 = 55.0_f32.to_radians();
+
 struct Labels {
     map: Map,
     taken: Vec<Bounds>,
@@ -987,7 +995,7 @@ impl Labels {
                 let p = at(d);
                 let (x, y) = delta(at(d + advance * 0.5), at(d - advance * 0.5));
                 let angle = y.atan2(x);
-                if x < 0.0
+                if angle.abs() > MAX_LABEL_ANGLE_RAD
                     || glyphs.last().is_some_and(|g| {
                         (g.angle - angle).abs() > FRAC_PI_4 || distance(g.center, p) < style.size
                     })
@@ -1170,7 +1178,7 @@ pub(crate) fn annotate(
     if !show {
         return;
     }
-    let font = (map.width / 95.0).clamp(11.0, 19.0);
+    let font = (map.width / 90.0).clamp(13.5, 15.0);
     let mut landmarks = Vec::new();
     for lm in &plan.landmarks {
         let (x, y) = map.at(lm.center);
@@ -1215,7 +1223,7 @@ pub(crate) fn annotate(
         };
         let style = Style::water(font);
         if !labels.follow(c, plan, path, style) {
-            let candidates: Vec<_> = plan
+            let mut candidates: Vec<_> = plan
                 .river_centerline
                 .iter()
                 .filter(|p| {
@@ -1223,6 +1231,11 @@ pub(crate) fn annotate(
                 })
                 .map(|&p| map.at(p))
                 .collect();
+            // Rank the horizontal fallback in the same pixel frame as the
+            // curved run. Do not pin a steep river name to the first edge cell.
+            let center = (map.width * 0.5, map.height * 0.5);
+            let score = |p| labels.room(Bounds::text(p, name, style.size)) - distance(p, center);
+            candidates.sort_by(|&a, &b| score(b).total_cmp(&score(a)));
             labels.note(c, "river", name, &candidates, style);
         }
     }
@@ -1248,13 +1261,31 @@ pub(crate) fn annotate(
         };
         let style = Style {
             ink: opaque(PAL.district_ink),
-            ..Style::plain(if d.is_inner { font } else { font * 0.9 })
+            ..Style::plain(if d.is_inner {
+                font
+            } else {
+                (font * 0.9).max(11.5)
+            })
         };
+        let reserved = labels.taken.len();
+        if !d.is_inner {
+            for park in plan.parks.iter().filter(|p| p.is_woodland) {
+                labels
+                    .taken
+                    .extend(park.trees.iter().map(|&(center, r)| Bounds {
+                        center: map.at(center),
+                        rx: r * map.scale + 1.0,
+                        ry: r * map.scale + 1.0,
+                    }));
+            }
+        }
+        let woodland_end = labels.taken.len();
         if !labels.follow(c, plan, path, style) {
             let mut candidates = vec![map.at(d.anchor)];
             candidates.extend(map.path(&d.label_spine));
             labels.note(c, "district", &d.name_zh, &candidates, style);
         }
+        labels.taken.drain(reserved..woodland_end);
     }
     c.layer("places");
     for (lm, b) in landmarks {

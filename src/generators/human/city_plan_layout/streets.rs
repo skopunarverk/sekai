@@ -37,6 +37,20 @@ pub(super) fn route_and_smooth_streets(
         .flat_map(|w| w.vertex_ids.iter().copied())
         .collect();
     let plaza_center = complex.wards[plaza_ward].centroid;
+    // The dual graph forbids wall edges. A smoothed external approach can
+    // still cut a concave bend, so check the final geometry before admitting it.
+    let walls: Vec<_> = wall_edge_keys
+        .iter()
+        .map(|&(a, b)| (complex.vertices[a], complex.vertices[b]))
+        .collect();
+    let clear = |a, b| {
+        !walls
+            .iter()
+            .any(|&(u, v)| crate::world::human::wall_conflict(a, b, u, v))
+    };
+    let outside = |(road, _): &(CityRoadPolyline, Vec<CityBridgeSegment>)| {
+        road.points.windows(2).all(|w| clear(w[0], w[1]))
+    };
     let path_to_plaza = |vid| {
         shortest_vertex_path_inner(
             complex,
@@ -47,8 +61,10 @@ pub(super) fn route_and_smooth_streets(
             terrain,
         )
         .filter(|path| {
-            path.last()
-                .is_some_and(|&v| dry_segment(complex.vertices[v], plaza_center, terrain))
+            path.last().is_some_and(|&v| {
+                dry_segment(complex.vertices[v], plaza_center, terrain)
+                    && clear(complex.vertices[v], plaza_center)
+            })
         })
     };
     let inner_mask = if wall_edge_keys.is_empty() {
@@ -71,6 +87,7 @@ pub(super) fn route_and_smooth_streets(
         );
         if let Some(approach) =
             trace_outer_approach(point, bearing, gate.incoming.as_ref(), &inner_mask, terrain)
+                .filter(outside)
         {
             approaches.push(approach);
             gate_vids.push(gate.vertex);
@@ -130,6 +147,7 @@ pub(super) fn route_and_smooth_streets(
             };
             let point = complex.vertices[vid];
             let Some(approach) = trace_outer_approach(point, bearing, None, &inner_mask, terrain)
+                .filter(outside)
                 .filter(|(_, bridges)| !bridges.is_empty())
             else {
                 continue;
@@ -204,6 +222,8 @@ pub(super) fn route_and_smooth_streets(
             if q.distance_to(initial[id]) <= super::MIN_JUNCTION_EDGE_M
                 && dry_segment(a, q, terrain)
                 && dry_segment(q, b, terrain)
+                && clear(a, q)
+                && clear(q, b)
                 && complex.is_safe_vertex_move(id, q, &incident[id], true, true, true, terrain)
             {
                 complex.vertices[id] = q;
@@ -288,7 +308,10 @@ fn trace_outer_approach(
     for (i, &p) in curve.iter().enumerate().skip(1) {
         let a = smooth[smooth.len() - 1];
         if let Some(&b) = curve.get(i + 1) {
-            if a.distance_to(p) < *crate::world::human::COTTAGE_WIDTH_M.start()
+            let infeasible = super::CityBuildingZone::Suburb
+                .frontage_count(a.distance_to(p))
+                .is_none();
+            if infeasible
                 && p.distance_to_segment(a, b) < super::REGULAR_STREET_HALF_M
                 && dry_segment(a, b, terrain)
                 && dry_segment(a, p, terrain)
@@ -303,7 +326,7 @@ fn trace_outer_approach(
     // corner clips shorter than a sample step. Preserve every traversed river cell.
     let mut points = vec![start];
     for w in smooth.windows(2) {
-        visit_cells(w[0], w[1], terrain, |p| {
+        w[0].visit_cells(w[1], terrain.cell_m, |p| {
             points.push(p);
             true
         });
@@ -337,51 +360,13 @@ fn trace_outer_approach(
 
 /// Returns the affine combination of segment endpoints at fraction t.
 pub(super) fn lerp(a: CityPoint2, b: CityPoint2, t: f32) -> CityPoint2 {
-    CityPoint2::new(a.x_m + (b.x_m - a.x_m) * t, a.y_m + (b.y_m - a.y_m) * t)
-}
-
-fn visit_cells(
-    a: CityPoint2,
-    b: CityPoint2,
-    terrain: &TerrainView<'_>,
-    mut visit: impl FnMut(CityPoint2) -> bool,
-) -> bool {
-    let step = |x: f32, y: f32| {
-        let dx = (y - x) / terrain.cell_m;
-        if dx == 0.0 {
-            return (f32::INFINITY, f32::INFINITY);
-        }
-        let u = x / terrain.cell_m;
-        let next = if dx > 0.0 {
-            u.floor() + 1.0
-        } else {
-            u.ceil() - 1.0
-        };
-        ((next - u) / dx, 1.0 / dx.abs())
-    };
-    let (mut tx, sx) = step(a.x_m, b.x_m);
-    let (mut ty, sy) = step(a.y_m, b.y_m);
-    let mut t = 0.0;
-    while t < 1.0 {
-        let end = tx.min(ty).min(1.0);
-        if end > t && !visit(lerp(a, b, (end + t) * 0.5)) {
-            return false;
-        }
-        if end == tx {
-            tx += sx;
-        }
-        if end == ty {
-            ty += sy;
-        }
-        t = end;
-    }
-    true
+    a.lerp(b, t)
 }
 
 /// Checks both endpoints and every open raster interval between them.
 pub(super) fn dry_segment(a: CityPoint2, b: CityPoint2, terrain: &TerrainView<'_>) -> bool {
     let dry = |p: CityPoint2| !terrain.surface[terrain.idx(p.x_m, p.y_m)].is_water();
-    dry(a) && dry(b) && visit_cells(a, b, terrain, dry)
+    dry(a) && dry(b) && a.visit_cells(b, terrain.cell_m, dry)
 }
 
 // Edge-based Dijkstra (Winter 2002, Modeling Costs of Turns in Route Planning).
@@ -435,6 +420,7 @@ fn shortest_vertex_path_inner(
             let id = 2 * ei + usize::from(e.v == u);
             let (_, v) = ends(id);
             if p == v
+                || walls.contains(&edge_key(u, v))
                 || !inner.contains(&v)
                 || e.is_river_crossing
                 || e.is_ocean_or_lake
@@ -456,12 +442,7 @@ fn shortest_vertex_path_inner(
                 let (dx, dy) = norm2(c.x_m - b.x_m, c.y_m - b.y_m);
                 super::MIN_JUNCTION_EDGE_M * (1.0 - (x * dx + y * dy).clamp(-1.0, 1.0))
             };
-            let penalty = if walls.contains(&edge_key(u, v)) {
-                2.8
-            } else {
-                1.0
-            };
-            let next = cost + turn + e.length_m * penalty * (1.0 + (e.mean_slope / 18.0).powi(2));
+            let next = cost + turn + e.length_m * (1.0 + (e.mean_slope / 18.0).powi(2));
             if next < dist[id] {
                 dist[id] = next;
                 prev[id] = index;

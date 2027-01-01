@@ -4,7 +4,7 @@
 //! - 导出 `CityPlan` v1 JSON：
 //!   `cargo run --release --bin city_plan_bridge -- export --seed 42 --out plan.json [--world-key qinglan_main] [--frame world] [--cv 4e3884197a1eb247] [--flip-south]`
 //! - 应用 `CityLocalOverride` v1 回写并确认全球世界指纹零变更：
-//!   `cargo run --release --bin city_plan_bridge -- apply-override --seed 42 --override override.json [--out updated_plan.json]`
+//!   `cargo run --release --bin city_plan_bridge -- apply-override --seed 42 --override override.json [--source original_plan.json --out updated_plan.json]`
 
 use std::env;
 use std::fs;
@@ -224,6 +224,7 @@ fn run_export(args: &[String]) -> Result<(), String> {
 fn run_apply_override(args: &[String]) -> Result<(), String> {
     let mut seed: u32 = 42;
     let mut override_path: Option<PathBuf> = None;
+    let mut source_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -236,6 +237,10 @@ fn run_apply_override(args: &[String]) -> Result<(), String> {
                     .ok_or("missing --seed value")?
                     .parse()
                     .map_err(|e| format!("invalid --seed: {e}"))?;
+            }
+            "--source" => {
+                i += 1;
+                source_path = Some(PathBuf::from(args.get(i).ok_or("missing --source path")?));
             }
             "--override" => {
                 i += 1;
@@ -279,28 +284,22 @@ fn run_apply_override(args: &[String]) -> Result<(), String> {
     }
 
     if let Some(out) = out_path {
-        let anchor = CityPlanGeoAnchor {
-            sekai_world_fingerprint_hex: Some(override_doc.sekai_world_fingerprint_hex.clone()),
-            sekai_settlement_id: Some(sid.raw()),
-            sekai_generator_version: Some(updated.generator_version),
-            source_window_m: [
-                f64::from(updated.boundary.window_width_m),
-                f64::from(updated.boundary.window_height_m),
-            ],
-            target_world_key: "qinglan_main".to_owned(),
-            target_frame: "world".to_owned(),
-            voxim_content_version_hex: "4e3884197a1eb247".to_owned(),
-            origin_macro: [0, 0, 0],
-            basis_2x2: [[1, 0], [0, 1]],
-            elevation_datum: "world_surface".to_owned(),
-            elevation_offset_m: 0,
-        };
-        let v1 = export_local_city_plan_to_v1(
-            &updated,
-            &anchor,
-            format!("sekai_override_{}", sid.raw()),
-        )
-        .map_err(|e| e.to_string())?;
+        let path=source_path.ok_or(
+            "re-export requires --source <original CityPlan v1 JSON> to preserve the target registration"
+        )?;
+        let raw = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let source: sekai::world::human::CityPlanV1 =
+            serde_json::from_slice(&raw).map_err(|e| format!("invalid source plan: {e}"))?;
+        if source.schema_version != sekai::world::human::CITY_PLAN_V1_SCHEMA_VERSION
+            || source.geo_anchor.sekai_generator_version != Some(updated.generator_version)
+            || source.geo_anchor.sekai_world_fingerprint_hex.as_ref()
+                != Some(&override_doc.sekai_world_fingerprint_hex)
+            || source.geo_anchor.sekai_settlement_id != Some(sid.raw())
+        {
+            return Err("source plan identity does not match override".to_owned());
+        }
+        let v1 = export_local_city_plan_to_v1(&updated, &source.geo_anchor, source.plan_id)
+            .map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(&v1).map_err(|e| e.to_string())?;
         fs::write(&out, json).map_err(|e| format!("write {}: {e}", out.display()))?;
     }

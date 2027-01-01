@@ -119,6 +119,7 @@ pub(super) fn branch_roads(
 
 #[derive(Clone, Copy)]
 struct Corridor {
+    owner: Option<usize>,
     a: CityPoint2,
     b: CityPoint2,
     half: f32,
@@ -133,16 +134,103 @@ fn edges(poly: &[CityPoint2]) -> impl Iterator<Item = (CityPoint2, CityPoint2)> 
 }
 
 // Roundoff allowance for projecting metre coordinates back from the local frame.
-const EPS: f32 = 0.001;
+use crate::world::human::{corridor_intersects, CITY_PLAN_FRONTAGE_EPS_M as EPS};
 
-fn obstructs(r: &Rect, c: Corridor) -> bool {
-    let d = c.half - EPS;
-    edges(r).any(|(p, q)| {
-        segments_strictly_intersect(p, q, c.a, c.b)
-            || p.distance_to_segment(c.a, c.b) < d
-            || c.a.distance_to_segment(p, q) < d
-            || c.b.distance_to_segment(p, q) < d
-    }) || point_in_polygon(c.a, r)
+/// Extent in segment-index coordinates of actually occupied street frontage.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Occupancy(Option<(f32, f32)>);
+
+impl Occupancy {
+    fn include(&mut self, t: f32) {
+        self.0 = Some(self.0.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))));
+    }
+    fn record(&mut self, road: &CityRoadPolyline, p: CityPoint2) {
+        if let Some((i, w)) = road.points.windows(2).enumerate().min_by(|(_, s), (_, t)| {
+            p.distance_to_segment(s[0], s[1])
+                .total_cmp(&p.distance_to_segment(t[0], t[1]))
+        }) {
+            self.include(i as f32 + p.projection(w[0], w[1]));
+        }
+    }
+}
+
+/// Remove only empty leaf spans. Shared vertices and both ends of every
+/// realized facade are protected, even on a street with several T junctions.
+pub(super) fn trim_leaves(
+    roads: &mut Vec<CityRoadPolyline>,
+    mut occupied: Vec<Occupancy>,
+    first_outer: usize,
+    outer: &mut Vec<Vec<CityPoint2>>,
+) {
+    let mut incidence = std::collections::HashMap::new();
+    for road in roads.iter() {
+        for p in &road.points {
+            *incidence.entry(p.key()).or_insert(0usize) += 1;
+        }
+    }
+    // Peel empty leaves to a fixed point before shortening the surviving paths.
+    loop {
+        let mut changed = false;
+        for (i, r) in roads.iter_mut().enumerate() {
+            if r.kind != CityRoadKind::SecondarySuburb
+                || r.points.is_empty()
+                || occupied[i].0.is_some()
+            {
+                continue;
+            }
+            if r.points
+                .iter()
+                .filter(|p| incidence[&p.key()] > 1)
+                .take(2)
+                .count()
+                < 2
+            {
+                for p in r.points.drain(..) {
+                    *incidence.get_mut(&p.key()).expect("published vertex") -= 1;
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (i, r) in roads.iter_mut().enumerate() {
+        if r.kind != CityRoadKind::SecondarySuburb || r.points.is_empty() {
+            continue;
+        }
+        for (j, p) in r.points.iter().enumerate() {
+            if incidence[&p.key()] > 1 {
+                occupied[i].include(j as f32);
+            }
+        }
+        let Some((lo, hi)) = occupied[i].0 else {
+            continue;
+        };
+        let at = |t: f32| {
+            let j = t as usize;
+            if t.fract() == 0.0 {
+                r.points[j]
+            } else {
+                r.points[j].lerp(r.points[j + 1], t.fract())
+            }
+        };
+        let mut path = vec![at(lo)];
+        path.extend(
+            r.points
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| (*j as f32) > lo && (*j as f32) < hi)
+                .map(|(_, p)| *p),
+        );
+        path.push(at(hi));
+        path.dedup();
+        r.points = path;
+        if i >= first_outer {
+            outer.push(r.points.clone());
+        }
+    }
+    roads.retain(|r| r.points.len() >= 2);
 }
 
 // Strict separating axes (Gottschalk et al., OBBTree, 1996). f32 coordinates
@@ -186,13 +274,14 @@ impl Space<'_> {
         let w = self.terrain.gw;
         (a / w..=b / w).flat_map(move |y| (a % w..=b % w).map(move |x| y * w + x))
     }
-    fn reserve(&mut self, path: &[CityPoint2], half: f32) {
+    fn reserve(&mut self, path: &[CityPoint2], half: f32, owner: Option<usize>) {
         for w in path.windows(2) {
             let id = self.corridors.len();
             for i in self.cells(w, half) {
                 self.bins[i].roads.push(id);
             }
             self.corridors.push(Corridor {
+                owner,
                 a: w[0],
                 b: w[1],
                 half,
@@ -200,7 +289,7 @@ impl Space<'_> {
             self.seen.push(0);
         }
     }
-    fn fits(&mut self, r: &Rect) -> bool {
+    fn fits(&mut self, r: &Rect, owner: usize) -> bool {
         if !r.iter().all(|&p| self.terrain.is_dry_buildable(p, 0.0)) {
             return false;
         }
@@ -229,7 +318,13 @@ impl Space<'_> {
             for &j in &self.bins[i].roads {
                 if self.seen[j] != self.stamp {
                     self.seen[j] = self.stamp;
-                    if obstructs(r, self.corridors[j]) {
+                    let corridor = self.corridors[j];
+                    let half = if corridor.owner == Some(owner) {
+                        corridor.half - EPS
+                    } else {
+                        corridor.half
+                    };
+                    if corridor_intersects(r, corridor.a, corridor.b, half) {
                         return false;
                     }
                 }
@@ -379,12 +474,12 @@ fn strip_limit(
 // predicate for a fully occupied rear, a clipped corner and the accepted lot.
 fn fit_strip(
     space: &mut Space<'_>,
-    line: (CityPoint2, CityPoint2),
+    line: (CityPoint2, CityPoint2, usize),
     depth: f32,
     poly: Option<&[CityPoint2]>,
     minimum: f32,
 ) -> Option<Rect> {
-    let (a, b) = line;
+    let (a, b, owner) = line;
     let (x, y) = norm2(a.y_m - b.y_m, b.x_m - a.x_m);
     let make = |d| [a, b, shift(b, x, y, d), shift(a, x, y, d)];
     let mut lo = minimum.max(a.distance_to(b) / CITY_PLAN_MAX_LOT_ASPECT + EPS);
@@ -397,7 +492,7 @@ fn fit_strip(
             r.iter().all(|&v| point_in_polygon(v, p))
                 && !edges(p)
                     .any(|(u, v)| edges(r).any(|(a, b)| segments_strictly_intersect(u, v, a, b)))
-        }) && space.fits(r)
+        }) && space.fits(r, owner)
     };
     if fits(&make(hi)) {
         return Some(make(hi));
@@ -421,7 +516,9 @@ fn fit_strip(
 fn widths(length: f32, zone: CityBuildingZone, rng: &mut ChaCha8Rng) -> Vec<f32> {
     let range = zone.frontage_range();
     let (min, max) = (*range.start(), *range.end());
-    let n = (length / ((min + max) * 0.5)).round().max(1.0) as usize;
+    let Some(n) = zone.frontage_count(length) else {
+        return Vec::new();
+    };
     let mut remaining = length;
     let mut widths = Vec::with_capacity(n);
     for k in (1..n).rev() {
@@ -464,7 +561,8 @@ pub(super) fn build_rows(
     streets: Streets<'_>,
     terrain: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
-) -> Vec<CityBuildingFootprint> {
+) -> (Vec<CityBuildingFootprint>, Vec<Occupancy>) {
+    let mut occupation = vec![Occupancy::default(); streets.roads.len()];
     let mut space = Space {
         terrain,
         bins: (0..terrain.gw * terrain.gh)
@@ -490,7 +588,7 @@ pub(super) fn build_rows(
         }
     }
     for wall in streets.walls {
-        space.reserve(&wall.points, WALL_CLEARANCE_M);
+        space.reserve(&wall.points, WALL_CLEARANCE_M, None);
     }
     let entrances: Vec<_> = streets
         .roads
@@ -500,7 +598,7 @@ pub(super) fn build_rows(
         .chain(streets.bridgeheads.iter().copied())
         .collect();
     for (road, r) in streets.roads.iter().enumerate() {
-        space.reserve(&r.points, r.width_m * 0.5);
+        space.reserve(&r.points, r.width_m * 0.5, Some(road));
         if r.kind != CityRoadKind::MajorArterial && road < streets.first_branch {
             continue;
         }
@@ -547,18 +645,9 @@ pub(super) fn build_rows(
         }
         let mut offset = inset;
         for w in widths(usable, zone, rng) {
-            let mut along = w;
-            let mut start = offset;
+            let start = offset;
             offset += w;
-            if outer {
-                // Stagger the ends, retaining physical street contact along the
-                // entire front. Recesses are cut out of the back of the footprint.
-                along = along.min(*COTTAGE_WIDTH_M.end());
-                if along < *COTTAGE_WIDTH_M.start() {
-                    continue;
-                }
-                start += rng.random::<f32>() * (w - along);
-            }
+            let along = w;
             let project = |s| shift(shift(f.a, x, y, s), -y, x, road.width_m * 0.5);
             let (a, b) = (project(start), project(start + along));
             if a.distance_to(b) < CITY_PLAN_MIN_FRONTAGE_M {
@@ -601,7 +690,7 @@ pub(super) fn build_rows(
                 };
                 let rect = fit_strip(
                     &mut space,
-                    (a, b),
+                    (a, b, f.road),
                     depth,
                     f.block.map(|i| polygons[i].as_slice()),
                     minimum,
@@ -624,6 +713,10 @@ pub(super) fn build_rows(
                     continue;
                 };
                 space.claim(rect);
+                if road.kind == CityRoadKind::SecondarySuburb {
+                    occupation[f.road].record(road, a);
+                    occupation[f.road].record(road, b);
+                }
                 let use_zone = if f.road >= first_fringe {
                     streets.fringe_uses[f.road - first_fringe]
                 } else {
@@ -633,7 +726,7 @@ pub(super) fn build_rows(
             }
         }
     }
-    houses
+    (houses, occupation)
 }
 
 // Ward.hx-style subtraction in frontage coordinates. Cut a rear corner; each
@@ -684,10 +777,13 @@ fn create_watabou_ortho_building(
 /// Packs concentric tent rings around the market, leaving wet or steep arcs empty.
 pub(super) fn place_tents(
     c: &SharedWardComplex,
-    center: CityPoint2,
+    roads: &[CityRoadPolyline],
+    landmarks: &[CityLandmark],
     t: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<CityBuildingFootprint> {
+    let plaza = landmarks.iter().find(|l| l.kind == CityLandmarkKind::Plaza);
+    let center = plaza.map_or_else(|| super::find_dry_core_center(t), |l| l.center);
     let mut out = Vec::new();
     let mut radius = MIN_JUNCTION_EDGE_M;
     let limit = c
@@ -702,7 +798,18 @@ pub(super) fn place_tents(
         for i in 0..count {
             let (y, x) = (phase + TAU * i as f32 / count as f32).sin_cos();
             let p = shift(center, x, y, radius);
-            let footprint = regular_polygon(p, rng.random_range(4.2..7.2), 10);
+            let radius_m = rng.random_range(4.2..7.2);
+            if roads
+                .iter()
+                .any(|r| p.distance_to_path(&r.points) < radius_m + r.width_m * 0.5)
+                || landmarks.iter().any(|lm| {
+                    point_in_polygon(p, &lm.polygon)
+                        || edges(&lm.polygon).any(|(a, b)| p.distance_to_segment(a, b) < radius_m)
+                })
+            {
+                continue;
+            }
+            let footprint = regular_polygon(p, radius_m, 10);
             if t.is_dry_buildable(p, 4.5) && footprint.iter().all(|&q| t.is_dry_buildable(q, 4.5)) {
                 out.push(CityBuildingFootprint {
                     footprint,
@@ -741,46 +848,72 @@ pub(super) fn place_civic_nodes(
         SettlementTier::RegionalCenter => 3,
         SettlementTier::Town => 1 + usize::from(!heads.is_empty()),
     };
-    // Collect incident road classes once. Most lots never meet a junction,
-    // and their eligibility does not change as landmarks are assigned.
-    let mut incident = std::collections::HashMap::new();
-    let mut nodes = heads.to_vec();
-    for r in roads {
-        for &p in &r.points {
-            let entry = incident
-                .entry((p.x_m.to_bits(), p.y_m.to_bits()))
-                .or_insert((0, false));
-            entry.0 += 1;
-            entry.1 |= r.kind != CityRoadKind::SecondarySuburb;
-            if entry.0 == 2 && entry.1 {
-                nodes.push(p);
+    // Count distinct neighboring vertices, including through legs at T junctions.
+    // A cell index on the existing junction spacing bounds the local density query.
+    let mut adjacent = std::collections::BTreeMap::new();
+    for road in roads {
+        for w in road.points.windows(2) {
+            for (p, q) in [(w[0], w[1]), (w[1], w[0])] {
+                let e = adjacent.entry(p.key()).or_insert_with(|| (p, Vec::new()));
+                if !e.1.contains(&q) {
+                    e.1.push(q);
+                }
             }
         }
     }
-    let mut eligible: Vec<_> = houses
-        .iter()
-        .map(|b| {
-            b.compound_id == 0
-                && nodes.iter().any(|p| {
-                    (p.x_m - b.center.x_m).abs() <= MIN_JUNCTION_EDGE_M
-                        && b.center.distance_to(*p) <= MIN_JUNCTION_EDGE_M
-                })
-        })
-        .collect();
+    let cell = |p: CityPoint2| {
+        (
+            (p.x_m / MIN_JUNCTION_EDGE_M).floor() as i32,
+            (p.y_m / MIN_JUNCTION_EDGE_M).floor() as i32,
+        )
+    };
+    let mut bins = std::collections::HashMap::<_, Vec<usize>>::new();
+    for (i, b) in houses.iter().enumerate() {
+        bins.entry(cell(b.center)).or_default().push(i);
+    }
+    let mut eligible = vec![(0usize, 0usize); houses.len()];
+    for (p, neighbors) in adjacent.values() {
+        let head = heads.contains(p);
+        if neighbors.len() < 3 && !head {
+            continue;
+        }
+        let (x, y) = cell(*p);
+        let local: Vec<_> = (-1..=1)
+            .flat_map(|dx| (-1..=1).map(move |dy| (x + dx, y + dy)))
+            .filter_map(|key| bins.get(&key))
+            .flatten()
+            .copied()
+            .filter(|&i| houses[i].center.distance_to(*p) <= MIN_JUNCTION_EDGE_M)
+            .collect();
+        if local.len() < 2 {
+            continue;
+        }
+        for &i in &local {
+            let b = &houses[i];
+            if b.compound_id == 0 && (b.zone != CityBuildingZone::Suburb || head) {
+                eligible[i] = eligible[i].max((neighbors.len(), local.len()));
+            }
+        }
+    }
     for _ in 0..count {
         let Some((i, _)) = houses
             .iter()
             .enumerate()
-            .filter(|(i, _)| eligible[*i])
-            .filter_map(|(i, b)| {
-                let separation = landmarks
-                    .iter()
-                    .map(|l| b.center.distance_to(l.center) - l.radius_m)
-                    .fold(f32::INFINITY, f32::min);
-                (separation > MIN_JUNCTION_EDGE_M)
-                    .then_some((i, separation * super::signed_area(&b.footprint)))
+            .filter(|(i, b)| {
+                eligible[*i].0 > 0
+                    && landmarks
+                        .iter()
+                        .all(|l| b.center.distance_to(l.center) > MIN_JUNCTION_EDGE_M + l.radius_m)
             })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .max_by(|(i, a), (j, b)| {
+                eligible[*i]
+                    .cmp(&eligible[*j])
+                    .then_with(|| {
+                        super::signed_area(&a.footprint)
+                            .total_cmp(&super::signed_area(&b.footprint))
+                    })
+                    .then_with(|| j.cmp(i))
+            })
         else {
             break;
         };
@@ -800,21 +933,40 @@ pub(super) fn place_civic_nodes(
         } else {
             "市行会"
         };
-        let mut name_zh = format!("{direction}{role}");
-        if landmarks.iter().any(|l| l.name_zh == name_zh) {
-            name_zh = format!(
-                "{}钟楼公所",
-                super::compass_8_zh((b.center.y_m - center.y_m).atan2(b.center.x_m - center.x_m))
-            );
-        }
+        let compass =
+            super::compass_8_zh((b.center.y_m - center.y_m).atan2(b.center.x_m - center.x_m));
+        let name_zh = std::iter::once(format!("{direction}{role}"))
+            .chain(["钟楼公所", "公议厅", "驿站"].map(|label| format!("{compass}{label}")))
+            .find(|name| landmarks.iter().all(|l| l.name_zh != *name))
+            .expect("at most four civic sites per city");
         landmarks.push(CityLandmark {
+            is_inner: b.zone != CityBuildingZone::Suburb,
             kind: CityLandmarkKind::CivicNode,
             name_zh,
             center: b.center,
-            angle_rad: (q.y_m - a.y_m).atan2(q.x_m - a.x_m),
+            angle_rad: (q.y_m - a.y_m).atan2(q.x_m - a.x_m) - std::f32::consts::FRAC_PI_2,
             radius_m: a.distance_to(b.center),
             parts: vec![b.footprint.clone()],
             polygon: b.footprint,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+
+    #[test]
+    fn bounded_partition_rejects_the_unbuildable_gap_between_counts() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let zone = CityBuildingZone::Patriciate;
+        assert!(widths(29.8, zone, &mut rng).is_empty());
+        let range = zone.frontage_range();
+        let span = *range.start() * 2.0;
+        let lots = widths(span, zone, &mut rng);
+        assert_eq!(lots.len(), 2);
+        assert!(lots.iter().all(|w| range.contains(w)));
+        assert_eq!(lots.iter().sum::<f32>(), span);
     }
 }
