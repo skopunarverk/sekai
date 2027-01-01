@@ -251,13 +251,19 @@ pub(super) fn build_city_districts(
     for (i, mut g) in clusters.into_iter().enumerate() {
         let poly = g.polygon(complex);
         let is_inner = g.zone != CityBuildingZone::Suburb;
-        if !is_inner
-            && buildings
+        // The first-pass label threshold was twelve half-depth lots. Keep that
+        // street length as the criterion now that cottages have broader fronts.
+        let members = || {
+            buildings
                 .iter()
                 .filter(|b| b.zone == g.zone && point_in_polygon(b.center, &poly))
-                .take(12)
-                .count()
-                < 12
+        };
+        if !is_inner
+            && members()
+                .filter_map(|b| b.frontage_edge)
+                .map(|(a, b)| a.distance_to(b))
+                .sum::<f32>()
+                < 1.5 * crate::world::human::CITY_PLAN_SUBURB_BAND_M
         {
             continue;
         }

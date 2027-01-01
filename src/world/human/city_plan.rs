@@ -22,7 +22,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 10;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 11;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -191,6 +191,19 @@ pub enum CityBuildingZone {
 }
 
 impl CityBuildingZone {
+    /// Frontage/depth prior within the R15 author range. Smaller shop fronts share
+    /// party walls and estates take the broad end of the range (Vanegas et al. 2012).
+    pub(crate) fn frontage_range(self) -> std::ops::RangeInclusive<f32> {
+        let depth = self.strip_depth();
+        let (lo, hi) = match self {
+            Self::Craftsmen | Self::Slum => (0.68, 1.0),
+            Self::Merchant | Self::Dockside => (0.68, 1.25),
+            Self::Patriciate | Self::Military | Self::Administration => (1.0, 1.25),
+            Self::Suburb | Self::Farmstead | Self::NomadTent => return COTTAGE_WIDTH_M,
+        };
+        lo * depth..=hi * depth
+    }
+
     /// R15 strip depth (metres), midpoint of the requested functional depth bands.
     pub(crate) const fn strip_depth(self) -> f32 {
         match self {
@@ -233,6 +246,13 @@ pub enum CityRoadKind {
 /// One suburban band spans two back-to-back rows on each side of a cross street.
 /// R15 uses this same spatial unit for successive outward density observations.
 pub const CITY_PLAN_SUBURB_BAND_M: f32 = 4.0 * CityBuildingZone::Suburb.strip_depth();
+
+/// R15 second pass, author-specified ratio of block span to normal row depth.
+/// Measured against the first-pass five-city corpus before changing subdivision.
+pub(crate) const BLOCK_DEPTH_RATIO: f32 = 2.85;
+/// R15 author dimensions in metres. A cottage is broadside to its road.
+pub(crate) const COTTAGE_WIDTH_M: std::ops::RangeInclusive<f32> = 8.5..=14.5;
+pub(crate) const COTTAGE_DEPTH_M: std::ops::RangeInclusive<f32> = 6.5..=10.5;
 
 /// R15 needle diagnostic for rectangular lots and compound wings.
 pub const CITY_PLAN_MAX_LOT_ASPECT: f32 = 5.5;

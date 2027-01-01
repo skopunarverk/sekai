@@ -542,6 +542,13 @@ pub(super) fn build_watabou_city_layout(
         let first_branch = roads.len();
         outer_road_polylines.extend(branches.iter().map(|r| r.points.clone()));
         roads.extend(branches);
+        let before = roads.len();
+        let fringe_uses = if is_walled {
+            Vec::new()
+        } else {
+            parcels::extend_open_wards(&mut roads, &blocks, terrain, rng)
+        };
+        outer_road_polylines.extend(roads[before..].iter().map(|r| r.points.clone()));
         let mut houses = parcels::build_rows(
             &blocks,
             parcels::Streets {
@@ -549,6 +556,7 @@ pub(super) fn build_watabou_city_layout(
                 walls: &wall_chains,
                 bridgeheads: &bridgehead_pts,
                 first_branch,
+                fringe_uses: &fringe_uses,
             },
             terrain,
             rng,
@@ -2884,14 +2892,30 @@ fn build_watabou_landmarks(
             } else {
                 "高地要塞"
             };
+            // In open settlements the keep has its own compact yard, not a
+            // parade ground covering the whole former bailey.
+            let yard = if wall_edge_keys.is_empty() {
+                let outline: Vec<_> = parts.iter().flatten().copied().collect();
+                let keep = compute_min_area_obb(&outline);
+                oriented_rect(
+                    keep.center,
+                    keep.ux,
+                    keep.uy,
+                    keep.half_w + REGULAR_STREET_HALF_M,
+                    keep.half_h + REGULAR_STREET_HALF_M,
+                )
+            } else {
+                raw
+            };
+            let (yard_area, center) = polygon_area_and_centroid(&yard);
             landmarks.push(CityLandmark {
                 kind: CityLandmarkKind::Citadel,
                 name_zh: citadel_name.to_owned(),
-                polygon: raw,
+                polygon: yard,
                 parts,
                 center,
                 angle_rad: obb.uy.atan2(obb.ux),
-                radius_m: (area.abs() / PI).sqrt().clamp(20.0, 64.0),
+                radius_m: (yard_area.abs() / PI).sqrt().min(64.0),
             });
         }
     }

@@ -1,6 +1,7 @@
 //! Renderer-neutral, read-only world presentation contracts.
 
 mod cartography;
+pub(crate) mod city_plan_render;
 mod city_plan_svg;
 mod diagnostics;
 mod field;
@@ -24,8 +25,8 @@ mod svg_util;
 pub(crate) use cartography::{
     inscription_colors, layout_map_inscription, zoom_tier_from_px_per_rad, PlacedInscription,
 };
-pub(crate) use city_plan_svg::{city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb};
-pub use city_plan_svg::{render_city_plan_svg, CityPlanSvgOptions};
+pub use city_plan_render::CityPlanSvgOptions;
+pub use city_plan_svg::render_city_plan_svg;
 pub use diagnostics::{
     CellDiagnosticRef, DiagnosticScope, OwnedViewDiagnostic, PreparedDiagnosticMask,
     ViewDiagnosticSeverity,

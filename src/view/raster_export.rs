@@ -3,7 +3,7 @@
 //! and M6 local city plans (for Foundry VTT / Roll20).
 //!
 //! All colors derive strictly from `crate::view::palette` (SSOT), backdrop terrain shading
-//! reuses `global_map_svg::rasterize_global_backdrop` and `city_plan_svg::rasterize_city_plan_terrain_rgb`
+//! reuses `global_map_svg::rasterize_global_backdrop` and `city_plan_render::rasterize_city_plan_terrain_rgb`
 //! (DRY), and PNG compression reuses `crate::view::svg_util` with zero additional crate overhead.
 //!
 //! Heightmap export reads strictly from authoritative physical elevation and water fields
@@ -15,8 +15,8 @@ use std::collections::HashMap;
 use serde::Serialize;
 use thiserror::Error;
 
-use super::city_plan_svg::{
-    city_plan_roof_fill_srgb, rasterize_city_plan_terrain_rgb, CityPlanSvgOptions,
+use super::city_plan_render::{
+    self, rasterize_city_plan_terrain_rgb, Canvas, Ink, Map, Pen, Pt, Relief,
 };
 use super::global_map_svg::{
     rasterize_global_backdrop, rasterize_global_backdrop_rgba, GlobalMapSvgInput,
@@ -28,7 +28,7 @@ use super::human_overlay::{
     WATERWAY_SEA_MINOR_FADE_START_PX_PER_RAD,
 };
 use super::palette::{
-    mineral_category_rgb, mineral_grade_marker_scale, CITY_PLAN_PALETTE, GLOBAL_MAP_EXPORT_PALETTE,
+    mineral_category_rgb, mineral_grade_marker_scale, GLOBAL_MAP_EXPORT_PALETTE,
     MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA, RESOURCE_CHOKEPOINT_RING_RGBA,
     RESOURCE_MINING_SPUR_RGBA, RESOURCE_TRADE_CORRIDOR_CASING_RGBA,
     RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA, RESOURCE_TRADE_CORRIDOR_INTL_RGBA,
@@ -38,7 +38,8 @@ use super::svg_util::{
     encode_gray16_png_with_text, encode_gray8_png, encode_rgba_png, encode_stored_rgb_png,
     encode_stored_zip, linear_to_srgb_u8,
 };
-use crate::world::human::{CityLandmarkKind, CityPoint2, CityRoadKind, LocalCityPlan};
+use super::CityPlanSvgOptions;
+use crate::world::human::LocalCityPlan;
 use crate::world::natural::{MineralGrade, SurfaceWaterKind};
 use crate::world::spatial::UnitVector3;
 
@@ -712,231 +713,48 @@ const fn water_kind_to_mask(water: SurfaceWaterKind) -> u8 {
     }
 }
 
-/// Renders an M6 [`LocalCityPlan`] as a crisp, VTT-ready high-resolution PNG reusing the same
-/// terrain hillshade and roof color SSOT as the live egui viewer and SVG exporter.
-///
-/// Note: text labels remain in vector SVG export (`render_city_plan_svg`) so PNG exports stay
-/// clean for tabletop VTT map layers.
+/// Renders the shared geometric layers at the selected resolution as an RGB PNG.
+/// The tabletop layer omits labels and marginalia. SVG retains both.
 pub fn render_city_plan_png(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> RasterPngExport {
-    let pal = &CITY_PLAN_PALETTE;
-    let world_w = plan.boundary.window_width_m.max(1.0);
-    let world_h = plan.boundary.window_height_m.max(1.0);
-    let width_px = opts.width_px.clamp(640, 4_096);
-    let height_px = ((width_px as f32 * world_h / world_w).round() as u32).max(480);
-    let scale = width_px as f32 / world_w;
-    let zoom_w = (scale / 0.65).clamp(0.85, 2.4);
-    let to_xy = |p: CityPoint2| -> (f32, f32) { (p.x_m * scale, p.y_m * scale) };
-
-    let src_rgb = rasterize_city_plan_terrain_rgb(
+    let map = Map::export(plan, opts);
+    let (width_px, height_px) = (map.width as u32, map.height as u32);
+    let src = rasterize_city_plan_terrain_rgb(
         plan,
         opts.show_contours,
         opts.show_unbuildable_slope,
         opts.show_zones,
     );
     let mut rgb = bilinear_upscale_rgb(
-        &src_rgb,
+        &src,
         plan.grid_width,
         plan.grid_height,
         width_px as usize,
         height_px as usize,
     );
     let mut canvas = RgbCanvas::rgb(width_px as usize, height_px as usize, &mut rgb);
-
-    // 1. Extramural farms.
-    if opts.show_zones {
-        for f in &plan.farms {
-            if f.polygon.len() < 3 {
-                continue;
-            }
-            let poly: Vec<(f32, f32)> = f.polygon.iter().map(|&p| to_xy(p)).collect();
-            let fill = if f.shade > 0.5 {
-                pal.farm_green
-            } else {
-                pal.farm_ochre
-            };
-            canvas.fill_polygon(&poly, fill);
-            canvas.stroke_closed_polygon(&poly, 0.9, pal.farm_border);
-        }
-    }
-
-    // 2. Roads & bridges.
-    for road in &plan.roads {
-        if road.points.len() < 2 {
-            continue;
-        }
-        let pts: Vec<(f32, f32)> = road.points.iter().map(|&p| to_xy(p)).collect();
-        match road.kind {
-            CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach => {
-                canvas.draw_polyline_aa(&pts, road.width_m * scale, pal.road_major_casing);
-                canvas.draw_polyline_aa(
-                    &pts,
-                    road.width_m * scale * 0.65,
-                    rgb_opaque(pal.road_major_core),
-                );
-            }
-            CityRoadKind::SecondaryInner | CityRoadKind::SecondarySuburb => {
-                canvas.draw_polyline_aa(&pts, road.width_m * scale, pal.road_inner_tint);
-            }
-        }
-    }
-    for bridge in &plan.bridges {
-        if bridge.points.len() < 2 {
-            continue;
-        }
-        let pts: Vec<(f32, f32)> = bridge.points.iter().map(|&p| to_xy(p)).collect();
-        canvas.draw_polyline_aa(&pts, 7.2 * zoom_w, rgb_opaque(pal.bridge_casing));
-        canvas.draw_polyline_aa(&pts, 4.2 * zoom_w, rgb_opaque(pal.bridge_deck));
-    }
-
-    // 3. Piers.
-    for pier in &plan.piers {
-        let mx = pier.base.x_m + pier.angle_rad.cos() * pier.length_m * 0.5;
-        let my = pier.base.y_m + pier.angle_rad.sin() * pier.length_m * 0.5;
-        let (cx, cy) = to_xy(CityPoint2::new(mx, my));
-        let hw = pier.length_m * scale * 0.5;
-        let hh = (7.5 * scale).max(3.2) * 0.5;
-        let (sa, ca) = pier.angle_rad.sin_cos();
-        let pts = [
-            (cx - hw * ca + hh * sa, cy - hw * sa - hh * ca),
-            (cx + hw * ca + hh * sa, cy + hw * sa - hh * ca),
-            (cx + hw * ca - hh * sa, cy + hw * sa + hh * ca),
-            (cx - hw * ca - hh * sa, cy - hw * sa + hh * ca),
-        ];
-        canvas.fill_polygon(&pts, rgb_opaque(pal.pier_fill));
-        canvas.stroke_closed_polygon(&pts, 0.9, rgb_opaque(pal.pier_stroke));
-    }
-
-    // 4. Parks & woodlands.
-    for park in &plan.parks {
-        for bed in &park.beds {
-            if bed.len() >= 3 {
-                let poly: Vec<(f32, f32)> = bed.iter().map(|&p| to_xy(p)).collect();
-                canvas.fill_polygon(&poly, rgb_opaque(pal.park_fill));
-                canvas.stroke_closed_polygon(&poly, 0.8, pal.park_border);
-            }
-        }
-        for &(c, r_m) in &park.trees {
-            let (cx, cy) = to_xy(c);
-            let r = (r_m * scale).clamp(2.4, 10.5);
-            canvas.draw_disc_aa(cx + 1.4, cy + 1.8, r, pal.roof_shadow);
-            canvas.draw_disc_aa(cx, cy, r + 0.8, [92, 110, 76, 180]);
-            canvas.draw_disc_aa(cx, cy, r, pal.tree_canopy);
-        }
-    }
-
-    // 5. Plaza.
-    for lm in &plan.landmarks {
-        if lm.kind != CityLandmarkKind::Plaza || lm.polygon.len() < 3 {
-            continue;
-        }
-        let poly: Vec<(f32, f32)> = lm.polygon.iter().map(|&p| to_xy(p)).collect();
-        canvas.fill_polygon(&poly, rgb_opaque(pal.plaza_fill));
-        canvas.stroke_closed_polygon(&poly, 0.9, rgb_opaque(pal.quay_outer));
-        for part in &lm.parts {
-            if part.len() >= 3 {
-                let pts: Vec<(f32, f32)> = part.iter().map(|&p| to_xy(p)).collect();
-                canvas.fill_polygon(&pts, rgb_opaque(pal.landmark_gold));
-                canvas.stroke_closed_polygon(&pts, 1.0, pal.roof_outline);
-            }
-        }
-    }
-
-    // 6. Buildings.
-    if opts.show_buildings {
-        let outline_w = (0.75 * zoom_w).clamp(0.65, 1.3);
-        if opts.show_building_shading {
-            let sh_dx = (1.1 * zoom_w).clamp(0.8, 2.0);
-            let sh_dy = (1.3 * zoom_w).clamp(1.0, 2.2);
-            for b in &plan.buildings {
-                if b.footprint.len() < 3 {
-                    continue;
-                }
-                let pts: Vec<(f32, f32)> = b
-                    .footprint
-                    .iter()
-                    .map(|&p| {
-                        let (x, y) = to_xy(p);
-                        (x + sh_dx, y + sh_dy)
-                    })
-                    .collect();
-                canvas.fill_polygon(&pts, pal.roof_shadow);
-            }
-        }
-        for b in &plan.buildings {
-            if b.footprint.len() < 3 {
-                continue;
-            }
-            let pts: Vec<(f32, f32)> = b.footprint.iter().map(|&p| to_xy(p)).collect();
-            let fill = rgb_opaque(city_plan_roof_fill_srgb(b.zone, b.tone));
-            canvas.fill_polygon(&pts, fill);
-            canvas.stroke_closed_polygon(&pts, outline_w, pal.roof_outline);
-        }
-    }
-
-    // 7. Upper landmarks (Citadel & Temple).
-    for lm in &plan.landmarks {
-        if !matches!(
-            lm.kind,
-            CityLandmarkKind::Citadel | CityLandmarkKind::Temple | CityLandmarkKind::CivicNode
-        ) {
-            continue;
-        }
-        if lm.polygon.len() >= 3 {
-            let yard: Vec<(f32, f32)> = lm.polygon.iter().map(|&p| to_xy(p)).collect();
-            canvas.fill_polygon(&yard, rgb_opaque(pal.plaza_fill));
-        }
-        let fill = if lm.kind == CityLandmarkKind::Citadel {
-            rgb_opaque(pal.landmark_stone)
-        } else {
-            rgb_opaque(pal.landmark_gold)
-        };
-        for part in &lm.parts {
-            if part.len() >= 3 {
-                let pts: Vec<(f32, f32)> = part.iter().map(|&p| to_xy(p)).collect();
-                canvas.fill_polygon(&pts, fill);
-                canvas.stroke_closed_polygon(&pts, 1.8 * zoom_w, rgb_opaque(pal.wall_outer));
-            }
-        }
-    }
-
-    // 8. Walls, waterfront quays, towers & gates.
-    for chain in &plan.wall_chains {
-        for (i, pair) in chain.points.windows(2).enumerate() {
-            let p0 = to_xy(pair[0]);
-            let p1 = to_xy(pair[1]);
-            let is_wf = chain.waterfront_flags.get(i).copied().unwrap_or(false);
-            if is_wf {
-                canvas.draw_segment_aa(p0, p1, 2.8 * zoom_w, rgb_opaque(pal.quay_outer));
-                canvas.draw_segment_aa(p0, p1, 1.2 * zoom_w, rgb_opaque(pal.quay_inner));
-            } else {
-                canvas.draw_segment_aa(p0, p1, 4.6 * zoom_w, rgb_opaque(pal.wall_outer));
-                canvas.draw_segment_aa(p0, p1, 1.7 * zoom_w, rgb_opaque(pal.wall_inner));
-            }
-        }
-        let tr = (3.8 * zoom_w).clamp(2.8, 6.2);
-        for &tower in &chain.towers {
-            let (tx, ty) = to_xy(tower);
-            canvas.draw_disc_aa(tx, ty, tr + 1.0, rgb_opaque(pal.wall_outer));
-            canvas.draw_disc_aa(tx, ty, tr, rgb_opaque(pal.tower_fill));
-        }
-    }
-    for gate in &plan.gates {
-        let (cx, cy) = to_xy(gate.position);
-        let (sin, cos) = gate.angle_rad.sin_cos();
-        let pass_half = 5.2 * zoom_w;
-        canvas.draw_segment_aa(
-            (cx - cos * pass_half, cy - sin * pass_half),
-            (cx + cos * pass_half, cy + sin * pass_half),
-            3.6 * zoom_w,
-            rgb_opaque(pal.road_major_core),
-        );
-    }
-
+    city_plan_render::draw(&mut canvas, plan, map, &Relief::build(plan), opts);
     let png_bytes = encode_stored_rgb_png(width_px, height_px, &rgb);
     RasterPngExport {
         width_px,
         height_px,
         png_bytes,
+    }
+}
+
+impl Canvas for RgbCanvas<'_> {
+    fn line(&mut self, path: &[Pt], (width, ink): Pen) {
+        self.draw_polyline_aa(path, width, ink);
+    }
+    fn polygon(&mut self, path: &[Pt], fill: Option<Ink>, outline: Option<Pen>) {
+        if let Some(ink) = fill {
+            self.fill_polygon(path, ink);
+        }
+        if let Some((width, ink)) = outline {
+            self.stroke_closed_polygon(path, width, ink);
+        }
+    }
+    fn disc(&mut self, (x, y): Pt, r: f32, ink: Ink) {
+        self.draw_disc_aa(x, y, r, ink);
     }
 }
 
@@ -1129,11 +947,6 @@ fn draw_resource_trade_raster<F: Fn(f64, f64) -> (f32, f32)>(
             }
         }
     }
-}
-
-#[inline]
-fn rgb_opaque(c: [u8; 3]) -> [u8; 4] {
-    [c[0], c[1], c[2], 255]
 }
 
 #[inline]
@@ -1433,7 +1246,8 @@ impl<'a> RgbCanvas<'a> {
                 let x_start = span[0].floor().max(0.0) as isize;
                 let x_end = span[1].ceil().min((self.width.saturating_sub(1)) as f32) as isize;
                 for x in x_start..=x_end {
-                    self.blend_pixel(x, y, color, 1.0);
+                    let coverage = (span[1].min(x as f32 + 1.0) - span[0].max(x as f32)).max(0.0);
+                    self.blend_pixel(x, y, color, coverage);
                 }
             }
         }

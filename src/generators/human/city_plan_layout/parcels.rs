@@ -8,7 +8,10 @@ use super::{
     WardArchetype, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MIN_FRONTAGE_M,
     MIN_JUNCTION_EDGE_M, REGULAR_STREET_HALF_M, TAU, WALL_CLEARANCE_M,
 };
-use crate::world::human::{CITY_PLAN_MAX_LOT_ASPECT, CITY_PLAN_SUBURB_BAND_M};
+use crate::world::human::{
+    CITY_PLAN_MAX_LOT_ASPECT, CITY_PLAN_SUBURB_BAND_M, COTTAGE_DEPTH_M, COTTAGE_WIDTH_M,
+};
+use noise::{NoiseFn, Perlin};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -17,6 +20,7 @@ pub(super) struct Streets<'a> {
     pub(super) roads: &'a [CityRoadPolyline],
     pub(super) walls: &'a [CityWallChain],
     pub(super) first_branch: usize,
+    pub(super) fringe_uses: &'a [CityBuildingZone],
     pub(super) bridgeheads: &'a [CityPoint2],
 }
 
@@ -141,15 +145,18 @@ fn obstructs(r: &Rect, c: Corridor) -> bool {
     }) || point_in_polygon(c.a, r)
 }
 
-// Separating axes of both rectangles, allowing coincident party walls.
-fn overlaps(r: &Rect, s: &Rect) -> bool {
-    [r, s].into_iter().all(|poly| {
-        let other = if std::ptr::eq(poly, r) { s } else { r };
+// Strict separating axes (Gottschalk et al., OBBTree, 1996). f32 coordinates
+// expand exactly to f64. Never use the frontage projection tolerance to admit
+// penetration, especially while bisecting the maximum depth against a rear wall.
+fn overlaps(r: &Rect, s: &Rect, clearance_m: f64) -> bool {
+    [(r, s), (s, r)].into_iter().all(|(poly, other)| {
         edges(poly).all(|(a, b)| {
-            other.iter().any(|p| {
-                (b.x_m - a.x_m) * (p.y_m - a.y_m) - (b.y_m - a.y_m) * (p.x_m - a.x_m)
-                    > EPS * a.distance_to(b)
-            })
+            let (x, y) = (f64::from(a.x_m), f64::from(a.y_m));
+            let (dx, dy) = (f64::from(b.x_m) - x, f64::from(b.y_m) - y);
+            let gap = clearance_m * (dx * dx + dy * dy).sqrt();
+            other
+                .iter()
+                .any(|p| dx * (f64::from(p.y_m) - y) + gap > dy * (f64::from(p.x_m) - x))
         })
     })
 }
@@ -193,24 +200,28 @@ impl Space<'_> {
             self.seen.push(0);
         }
     }
-    fn claim(&mut self, r: Rect) -> bool {
+    fn fits(&mut self, r: &Rect) -> bool {
         if !r.iter().all(|&p| self.terrain.is_dry_buildable(p, 0.0)) {
             return false;
         }
+        // Midpoints of compound wings are stored in f32 after reserving the
+        // envelope. Leave one coordinate rounding unit outside independent lots.
+        let clearance = f64::from(self.terrain.world_w * f32::EPSILON);
         self.stamp += 1;
-        for i in self.cells(&r, 0.0) {
+        for i in self.cells(r, 0.0) {
             let t = self.terrain;
             if t.surface[i].is_water() || t.slope_deg[i] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
                 let a = CityPoint2::new((i % t.gw) as f32 * t.cell_m, (i / t.gw) as f32 * t.cell_m);
                 let b = shift(a, 1.0, 0.0, t.cell_m);
                 if overlaps(
-                    &r,
+                    r,
                     &[
                         a,
                         b,
                         shift(b, 0.0, 1.0, t.cell_m),
                         shift(a, 0.0, 1.0, t.cell_m),
                     ],
+                    clearance,
                 ) {
                     return false;
                 }
@@ -218,7 +229,7 @@ impl Space<'_> {
             for &j in &self.bins[i].roads {
                 if self.seen[j] != self.stamp {
                     self.seen[j] = self.stamp;
-                    if obstructs(&r, self.corridors[j]) {
+                    if obstructs(r, self.corridors[j]) {
                         return false;
                     }
                 }
@@ -227,19 +238,217 @@ impl Space<'_> {
                 let k = self.corridors.len() + j;
                 if self.seen[k] != self.stamp {
                     self.seen[k] = self.stamp;
-                    if overlaps(&r, &self.lots[j]) {
+                    if overlaps(r, &self.lots[j], clearance) {
                         return false;
                     }
                 }
             }
         }
+        true
+    }
+    fn claim(&mut self, r: Rect) {
         for i in self.cells(&r, 0.0) {
             self.bins[i].lots.push(self.lots.len());
         }
         self.lots.push(r);
         self.seen.push(0);
-        true
     }
+}
+
+/// Extend actual street ends at the open core boundary. These short continuations
+/// keep the use of the adjoining ward and fade independently of the highway rows.
+pub(super) fn extend_open_wards(
+    roads: &mut Vec<CityRoadPolyline>,
+    blocks: &[Block],
+    terrain: &TerrainView<'_>,
+    rng: &mut ChaCha8Rng,
+) -> Vec<CityBuildingZone> {
+    let mut uses = Vec::new();
+    let mut roots = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for block in blocks {
+        for s in &block.sides {
+            if s.street.is_some() {
+                continue;
+            }
+            for p in [s.a, s.b] {
+                if !seen.insert((p.x_m.to_bits(), p.y_m.to_bits()))
+                    || roots
+                        .iter()
+                        .any(|&q| p.distance_to(q) < CITY_PLAN_SUBURB_BAND_M)
+                {
+                    continue;
+                }
+                let Some(tangent) = roads
+                    .iter()
+                    .filter(|r| r.kind != CityRoadKind::MajorArterial)
+                    .flat_map(|r| r.points.windows(2))
+                    .find_map(|w| {
+                        if w[0] == p {
+                            Some(w[1])
+                        } else if w[1] == p {
+                            Some(w[0])
+                        } else {
+                            None
+                        }
+                    })
+                else {
+                    continue;
+                };
+                let (x, y) = norm2(p.x_m - tangent.x_m, p.y_m - tangent.y_m);
+                let run = rng.random_range(CITY_PLAN_SUBURB_BAND_M * 0.5..CITY_PLAN_SUBURB_BAND_M);
+                let end = shift(p, x, y, run);
+                if !terrain.is_dry_buildable(end, *COTTAGE_DEPTH_M.start())
+                    || !dry_segment(p, end, terrain)
+                    || roads.iter().any(|r| {
+                        r.points
+                            .windows(2)
+                            .any(|w| segments_strictly_intersect(p, end, w[0], w[1]))
+                    })
+                    || blocks.iter().any(|b| {
+                        b.sides
+                            .iter()
+                            .any(|s| segments_strictly_intersect(p, end, s.a, s.b))
+                            || point_in_polygon(end, &b.polygon())
+                    })
+                {
+                    continue;
+                }
+                roots.push(p);
+                roads.push(CityRoadPolyline {
+                    points: vec![p, end],
+                    kind: CityRoadKind::SecondarySuburb,
+                    width_m: REGULAR_STREET_HALF_M * 2.0,
+                    entry_label: None,
+                });
+                uses.push(block.zone);
+            }
+        }
+    }
+    uses
+}
+
+// Vanegas §4 strip cut in local street coordinates. Intersect all inward
+// rays with the actual block boundary, including oblique backs and side returns.
+// Opposing street fronts share the available depth, a wall has no opposing row.
+fn strip_limit(
+    front: &Front,
+    block: &Block,
+    roads: &[CityRoadPolyline],
+    line: (CityPoint2, CityPoint2),
+    depth: f32,
+) -> f32 {
+    let (a, b) = line;
+    let (x, y) = norm2(b.x_m - a.x_m, b.y_m - a.y_m);
+    let mut limit = depth;
+    for side in &block.sides {
+        if side.a == front.a && side.b == front.b {
+            continue;
+        }
+        let (dx, dy) = (side.b.x_m - side.a.x_m, side.b.y_m - side.a.y_m);
+        let proj = dx * x + dy * y;
+        if proj.abs() <= EPS {
+            continue;
+        }
+        let cos = proj / dx.hypot(dy);
+        let half = side.street.map_or(0.0, |i| roads[i].width_m * 0.5);
+        for p in [a, lerp(a, b, 0.5), b] {
+            let (u, v) = (p.x_m - side.a.x_m, p.y_m - side.a.y_m);
+            let t = (u * x + v * y) / proj;
+            if !(0.0..=1.0).contains(&t) {
+                continue;
+            }
+            let d = (t * dy - v) * x - (t * dx - u) * y;
+            if d <= 0.0 {
+                continue;
+            }
+            let available = d - half / cos.abs();
+            // Only facing street fronts share backs. An oblique return
+            // contributes its clearance but does not reserve an empty wedge.
+            if half > 0.0 && cos < -std::f32::consts::FRAC_1_SQRT_2 && p == lerp(a, b, 0.5) {
+                limit = limit.min(available * 0.5);
+            } else {
+                limit = limit.min(available);
+            }
+        }
+    }
+    limit
+}
+
+// Nested rectangles make clearance monotone. Use the same SAT and terrain
+// predicate for a fully occupied rear, a clipped corner and the accepted lot.
+fn fit_strip(
+    space: &mut Space<'_>,
+    line: (CityPoint2, CityPoint2),
+    depth: f32,
+    poly: Option<&[CityPoint2]>,
+    minimum: f32,
+) -> Option<Rect> {
+    let (a, b) = line;
+    let (x, y) = norm2(a.y_m - b.y_m, b.x_m - a.x_m);
+    let make = |d| [a, b, shift(b, x, y, d), shift(a, x, y, d)];
+    let mut lo = minimum.max(a.distance_to(b) / CITY_PLAN_MAX_LOT_ASPECT + EPS);
+    let mut hi = depth.min(a.distance_to(b) * CITY_PLAN_MAX_LOT_ASPECT - EPS);
+    if hi < lo {
+        return None;
+    }
+    let mut fits = |r: &Rect| {
+        poly.is_none_or(|p| {
+            r.iter().all(|&v| point_in_polygon(v, p))
+                && !edges(p)
+                    .any(|(u, v)| edges(r).any(|(a, b)| segments_strictly_intersect(u, v, a, b)))
+        }) && space.fits(r)
+    };
+    if fits(&make(hi)) {
+        return Some(make(hi));
+    }
+    if !fits(&make(lo)) {
+        return None;
+    }
+    while hi - lo > EPS {
+        let d = (lo + hi) * 0.5;
+        if fits(&make(d)) {
+            lo = d;
+        } else {
+            hi = d;
+        }
+    }
+    Some(make(lo))
+}
+
+// Bounded random partitions, conserving total arc length. Draw only from the
+// interval that leaves the remaining fronts admissible (Vanegas et al. §4).
+fn widths(length: f32, zone: CityBuildingZone, rng: &mut ChaCha8Rng) -> Vec<f32> {
+    let range = zone.frontage_range();
+    let (min, max) = (*range.start(), *range.end());
+    let n = (length / ((min + max) * 0.5)).round().max(1.0) as usize;
+    let mut remaining = length;
+    let mut widths = Vec::with_capacity(n);
+    for k in (1..n).rev() {
+        let lo = min.max(remaining - max * k as f32);
+        let hi = max.min(remaining - min * k as f32);
+        let w = if hi > lo {
+            rng.random_range(lo..hi)
+        } else {
+            remaining / (k + 1) as f32
+        };
+        widths.push(w);
+        remaining -= w;
+    }
+    widths.push(remaining);
+    widths
+}
+
+// Perlin (2002) spatially coherent thinning, with one correlation length per
+// cottage pair. Distance is measured through the branch junction when present.
+fn occupied(p: CityPoint2, d: f32, field: &Perlin) -> bool {
+    let t = d / (3.0 * CITY_PLAN_SUBURB_BAND_M);
+    if t >= 1.0 {
+        return false;
+    }
+    let wavelength = f64::from(CITY_PLAN_SUBURB_BAND_M * 0.5);
+    let noise = field.get([f64::from(p.x_m) / wavelength, f64::from(p.y_m) / wavelength]) as f32;
+    noise >= t - 0.5
 }
 
 struct Front {
@@ -247,7 +456,6 @@ struct Front {
     b: CityPoint2,
     road: usize,
     block: Option<usize>,
-    offset: f32,
 }
 
 /// Subdivides block faces and external road ribbons into dry, non-overlapping wings.
@@ -277,7 +485,6 @@ pub(super) fn build_rows(
                     b: s.b,
                     road,
                     block: Some(i),
-                    offset: 0.0,
                 });
             }
         }
@@ -297,10 +504,7 @@ pub(super) fn build_rows(
         if r.kind != CityRoadKind::MajorArterial && road < streets.first_branch {
             continue;
         }
-        let mut offset = 0.0;
         for w in r.points.windows(2) {
-            let start = offset;
-            offset += w[0].distance_to(w[1]);
             if !dry_segment(w[0], w[1], terrain) {
                 continue;
             }
@@ -311,7 +515,6 @@ pub(super) fn build_rows(
                     b,
                     road,
                     block: None,
-                    offset: start,
                 });
             }
         }
@@ -324,85 +527,110 @@ pub(super) fn build_rows(
             .then_with(|| (ra.kind as u8).cmp(&(rb.kind as u8)))
             .then_with(|| b.a.distance_to(b.b).total_cmp(&a.a.distance_to(a.b)))
     });
+    let first_fringe = streets.roads.len() - streets.fringe_uses.len();
+    let field = Perlin::new(rng.random());
+    // Keep suburban spacing independent of the number of inner lots.
+    let mut rural = rng.clone();
+    rural.set_stream(1);
     let mut houses = Vec::new();
+    let mut pending = Vec::new();
     for f in fronts {
         let zone = f.block.map_or(CityBuildingZone::Suburb, |i| blocks[i].zone);
-        let depth = zone.strip_depth();
-        let length = f.a.distance_to(f.b);
-        let half = streets.roads[f.road].width_m * 0.5;
+        let outer = f.block.is_none();
+        let rng = if outer { &mut rural } else { &mut *rng };
+        let road = &streets.roads[f.road];
         let (x, y) = norm2(f.b.x_m - f.a.x_m, f.b.y_m - f.a.y_m);
-        let inset = if f.block.is_some() {
-            REGULAR_STREET_HALF_M
-        } else {
-            0.0
-        };
-        let usable = length - 2.0 * inset;
-        if usable < CITY_PLAN_MIN_FRONTAGE_M + EPS {
+        let inset = if outer { 0.0 } else { REGULAR_STREET_HALF_M };
+        let usable = f.a.distance_to(f.b) - 2.0 * inset;
+        if usable < CITY_PLAN_MIN_FRONTAGE_M + EPS || outer && usable < *COTTAGE_WIDTH_M.start() {
             continue;
         }
-        let count = (usable / (depth * 0.5)).round().max(1.0) as usize;
-        let width = usable / count as f32;
-        let front = |k: usize| shift(shift(f.a, x, y, inset + k as f32 * width), -y, x, half);
-        for k in 0..count {
-            let (a, b) = (front(k), front(k + 1));
-            // Continue the spacing phase through every curve knot. Outlying strips
-            // leave one vacant parcel then three vacant parcels per occupied lot.
-            if f.block.is_none() {
-                let mid = lerp(a, b, 0.5);
-                // A side street is accessed through its junction, not diagonally across lots.
-                let route = &streets.roads[f.road];
-                let distance = entrances
-                    .iter()
-                    .map(|&p| {
-                        if f.road >= streets.first_branch {
-                            p.distance_to(route.points[0]) + route.points[0].distance_to(mid)
-                        } else {
-                            p.distance_to(mid)
-                        }
-                    })
-                    .fold(f32::INFINITY, f32::min);
-                let band = (distance / CITY_PLAN_SUBURB_BAND_M) as usize;
-                let ordinal = (f.offset / (depth * 0.5)).round() as usize + k;
-                if band >= 3 || ordinal % (1 << band) != 0 {
+        let mut offset = inset;
+        for w in widths(usable, zone, rng) {
+            let mut along = w;
+            let mut start = offset;
+            offset += w;
+            if outer {
+                // Stagger the ends, retaining physical street contact along the
+                // entire front. Recesses are cut out of the back of the footprint.
+                along = along.min(*COTTAGE_WIDTH_M.end());
+                if along < *COTTAGE_WIDTH_M.start() {
                     continue;
                 }
+                start += rng.random::<f32>() * (w - along);
             }
+            let project = |s| shift(shift(f.a, x, y, s), -y, x, road.width_m * 0.5);
+            let (a, b) = (project(start), project(start + along));
             if a.distance_to(b) < CITY_PLAN_MIN_FRONTAGE_M {
                 continue;
             }
-            let mut d = depth;
-            if let Some(i) = f.block {
-                // Parallel opposing strips meet on a common back line when shallow.
-                let mid = lerp(a, b, 0.5);
-                for s in &blocks[i].sides {
-                    if let Some(j) = s.street {
-                        let (u, v) = norm2(s.b.x_m - s.a.x_m, s.b.y_m - s.a.y_m);
-                        if x * u + y * v < -1.0 + EPS {
-                            let back =
-                                mid.distance_to_segment(s.a, s.b) - streets.roads[j].width_m * 0.5;
-                            d = d.min(back * 0.5);
-                        }
-                    }
-                }
-            }
-            if d < CITY_PLAN_MIN_FRONTAGE_M || d > CITY_PLAN_MAX_LOT_ASPECT * width {
-                continue;
-            }
-            let rect = [a, b, shift(b, -y, x, d), shift(a, -y, x, d)];
-            if let Some(i) = f.block {
-                let poly = &polygons[i];
-                if !rect.iter().all(|&p| point_in_polygon(p, poly))
-                    || edges(poly).any(|(u, v)| {
-                        edges(&rect).any(|(a, b)| segments_strictly_intersect(u, v, a, b))
-                    })
-                {
+            pending.push((a, b));
+            while let Some((a, b)) = pending.pop() {
+                // Trim independent lot ends by the projection roundoff budget.
+                // Without this, different depths can round coincident walls to
+                // opposite sides of the same line. Never retreat from the street.
+                let (a, b) = (shift(a, x, y, EPS), shift(b, x, y, -EPS));
+                if a.distance_to(b) < CITY_PLAN_MIN_FRONTAGE_M {
                     continue;
                 }
+                let mut minimum = CITY_PLAN_MIN_FRONTAGE_M;
+                let depth = if let Some(i) = f.block {
+                    strip_limit(&f, &blocks[i], streets.roads, (a, b), zone.strip_depth())
+                } else {
+                    let mid = lerp(a, b, 0.5);
+                    let root = road.points[0];
+                    let distance = if f.road >= first_fringe {
+                        2.0 * root.distance_to(mid)
+                    } else {
+                        entrances
+                            .iter()
+                            .map(|&p| {
+                                if f.road >= streets.first_branch {
+                                    p.distance_to(root) + root.distance_to(mid)
+                                } else {
+                                    p.distance_to(mid)
+                                }
+                            })
+                            .fold(f32::INFINITY, f32::min)
+                    };
+                    if !occupied(mid, distance, &field) {
+                        continue;
+                    }
+                    minimum = *COTTAGE_DEPTH_M.start();
+                    rng.random_range(COTTAGE_DEPTH_M)
+                };
+                let rect = fit_strip(
+                    &mut space,
+                    (a, b),
+                    depth,
+                    f.block.map(|i| polygons[i].as_slice()),
+                    minimum,
+                );
+                // Repeat the strip cut only when a wide facade loses buildable
+                // depth. Each child must support a full-length street frontage.
+                if !outer
+                    && a.distance_to(b) > 2.0 * (CITY_PLAN_MIN_FRONTAGE_M + EPS)
+                    && rect
+                        .as_ref()
+                        .is_none_or(|r| r[1].distance_to(r[2]) + CITY_PLAN_MIN_FRONTAGE_M < depth)
+                {
+                    let min = (CITY_PLAN_MIN_FRONTAGE_M + EPS) / a.distance_to(b);
+                    let mid = lerp(a, b, rng.random_range(min..=1.0 - min));
+                    pending.push((mid, b));
+                    pending.push((a, mid));
+                    continue;
+                }
+                let Some(rect) = rect else {
+                    continue;
+                };
+                space.claim(rect);
+                let use_zone = if f.road >= first_fringe {
+                    streets.fringe_uses[f.road - first_fringe]
+                } else {
+                    zone
+                };
+                create_watabou_ortho_building(rect, use_zone, outer, &mut houses, rng);
             }
-            if !space.claim(rect) {
-                continue;
-            }
-            create_watabou_ortho_building(rect, zone, &mut houses, rng);
         }
     }
     houses
@@ -413,10 +641,12 @@ pub(super) fn build_rows(
 fn create_watabou_ortho_building(
     [a, b, c, d]: Rect,
     zone: CityBuildingZone,
+    outer: bool,
     houses: &mut Vec<CityBuildingFootprint>,
     rng: &mut ChaCha8Rng,
 ) {
-    let compound = a.distance_to(d) >= 2.0 * CITY_PLAN_MIN_FRONTAGE_M
+    let compound = !outer
+        && a.distance_to(d) >= 2.0 * CITY_PLAN_MIN_FRONTAGE_M
         && a.distance_to(d) <= CITY_PLAN_MAX_LOT_ASPECT * a.distance_to(b) * 0.5
         && a.distance_to(b) >= 2.0 * (CITY_PLAN_MIN_FRONTAGE_M + EPS)
         && rng.random_bool(0.5);
@@ -434,8 +664,18 @@ fn create_watabou_ortho_building(
     };
     if compound {
         let (m, n) = (lerp(a, b, 0.5), lerp(d, c, 0.5));
-        add([a, m, n, d]);
-        add([m, b, lerp(b, c, 0.5), lerp(m, n, 0.5)]);
+        let back = lerp(m, n, 0.5);
+        let left = [a, m, n, d];
+        let right = [m, b, lerp(b, c, 0.5), back];
+        // If rounding put the short wing's corner on the wrong side of
+        // the common wall, subtract the mirrored corner instead.
+        if overlaps(&left, &right, 0.0) {
+            add([a, m, back, lerp(a, d, 0.5)]);
+            add([m, b, c, n]);
+        } else {
+            add(left);
+            add(right);
+        }
     } else {
         add([a, b, c, d]);
     }
@@ -501,35 +741,38 @@ pub(super) fn place_civic_nodes(
         SettlementTier::RegionalCenter => 3,
         SettlementTier::Town => 1 + usize::from(!heads.is_empty()),
     };
+    // Collect incident road classes once. Most lots never meet a junction,
+    // and their eligibility does not change as landmarks are assigned.
+    let mut incident = std::collections::HashMap::new();
     let mut nodes = heads.to_vec();
-    for road in roads
-        .iter()
-        .filter(|r| r.kind != CityRoadKind::SecondarySuburb)
-    {
-        for &p in &road.points {
-            if roads
-                .iter()
-                .filter(|r| r.points.contains(&p))
-                .nth(1)
-                .is_some()
-            {
+    for r in roads {
+        for &p in &r.points {
+            let entry = incident
+                .entry((p.x_m.to_bits(), p.y_m.to_bits()))
+                .or_insert((0, false));
+            entry.0 += 1;
+            entry.1 |= r.kind != CityRoadKind::SecondarySuburb;
+            if entry.0 == 2 && entry.1 {
                 nodes.push(p);
             }
         }
     }
+    let mut eligible: Vec<_> = houses
+        .iter()
+        .map(|b| {
+            b.compound_id == 0
+                && nodes.iter().any(|p| {
+                    (p.x_m - b.center.x_m).abs() <= MIN_JUNCTION_EDGE_M
+                        && b.center.distance_to(*p) <= MIN_JUNCTION_EDGE_M
+                })
+        })
+        .collect();
     for _ in 0..count {
         let Some((i, _)) = houses
             .iter()
             .enumerate()
-            .filter(|(_, b)| b.compound_id == 0)
+            .filter(|(i, _)| eligible[*i])
             .filter_map(|(i, b)| {
-                let near = nodes
-                    .iter()
-                    .map(|&p| b.center.distance_to(p))
-                    .fold(f32::INFINITY, f32::min);
-                if near > MIN_JUNCTION_EDGE_M {
-                    return None;
-                }
                 let separation = landmarks
                     .iter()
                     .map(|l| b.center.distance_to(l.center) - l.radius_m)
@@ -541,6 +784,7 @@ pub(super) fn place_civic_nodes(
         else {
             break;
         };
+        eligible.swap_remove(i);
         let b = houses.swap_remove(i);
         let (a, q) = b.frontage_edge.expect("street lots have a facade");
         let direction = compass_4_zh((b.center.y_m - center.y_m).atan2(b.center.x_m - center.x_m));

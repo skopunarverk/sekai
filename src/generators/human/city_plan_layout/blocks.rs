@@ -1,5 +1,6 @@
 //! Planar subdivision of dissolved districts. A cut produces two closed faces with a
 //! common road index. Both sides register their T junctions on that same centerline.
+use crate::world::human::{CityFeatureTag, BLOCK_DEPTH_RATIO};
 use std::collections::{HashMap, VecDeque};
 
 use super::{
@@ -246,6 +247,25 @@ pub(super) fn build_blocks(
             });
             sides.push(Side { a, b, street });
         }
+        let offsets: Vec<_> = g
+            .ring
+            .iter()
+            .zip(g.ring.iter().cycle().skip(1))
+            .zip(&sides)
+            .map(|((&u, &v), s)| {
+                if s.street.is_some() {
+                    return 0.0;
+                }
+                if super::is_waterfront_wall_edge(c, u, v, terrain) {
+                    super::QUAY_CLEARANCE_M + REGULAR_STREET_HALF_M
+                } else if boundary.has_tag(CityFeatureTag::Walled) {
+                    super::WALL_CLEARANCE_M + REGULAR_STREET_HALF_M
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        inset_patrol_lanes(&mut sides, &offsets, &mut net);
         subdivide(
             Block {
                 zone: g.zone,
@@ -264,6 +284,64 @@ pub(super) fn build_blocks(
         net.finish(&mut blocks, plaza.centroid);
     }
     blocks
+}
+
+// Parallel offset with mitred joins (Aichholzer et al. 1995). Keep the full
+// clearance outside the street width. Both adjoining streets get a real junction.
+fn inset_patrol_lanes(sides: &mut [Side], offsets: &[f32], net: &mut Network<'_>) {
+    if offsets.iter().all(|&d| d == 0.0) {
+        return;
+    }
+    let n = sides.len();
+    let normals: Vec<_> = sides
+        .iter()
+        .map(|s| norm2(s.a.y_m - s.b.y_m, s.b.x_m - s.a.x_m))
+        .collect();
+    let mut corners = Vec::with_capacity(n);
+    for (i, s) in sides.iter().enumerate() {
+        let j = (i + n - 1) % n;
+        let (d, e) = (offsets[j], offsets[i]);
+        let (x, y) = normals[j];
+        let (u, v) = normals[i];
+        let det = x * v - y * u;
+        let (dx, dy) = if det.abs() < 1.0e-5 {
+            (u * d.max(e), v * d.max(e))
+        } else {
+            ((v * d - y * e) / det, (x * e - u * d) / det)
+        };
+        let p = CityPoint2::new(s.a.x_m + dx, s.a.y_m + dy);
+        if d == 0.0 && p.distance_to_segment(sides[j].a, s.a) > 0.001
+            || e == 0.0 && p.distance_to_segment(s.a, s.b) > 0.001
+        {
+            return;
+        }
+        corners.push(p);
+    }
+    if polygon_self_intersects(&corners) || signed_area(&corners) <= 0.0 {
+        return;
+    }
+    for (i, s) in sides.iter().enumerate() {
+        let (a, b) = (corners[i], corners[(i + 1) % n]);
+        if (s.b.x_m - s.a.x_m) * (b.x_m - a.x_m) + (s.b.y_m - s.a.y_m) * (b.y_m - a.y_m) <= 0.0
+            || offsets[i] > 0.0 && !dry_segment(a, b, net.terrain)
+        {
+            return;
+        }
+    }
+    for (i, s) in sides.iter_mut().enumerate() {
+        let (a, b) = (corners[i], corners[(i + 1) % n]);
+        if let Some(id) = s.street {
+            if a != s.a {
+                net.register(id, a);
+            }
+            if b != s.b {
+                net.register(id, b);
+            }
+        } else if offsets[i] > 0.0 {
+            s.street = Some(net.add(vec![a, b], CityRoadKind::SecondaryInner));
+        }
+        (s.a, s.b) = (a, b);
+    }
 }
 
 // Dolya, Neighbourhood Generator (2021): a bent bisector softens repeated
@@ -291,7 +369,7 @@ fn subdivide(block: Block, style: Fabric, net: &mut Network<'_>, out: &mut Vec<B
     }
     for (x, y, mid, span) in axes {
         // Two opposing strips per child street, leaving deeper old-city courts open.
-        if span < 4.0 * depth + 2.0 * REGULAR_STREET_HALF_M {
+        if span < BLOCK_DEPTH_RATIO * depth + 2.0 * REGULAR_STREET_HALF_M {
             continue;
         }
         let mut hits = Vec::new();

@@ -7282,10 +7282,7 @@ pub(crate) fn show_spherical_hover_panel_with_context(
                                 tr("查看局部城图", "Open Local City Plan")
                             };
                             if theme::primary_button(ui, true, cta_label)
-                                .on_hover_text(tr(
-                                    "基于真值层岸线、河道、入境干道与高程按需生成局部 2D 城图",
-                                    "Generate a terrain-adaptive local 2D city plan from shoreline, rivers, roads, and elevation",
-                                ))
+                                .on_hover_text(city_plan_hint())
                                 .clicked()
                             {
                                 outcome.open_city_plan = Some(settlement.id);
@@ -7313,8 +7310,8 @@ pub(crate) fn show_spherical_hover_panel_with_context(
 
                 // 0b. State / Polity Dossier when inspecting sovereign territory (expanded at top
                 // for non-city territory / polity label picks; compact collapsible under City Dossier).
-                let route_card_active = is_pinned
-                    && matches!(selected_entity, Some(SelectedSurfaceEntity::Route(_)));
+                let route_card_active =
+                    is_pinned && matches!(selected_entity, Some(SelectedSurfaceEntity::Route(_)));
                 if !route_card_active && civ.mode().is_civilization() {
                     if let Some(polity) = civ.polity_at(probed_cell) {
                         show_polity_dossier_card(
@@ -9115,10 +9112,7 @@ pub(crate) fn show_spherical_inspector_interactive(
                 tr("查看局部城图", "Open Local City Plan")
             };
             if theme::primary_button(ui, true, label)
-                .on_hover_text(tr(
-                    "基于真值层岸线、河道、入境干道与高程按需生成局部 2D 城图",
-                    "Generate a terrain-adaptive local 2D city plan from shoreline, rivers, roads, and elevation",
-                ))
+                .on_hover_text(city_plan_hint())
                 .clicked()
             {
                 outcome.open_city_plan = Some(sid);
@@ -11087,6 +11081,12 @@ pub enum SphericalUiError {
     Presentation(#[from] SphericalPresentationError),
 }
 
+fn city_plan_hint() -> &'static str {
+    crate::ui::i18n::tr(
+        "根据当地的岸线、河流、道路和地势生成城图",
+        "Generate a city plan from the local shoreline, rivers, roads and terrain",
+    )
+}
 #[cfg(test)]
 mod attribution_badge_tests {
     use super::*;

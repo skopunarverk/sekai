@@ -281,7 +281,24 @@ fn trace_outer_approach(
     {
         return None;
     }
-    let smooth = smooth_polyline_pinned(&raw, 3);
+    // Keep dry approach chords long enough for a broadside cottage. Never
+    // simplify a reach that touches a water cell, including either landing.
+    let curve = smooth_polyline_pinned(&raw, 3);
+    let mut smooth = vec![start];
+    for (i, &p) in curve.iter().enumerate().skip(1) {
+        let a = smooth[smooth.len() - 1];
+        if let Some(&b) = curve.get(i + 1) {
+            if a.distance_to(p) < *crate::world::human::COTTAGE_WIDTH_M.start()
+                && p.distance_to_segment(a, b) < super::REGULAR_STREET_HALF_M
+                && dry_segment(a, b, terrain)
+                && dry_segment(a, p, terrain)
+                && dry_segment(p, b, terrain)
+            {
+                continue;
+            }
+        }
+        smooth.push(p);
+    }
     // Amanatides & Woo (1987): visit each raster interval after smoothing, including
     // corner clips shorter than a sample step. Preserve every traversed river cell.
     let mut points = vec![start];

@@ -141,6 +141,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
                 assert!(!plan.bridges.is_empty());
             }
         }
+        cartography(&plan);
         layout_metrics(&plan, elapsed_ms);
         if let Some(dir) = std::env::var_os("SEKAI_M6_EXPORT_PNG") {
             std::fs::write(
@@ -575,6 +576,7 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
     // Compare occupied facade metres, not sub-rectangles. A two-wing guildhall
     // should contribute the same frontage as a single house of the same width.
     let mut occupied = [0.0_f32; 3];
+    let (mut roofs, mut facades, mut depths) = (0.0, 0.0, 0.0);
     let mut needles = 0;
     let mut detached = 0;
     for b in &plan.buildings {
@@ -584,6 +586,12 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
         // The two adjacent sides of a rectangular wing give its exact OBB.
         assert_eq!(b.footprint.len(), 4);
         let (x, y) = (a.distance_to(c), c.distance_to(b.footprint[2]));
+        if b.zone == CityBuildingZone::Suburb {
+            facades += x;
+            depths += y;
+        } else {
+            roofs += x * y;
+        }
         if x.min(y) < 2.8 || x.max(y) > CITY_PLAN_MAX_LOT_ASPECT * x.min(y) {
             needles += 1;
         }
@@ -656,14 +664,32 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
         .filter(|l| l.kind == CityLandmarkKind::CivicNode)
         .count();
     eprintln!("[R15] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
+    eprintln!(
+        "[cover] non-suburban roofs={roofs:.0} m2 cottage ratio={:.2}",
+        facades / depths
+    );
     assert!(kinds.iter().all(|&n| n > 0));
     assert!((largest - total).abs() <= total * f64::EPSILON * plan.roads.len() as f64);
     assert_eq!(connected, kinds[0]);
     assert_eq!((frontages, detached, needles), (n, 0, 0));
     assert_eq!((united, spines), (districts, districts));
     assert!((1..=4).contains(&civic));
-    // The measured five-city minimum exceeded the existing estuary fixture floor.
-    assert!(n >= 150);
+    // The old count alone favoured many thin wings. Require the sampled
+    // city to retain at least its pre-revision roof area. The baseline comes
+    // from the five pre-change JSON exports (rounded down to whole 1000 m²).
+    let baseline = match plan.boundary.cell.raw() {
+        1613 => 112_000.0,
+        461 => 29_000.0,
+        4093 => 25_000.0,
+        1007 => 39_000.0,
+        1058 => 32_000.0,
+        other => panic!("missing measured reference area for cell {other}"),
+    };
+    assert!(
+        roofs >= baseline,
+        "lost urban roof area: {roofs} < {baseline}"
+    );
+    assert!(facades > depths, "highway houses must face broadside");
     if !plan.boundary.has_tag(CityFeatureTag::Walled) {
         assert!(occupied[0] > occupied[1] && occupied[1] > occupied[2] && occupied[2] > 0.0);
         assert!(!plan.farms.is_empty());
@@ -671,6 +697,72 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
     if !cfg!(debug_assertions) {
         assert!(ms < 80.0, "local generation took {ms:.2} ms");
     }
+}
+
+fn cartography(plan: &LocalCityPlan) {
+    let options = sekai::view::CityPlanSvgOptions::default();
+    let svg = sekai::view::render_city_plan_svg(plan, &options);
+    if let Some(dir) = std::env::var_os("SEKAI_M6_EXPORT_SVG") {
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("city-{}.svg", plan.boundary.cell.raw())),
+            &svg,
+        )
+        .expect("svg");
+    }
+    let title = svg
+        .split_once("<title>")
+        .expect("title start")
+        .1
+        .split_once("</title>")
+        .expect("title end")
+        .0;
+    assert!(!title.contains("M6") && title.ends_with("Sekai City Plan"));
+    let curved = svg
+        .matches(r#"data-role="district" data-layout="curve""#)
+        .count();
+    let visible = svg.matches(r#"data-role="district""#).count();
+    let river = svg
+        .matches(r#"data-role="river" data-layout="curve""#)
+        .count();
+    // One district needed a horizontal fallback in the narrow estuary.
+    assert_eq!(visible, plan.districts.len());
+    assert!(curved + 1 >= visible);
+    if plan
+        .boundary
+        .river
+        .as_ref()
+        .and_then(|r| r.name_zh.as_ref())
+        .is_some()
+    {
+        assert_eq!(river, 1);
+    }
+    let line = svg
+        .split_once(r#"id="scale-bar""#)
+        .expect("scale")
+        .1
+        .split_once(r#"points=""#)
+        .expect("scale path")
+        .1
+        .split('"')
+        .next()
+        .expect("coordinates");
+    let x: Vec<_> = line
+        .split_ascii_whitespace()
+        .map(|p| {
+            p.split_once(',')
+                .expect("scale point")
+                .0
+                .parse::<f32>()
+                .expect("x")
+        })
+        .collect();
+    let span = x[1] - x[0];
+    assert!(span > 0.0 && span <= options.width_px as f32 * 0.35);
+    eprintln!(
+        "[plate] {} curved={curved}/{} visible={visible} river={river} scale_px={span:.1}",
+        plan.boundary.name_latin,
+        plan.districts.len()
+    );
 }
 
 fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> serde_json::Value {
