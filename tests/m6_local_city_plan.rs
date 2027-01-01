@@ -10,9 +10,10 @@ use sekai::generators::human::{
 };
 use sekai::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
 use sekai::world::human::{
-    CityBuildingZone, CityFeatureTag, CityLandmarkKind, CityPoint2, CityRoadKind, CitySurfaceKind,
-    CultureArchetype, HumanGeographyMode, LocalCityPlan, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
-    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_QUAY_EDGE_DISTANCE_M,
+    CityBuildingZone, CityFeatureTag, CityLandmarkKind, CityMorphology, CityPoint2, CityRoadKind,
+    CitySurfaceKind, HumanGeographyMode, LocalCityPlan, SettlementTier,
+    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_MAX_LOT_ASPECT,
+    CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_SUBURB_BAND_M,
 };
 use sekai::world::natural::NaturalQualityProfile;
 
@@ -38,20 +39,28 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
     let names =
         ToponymyGenerator::generate(atlas.snapshot(), &civ, &sr, 42, &cancel).expect("toponymy");
 
-    // Pick 4 distinct real settlements showcasing diverse Sekai geography & cultures:
-    // 1. Coastal/riverine Capital (or largest capital)
-    // 2. Natural-harbor Sea Port (or sea+river port)
-    // 3. Mountain-pass fortress town
-    // 4. Nomadic camp or inland river town
+    // Distinct contracts require a metropolis, estuary capital, mountain river
+    // fortress, an organic inland control and a real unwalled river approach.
     let settlements = sr.settlements();
+    // Build the existing UI geometry once, outside the per-city timer. The CLI
+    // and the client must sample the same fine bed even on mixed coastal cells.
+    let geometry =
+        sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
+    let anchor = |sid| {
+        geometry
+            .settlements()
+            .iter()
+            .find(|s| s.id == sid)
+            .map(|s| s.direction)
+    };
     let mut picks = Vec::new();
 
     if let Some(s) = settlements
         .iter()
-        .find(|s| s.is_capital && s.port_kind.is_port())
+        .find(|s| s.tier == SettlementTier::Metropolis)
         .or_else(|| settlements.iter().find(|s| s.is_capital))
     {
-        picks.push(("国都示例", s.id));
+        picks.push(("大都会", s.id));
     }
     if let Some(s) = settlements
         .iter()
@@ -72,67 +81,120 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
     {
         picks.push(("关隘示例", s.id));
     }
-    if let Some(s) = settlements
-        .iter()
-        .find(|s| {
-            !s.is_capital
-                && !s.is_pass_town
-                && !s.port_kind.is_port()
-                && s.culture_id
-                    .and_then(|cid| civ.culture(cid))
-                    .is_some_and(|c| c.archetype == CultureArchetype::Woodland)
-                && !picks.iter().any(|p| p.1 == s.id)
-        })
-        .or_else(|| {
-            settlements.iter().find(|s| {
-                !s.is_capital
-                    && !s.is_pass_town
-                    && !s.port_kind.is_port()
-                    && s.culture_id
-                        .and_then(|cid| civ.culture(cid))
-                        .is_some_and(|c| c.archetype == CultureArchetype::Nomadic)
-                    && !picks.iter().any(|p| p.1 == s.id)
-            })
-        })
-        .or_else(|| {
-            settlements.iter().find(|s| {
-                !s.is_capital && !s.port_kind.is_port() && !picks.iter().any(|p| p.1 == s.id)
-            })
-        })
-    {
-        picks.push(("有机商镇", s.id));
+    // Only the inland control removes the wall. The bridge fixture is unwalled in M3.
+    let mut organic = [None; 2];
+    for s in settlements.iter().filter(|s| {
+        !s.is_capital && !s.is_pass_town && !s.port_kind.is_port() && s.tier == SettlementTier::Town
+    }) {
+        let b = extract_city_boundary_conditions(
+            atlas.snapshot(),
+            &habitat,
+            &civ,
+            &sr,
+            &names,
+            s.id,
+            anchor(s.id),
+        )
+        .expect("town");
+        if b.morphology != CityMorphology::OrganicMarket {
+            continue;
+        }
+        if b.river.is_some() && !b.has_tag(CityFeatureTag::Walled) {
+            organic[1].get_or_insert(s.id);
+        } else if b.river.is_none() {
+            organic[0].get_or_insert(s.id);
+        }
+        if organic.iter().all(Option::is_some) {
+            break;
+        }
     }
-
-    assert!(
-        picks.len() >= 3,
-        "seed 42 world must yield at least 3 diverse settlements"
-    );
+    picks.push(("无墙商镇", organic[0].expect("unwalled organic town")));
+    picks.push(("无墙桥镇", organic[1].expect("organic river town")));
+    assert_eq!(picks.len(), 5);
 
     let mut exported = Vec::new();
     let mut terrain_failures = Vec::new();
     let mut real_dest_road_count = 0usize;
     for (slot_label, sid) in picks {
         let t0 = Instant::now();
-        let boundary = extract_city_boundary_conditions(
+        let mut boundary = extract_city_boundary_conditions(
             atlas.snapshot(),
             &habitat,
             &civ,
             &sr,
             &names,
             sid,
-            None,
+            anchor(sid),
         )
         .expect("extract truth-layer-T boundary conditions");
+        if slot_label == "无墙商镇" {
+            boundary.tags.retain(|t| *t != CityFeatureTag::Walled);
+        }
         let plan = generate_local_city_plan(&boundary).expect("generate valid local city plan");
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+        if slot_label.starts_with("无墙") {
+            assert_eq!(boundary.morphology, CityMorphology::OrganicMarket);
+            assert!(!boundary.has_tag(CityFeatureTag::Walled));
+            assert!(plan.wall_chains.is_empty() && plan.gates.is_empty());
+            if slot_label == "无墙桥镇" {
+                assert!(!plan.bridges.is_empty());
+            }
+        }
+        layout_metrics(&plan, elapsed_ms);
+        if let Some(dir) = std::env::var_os("SEKAI_M6_EXPORT_PNG") {
+            std::fs::write(
+                std::path::Path::new(&dir).join(format!("city-{}.png", boundary.cell.raw())),
+                sekai::view::render_city_plan_png(&plan, &Default::default()).png_bytes,
+            )
+            .expect("png");
+        }
         // Re-verify determinism on first city.
-        if exported.is_empty() {
-            let plan2 = generate_local_city_plan(&boundary).expect("deterministic repeat");
+        if slot_label == "大都会" {
+            let mut plan2 = generate_local_city_plan(&boundary).expect("deterministic repeat");
             assert_eq!(
                 plan, plan2,
                 "local city plan must be bit-for-bit deterministic"
             );
+            // Reuse the repeat plan for single-field corruption tests. A valid
+            // centroid cannot excuse a wet rear vertex or a non-finite road.
+            let rear = plan2.buildings[0].footprint[2];
+            let wet = plan2
+                .surface
+                .iter()
+                .position(|s| s.is_water())
+                .expect("river");
+            plan2.buildings[0].footprint[2] = CityPoint2::new(
+                ((wet % plan2.grid_width) as f32 + 0.5) * plan2.cell_size_m,
+                ((wet / plan2.grid_width) as f32 + 0.5) * plan2.cell_size_m,
+            );
+            assert!(matches!(
+                plan2.validate(),
+                Err(sekai::world::human::CityPlanValidationError::BuildingTerrainViolation { .. })
+            ));
+            plan2.buildings[0].footprint[2] = rear;
+            plan2.roads[0].width_m = f32::NAN;
+            assert!(plan2.validate().is_err());
+            assert!(plan
+                .farms
+                .iter()
+                .any(
+                    |f| plan.sample_point(f.center.x_m, f.center.y_m).zone_label_zh == "近郊农田"
+                ));
+            assert!(plan
+                .parks
+                .iter()
+                .filter(|p| p.is_woodland)
+                .flat_map(|p| &p.trees)
+                .any(|(c, _)| plan.sample_point(c.x_m, c.y_m).zone_label_zh == "城郊林地"));
+            assert!(plan
+                .roads
+                .iter()
+                .filter(|r| r.kind == CityRoadKind::SecondarySuburb)
+                .any(|r| {
+                    let p = r.points[0];
+                    plan.sample_point(p.x_m, p.y_m).zone_label_zh == "街巷"
+                }));
         }
 
         eprintln!(
@@ -263,7 +325,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
                 let min_wall_d = main_wall
                     .points
                     .windows(2)
-                    .map(|seg| point_to_segment_dist(pier.base, seg[0], seg[1]))
+                    .map(|seg| pier.base.distance_to_segment(seg[0], seg[1]))
                     .fold(f32::INFINITY, f32::min);
                 if min_wall_d > 26.0 {
                     terrain_failures.push(format!(
@@ -356,18 +418,20 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
                 .any(|bridge| road.points.contains(&bridge.points[0]))
             {
                 let start = road.points[0];
-                if !plan.gates.iter().any(|gate| gate.position == start) {
+                if boundary.has_tag(CityFeatureTag::Walled)
+                    && !plan.gates.iter().any(|gate| gate.position == start)
+                {
                     terrain_failures.push(format!(
                         "{}: bridge has no city opening",
                         boundary.name_latin
                     ));
                 }
-                if !real_approach
-                    && !plan.roads.iter().any(|inner| {
-                        inner.kind == CityRoadKind::SecondaryInner
-                            && inner.points.first() == Some(&start)
-                    })
-                {
+                if !plan.roads.iter().any(|inner| {
+                    matches!(
+                        inner.kind,
+                        CityRoadKind::SecondaryInner | CityRoadKind::CitadelApproach
+                    ) && inner.points.contains(&start)
+                }) {
                     terrain_failures.push(format!(
                         "{}: bridge has no inner street",
                         boundary.name_latin
@@ -436,18 +500,177 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
     }
 }
 
-fn point_to_segment_dist(p: CityPoint2, a: CityPoint2, b: CityPoint2) -> f32 {
-    let dx = b.x_m - a.x_m;
-    let dy = b.y_m - a.y_m;
-    let l2 = dx * dx + dy * dy;
-    let t = if l2 > 1e-6 {
-        (((p.x_m - a.x_m) * dx + (p.y_m - a.y_m) * dy) / l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let cx = a.x_m + dx * t;
-    let cy = a.y_m + dy * t;
-    (p.x_m - cx).hypot(p.y_m - cy)
+// Inspect published coordinates, including T-junctions in the middle of a polyline.
+// Do not weld nearby but disconnected roads for this measurement.
+fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
+    use std::collections::{HashMap, HashSet};
+    let key = |p: CityPoint2| (p.x_m.to_bits(), p.y_m.to_bits());
+    let mut incident: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut lengths = Vec::new();
+    let mut kinds = [0; 4];
+    for (i, r) in plan.roads.iter().enumerate() {
+        kinds[r.kind as usize] += 1;
+        for &p in &r.points {
+            incident.entry(key(p)).or_default().push(i);
+        }
+        lengths.push(
+            r.points
+                .windows(2)
+                .map(|s| f64::from(s[0].distance_to(s[1])))
+                .sum::<f64>(),
+        );
+    }
+    let plaza = plan
+        .landmarks
+        .iter()
+        .find(|l| l.kind == CityLandmarkKind::Plaza)
+        .expect("market");
+    let mut visited = vec![false; plan.roads.len()];
+    let mut largest = 0.0_f64;
+    let mut connected = 0;
+    let mut queue = vec![key(plaza.center)];
+    let mut from_market = true;
+    loop {
+        let mut length = 0.0;
+        while let Some(node) = queue.pop() {
+            if let Some(ids) = incident.remove(&node) {
+                for i in ids {
+                    if std::mem::replace(&mut visited[i], true) {
+                        continue;
+                    }
+                    length += lengths[i];
+                    let r = &plan.roads[i];
+                    if from_market && r.kind == CityRoadKind::MajorArterial {
+                        connected += 1;
+                    }
+                    queue.extend(r.points.iter().copied().map(key));
+                }
+            }
+        }
+        largest = largest.max(length);
+        from_market = false;
+        let Some(&p) = incident.keys().next() else {
+            break;
+        };
+        queue.push(p);
+    }
+    let total = lengths.iter().sum::<f64>();
+    let frontages = plan
+        .buildings
+        .iter()
+        .filter(|b| b.frontage_edge.is_some())
+        .count();
+    let mut bands = [0usize; 3];
+    let entries: Vec<_> = plan
+        .roads
+        .iter()
+        .filter(|r| r.kind == CityRoadKind::MajorArterial)
+        .map(|r| r.points[0])
+        .chain(
+            plan.bridges
+                .iter()
+                .flat_map(|b| [b.points[0], b.points[b.points.len() - 1]]),
+        )
+        .collect();
+    // Compare occupied facade metres, not sub-rectangles. A two-wing guildhall
+    // should contribute the same frontage as a single house of the same width.
+    let mut occupied = [0.0_f32; 3];
+    let mut needles = 0;
+    let mut detached = 0;
+    for b in &plan.buildings {
+        let Some((a, c)) = b.frontage_edge else {
+            continue;
+        };
+        // The two adjacent sides of a rectangular wing give its exact OBB.
+        assert_eq!(b.footprint.len(), 4);
+        let (x, y) = (a.distance_to(c), c.distance_to(b.footprint[2]));
+        if x.min(y) < 2.8 || x.max(y) > CITY_PLAN_MAX_LOT_ASPECT * x.min(y) {
+            needles += 1;
+        }
+        let m = CityPoint2::new((a.x_m + c.x_m) * 0.5, (a.y_m + c.y_m) * 0.5);
+        if !plan.roads.iter().any(|road| {
+            [m, a, c].into_iter().all(|p| {
+                let d = road
+                    .points
+                    .windows(2)
+                    .map(|w| p.distance_to_segment(w[0], w[1]))
+                    .fold(f32::INFINITY, f32::min);
+                (d - road.width_m * 0.5).abs() < 0.001
+            })
+        }) {
+            detached += 1;
+        }
+        if b.zone == CityBuildingZone::Suburb {
+            let d = entries
+                .iter()
+                .map(|&p| p.distance_to(m))
+                .fold(f32::INFINITY, f32::min);
+            let band = ((d / CITY_PLAN_SUBURB_BAND_M) as usize).min(2);
+            bands[band] += 1;
+            occupied[band] += x;
+        }
+    }
+    let mut united = 0;
+    let mut spines = 0;
+    for (idx, d) in plan.districts.iter().enumerate() {
+        let mut seen = HashSet::from([0]);
+        let mut pending = vec![0];
+        while let Some(i) = pending.pop() {
+            let a = &d.polygons[i];
+            for (j, b) in d.polygons.iter().enumerate() {
+                if !seen.contains(&j)
+                    && a.iter().zip(a.iter().cycle().skip(1)).any(|(u, v)| {
+                        b.iter()
+                            .zip(b.iter().cycle().skip(1))
+                            .any(|(p, q)| u == q && v == p)
+                    })
+                {
+                    seen.insert(j);
+                    pending.push(j);
+                }
+            }
+        }
+        if seen.len() == d.polygons.len() && d.boundary_rings.len() == 1 {
+            united += 1;
+        }
+        if (5..=9).contains(&d.label_spine.len())
+            && d.label_spine.windows(2).all(|w| {
+                (0..=4).all(|i| {
+                    let t = i as f32 / 4.0;
+                    let r = plan.sample_point(
+                        w[0].x_m + (w[1].x_m - w[0].x_m) * t,
+                        w[0].y_m + (w[1].y_m - w[0].y_m) * t,
+                    );
+                    !r.surface.is_water() && r.district_index == Some(idx)
+                })
+            })
+        {
+            spines += 1;
+        }
+    }
+    let n = plan.buildings.len();
+    let districts = plan.districts.len();
+    let civic = plan
+        .landmarks
+        .iter()
+        .filter(|l| l.kind == CityLandmarkKind::CivicNode)
+        .count();
+    eprintln!("[R15] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
+    assert!(kinds.iter().all(|&n| n > 0));
+    assert!((largest - total).abs() <= total * f64::EPSILON * plan.roads.len() as f64);
+    assert_eq!(connected, kinds[0]);
+    assert_eq!((frontages, detached, needles), (n, 0, 0));
+    assert_eq!((united, spines), (districts, districts));
+    assert!((1..=4).contains(&civic));
+    // The measured five-city minimum exceeded the existing estuary fixture floor.
+    assert!(n >= 150);
+    if !plan.boundary.has_tag(CityFeatureTag::Walled) {
+        assert!(occupied[0] > occupied[1] && occupied[1] > occupied[2] && occupied[2] > 0.0);
+        assert!(!plan.farms.is_empty());
+    }
+    if !cfg!(debug_assertions) {
+        assert!(ms < 80.0, "local generation took {ms:.2} ms");
+    }
 }
 
 fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> serde_json::Value {
@@ -507,7 +730,7 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
         "surf_q": surf_q,
         "ud_q": ud_q,
         "roads": plan.roads.iter().map(|r| serde_json::json!({
-            "k": r.kind as u8,
+            "k": r.kind as u8,"width_m": r.width_m,
             "lbl": r.entry_label,
             "pts": r.points.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>()
         })).collect::<Vec<_>>(),
@@ -528,7 +751,7 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
             "z": d.zone as u8,
             "a": [r1(d.anchor.x_m), r1(d.anchor.y_m)],
             "r": r1(d.radius_m),
-            "inner": d.is_inner
+            "inner": d.is_inner, "rings":d.boundary_rings, "spine":d.label_spine
         })).collect::<Vec<_>>(),
         "gates": plan.gates.iter().map(|g| serde_json::json!({
             "p": [r1(g.position.x_m), r1(g.position.y_m)],
@@ -545,7 +768,7 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
             "r": r1(l.radius_m)
         })).collect::<Vec<_>>(),
         "parks": plan.parks.iter().map(|pk| serde_json::json!({
-            "beds": pk.beds.iter().map(|bed| bed.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "woodland":pk.is_woodland,"beds": pk.beds.iter().map(|bed| bed.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "trees": pk.trees.iter().map(|(c, rad)| [r1(c.x_m), r1(c.y_m), r1(*rad)]).collect::<Vec<_>>()
         })).collect::<Vec<_>>(),
         "piers": plan.piers.iter().map(|p| [r1(p.base.x_m), r1(p.base.y_m), r2(p.angle_rad), r1(p.length_m)]).collect::<Vec<_>>(),
@@ -553,7 +776,7 @@ fn pack_plan_json(slot_label: &str, elapsed_ms: f64, plan: &LocalCityPlan) -> se
             "p": b.footprint.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>(),
             "z": b.zone as u8,
             "t": r2(b.tone),
-            "cid": b.compound_id
+            "cid": b.compound_id,"frontage":b.frontage_edge
         })).collect::<Vec<_>>(),
         "farms": plan.farms.iter().map(|f| serde_json::json!({
             "p": f.polygon.iter().map(|p| [r1(p.x_m), r1(p.y_m)]).collect::<Vec<_>>(),

@@ -857,18 +857,21 @@ fn show_city_dossier_panel(
                 .size(10.8)
                 .color(muted),
             );
+            let woodlands = plan.parks.iter().filter(|p| p.is_woodland).count();
             ui.label(
                 egui::RichText::new(if en {
                     format!(
-                        "{} farmland plots · {} civic parks",
+                        "{} farmland plots · {} civic parks · {} woodlands",
                         plan.farms.len(),
-                        plan.parks.len()
+                        plan.parks.len() - woodlands,
+                        woodlands
                     )
                 } else {
                     format!(
-                        "城郊农垦地块 {} 处 · 城内园林 {} 处",
+                        "城郊农垦地块 {} 处 · 城内园林 {} 处 · 城郊林地 {} 处",
                         plan.farms.len(),
-                        plan.parks.len()
+                        plan.parks.len() - woodlands,
+                        woodlands
                     )
                 })
                 .size(10.8)
@@ -882,6 +885,7 @@ fn show_city_dossier_panel(
                     .map(|l| match l.kind {
                         CityLandmarkKind::Citadel => tr("要塞内城", "Citadel"),
                         CityLandmarkKind::Plaza => tr("集市广场", "Market Plaza"),
+                        CityLandmarkKind::CivicNode => tr("市政建筑", "Civic hall"),
                         CityLandmarkKind::Temple => tr("圣殿宗庙", "Temple"),
                     })
                     .collect();
@@ -1176,34 +1180,31 @@ fn clip_screen_half_plane(poly: &[Pos2], origin: Pos2, normal: (f32, f32)) -> Ve
 }
 
 /// Renders Watabou v0.11.0-inspired 2.5D pitched roof shading (lit NW slope + shaded SE slope +
-/// hairline hip/gable ridge crest) aligned to the building's longest street-facing ridge axis!
+/// hairline hip/gable ridge crest) aligned to the building's surveyed frontage when available.
 fn paint_pitched_roof(
     painter: &egui::Painter,
     poly: &[Pos2],
     base_fill: Color32,
     outline: Stroke,
-    ridge_alpha: u8,
+    (ridge_alpha, frontage): (u8, Option<(CityPoint2, CityPoint2)>),
 ) {
     let n = poly.len();
     if n < 3 {
         return;
     }
-    // Find longest edge as roof ridge direction `(ux, uy)`.
-    let mut best_len2 = 0.0_f32;
-    let mut ridge_dir = (1.0_f32, 0.0_f32);
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let l2 = dx * dx + dy * dy;
-        if l2 > best_len2 {
-            best_len2 = l2;
-            let l = l2.sqrt().max(1e-4);
-            ridge_dir = (dx / l, dy / l);
-        }
-    }
-    let (ux, uy) = ridge_dir;
+    let direction = frontage
+        .map_or_else(
+            || {
+                poly.iter()
+                    .zip(poly.iter().cycle().skip(1))
+                    .map(|(&a, &b)| b - a)
+                    .max_by(|a, b| a.length_sq().total_cmp(&b.length_sq()))
+                    .unwrap_or(egui::Vec2::X)
+            },
+            |(a, b)| egui::vec2(b.x_m - a.x_m, b.y_m - a.y_m),
+        )
+        .normalized();
+    let (ux, uy) = (direction.x, direction.y);
     let (vx, vy) = (-uy, ux);
     let (mut min_u, mut max_u) = (f32::INFINITY, f32::NEG_INFINITY);
     let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -1446,20 +1447,19 @@ fn paint_roads_and_bridges(
             CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach => {
                 painter.add(Shape::line(
                     pts.clone(),
-                    Stroke::new(5.2 * zoom_w, rgba(pal.road_major_casing)),
+                    Stroke::new(road.width_m * scale, rgba(pal.road_major_casing)),
                 ));
                 painter.add(Shape::line(
                     pts,
-                    Stroke::new(3.4 * zoom_w, rgb(pal.road_major_core)),
+                    Stroke::new(road.width_m * scale * 0.65, rgb(pal.road_major_core)),
                 ));
             }
-            CityRoadKind::SecondaryInner => {
+            CityRoadKind::SecondaryInner | CityRoadKind::SecondarySuburb => {
                 painter.add(Shape::line(
                     pts,
-                    Stroke::new(3.2 * zoom_w, rgba(pal.road_inner_tint)),
+                    Stroke::new(road.width_m * scale, rgba(pal.road_inner_tint)),
                 ));
             }
-            CityRoadKind::SecondarySuburb => {}
         }
     }
 
@@ -1495,7 +1495,7 @@ fn paint_parks(
     let woodland_fill = Color32::from_rgba_unmultiplied(156, 174, 132, 224);
 
     for park in &plan.parks {
-        if park.beds.is_empty() {
+        if park.is_woodland {
             // Watabou v0.11.4 double-stroke canopy union: shadows -> outer ink -> unified foliage
             // fill so overlapping grove circles fuse into billowing hand-inked forest silhouettes!
             for &(center, radius_m) in &park.trees {
@@ -1586,7 +1586,13 @@ fn paint_plaza(
             if show_shading {
                 let sh: Vec<Pos2> = p_scr.iter().map(|&p| pos2(p.x + 1.4, p.y + 1.6)).collect();
                 paint_polygon_filled(painter, &sh, shadow_fill, Stroke::NONE);
-                paint_pitched_roof(painter, &p_scr, rgb(pal.landmark_gold), outline, 155);
+                paint_pitched_roof(
+                    painter,
+                    &p_scr,
+                    rgb(pal.landmark_gold),
+                    outline,
+                    (155, None),
+                );
             } else {
                 paint_polygon_filled(painter, &p_scr, rgb(pal.landmark_gold), outline);
             }
@@ -1605,7 +1611,7 @@ fn paint_hovered_district(
     };
     let fill = rgba(CITY_PLAN_PALETTE.district_hover_fill);
     let stroke = Stroke::new(1.25_f32, rgba(CITY_PLAN_PALETTE.district_hover_stroke));
-    for poly in &dist.polygons {
+    for poly in &dist.boundary_rings {
         if poly.len() < 3 {
             continue;
         }
@@ -1667,7 +1673,7 @@ fn paint_buildings(
         if !show_shading || b.zone == CityBuildingZone::NomadTent {
             paint_polygon_filled(painter, &poly, fill, outline);
         } else {
-            paint_pitched_roof(painter, &poly, fill, outline, 128);
+            paint_pitched_roof(painter, &poly, fill, outline, (128, b.frontage_edge));
         }
     }
 
@@ -1684,7 +1690,7 @@ fn paint_buildings(
         let poly: Vec<Pos2> = b.footprint.iter().map(|&p| to_screen(p)).collect();
         let fill = roof_fill_for_building(b.zone, b.tone);
         if show_shading {
-            paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 138);
+            paint_pitched_roof(painter, &poly, fill, Stroke::NONE, (138, b.frontage_edge));
         } else {
             paint_polygon_filled(painter, &poly, fill, Stroke::NONE);
         }
@@ -1705,7 +1711,7 @@ fn paint_upper_landmarks(
 
     for lm in &plan.landmarks {
         match lm.kind {
-            CityLandmarkKind::Temple | CityLandmarkKind::Citadel => {
+            CityLandmarkKind::Temple | CityLandmarkKind::Citadel | CityLandmarkKind::CivicNode => {
                 // Draw paved precinct / bailey courtyard first.
                 if lm.polygon.len() >= 3 {
                     let yard: Vec<Pos2> = lm.polygon.iter().map(|&p| to_screen(p)).collect();
@@ -1751,7 +1757,7 @@ fn paint_upper_landmarks(
                     }
                     let poly: Vec<Pos2> = part.iter().map(|&p| to_screen(p)).collect();
                     if show_shading {
-                        paint_pitched_roof(painter, &poly, fill, Stroke::NONE, 165);
+                        paint_pitched_roof(painter, &poly, fill, Stroke::NONE, (165, None));
                     } else {
                         paint_polygon_filled(painter, &poly, fill, Stroke::NONE);
                     }
@@ -2014,7 +2020,7 @@ fn paint_labels_and_hud(
                     (-26.0, 0.0),
                     (0.0, 32.0),
                 ],
-                CityLandmarkKind::Temple => &[
+                CityLandmarkKind::Temple | CityLandmarkKind::CivicNode => &[
                     (0.0, -16.0),
                     (0.0, 18.0),
                     (24.0, 0.0),
@@ -2566,6 +2572,13 @@ fn localized_city_zone_label_for_lang(zone_zh: &str, english: bool) -> &str {
         "中心集市" => "Central Market Plaza",
         "城门关口" => "City Gatehouse",
         "城内园林" => "Urban Park",
+        "城郊林地" => "Woodland",
+        "近郊农田" => "Farmland",
+        "市政建筑" => "Civic Hall",
+        "主干官道" => "Main Road",
+        "御道" => "Civic Avenue",
+        "内城大街" => "Inner Street",
+        "街巷" => "Lane",
         "陡坡禁建区" => "Unbuildable Slope",
         "城墙内城区" => "Walled Inner City",
         "核心聚落区" => "Core Settlement",
@@ -2590,6 +2603,8 @@ mod tests {
     fn ward_links_keep_original_indices_when_grouped_and_clicked() {
         use crate::world::human::{CityDistrict, CityPoint2};
         let ward = |name: &str, is_inner| CityDistrict {
+            boundary_rings: vec![],
+            label_spine: vec![],
             name_zh: name.into(),
             zone: CityBuildingZone::Merchant,
             anchor: CityPoint2::new(0.0, 0.0),

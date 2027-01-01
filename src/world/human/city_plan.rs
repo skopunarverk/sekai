@@ -22,7 +22,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 9;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 10;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -34,8 +34,9 @@ pub const CITY_PLAN_REGIONAL_WIDTH_M: f32 = 980.0;
 /// Local tangent-plane window width in metres for a `SettlementTier::Town`.
 pub const CITY_PLAN_TOWN_WIDTH_M: f32 = 840.0;
 
-/// Maximum buildable terrain slope in degrees (`~37.4%` grade; Vanegas et al. 2012,
-/// *CGF* 31(2), 681-690, and hillside urban-planning grade limits).
+/// Traditional hillside settlement upper engineering grade (~35–38%, here ~37.4%).
+/// Lynch & Hack, Site Planning (1984) motivates slope classes. The exact upper limit
+/// is Sekai's retained hillside policy, not a threshold from the parcel literature.
 pub const CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG: f32 = 20.5;
 
 /// Maximum slope in degrees for extramural terraced farmland patches.
@@ -190,6 +191,14 @@ pub enum CityBuildingZone {
 }
 
 impl CityBuildingZone {
+    /// R15 strip depth (metres), midpoint of the requested functional depth bands.
+    pub(crate) const fn strip_depth(self) -> f32 {
+        match self {
+            Self::Military | Self::Patriciate => 19.0,
+            Self::Merchant | Self::Administration | Self::Dockside => 15.0,
+            Self::Craftsmen | Self::Slum | Self::Suburb | Self::Farmstead | Self::NomadTent => 11.5,
+        }
+    }
     /// Returns the concise Chinese label for hover inspection.
     pub const fn label_zh(self) -> &'static str {
         match self {
@@ -221,6 +230,21 @@ pub enum CityRoadKind {
     SecondarySuburb = 3,
 }
 
+/// One suburban band spans two back-to-back rows on each side of a cross street.
+/// R15 uses this same spatial unit for successive outward density observations.
+pub const CITY_PLAN_SUBURB_BAND_M: f32 = 4.0 * CityBuildingZone::Suburb.strip_depth();
+
+/// R15 needle diagnostic for rectangular lots and compound wings.
+pub const CITY_PLAN_MAX_LOT_ASPECT: f32 = 5.5;
+/// R15 minimum continuous frontage in metres, specified for ordinary street lots.
+pub const CITY_PLAN_MIN_FRONTAGE_M: f32 = 3.0;
+
+/// Existing metric calibration of Watabou Ward.MAIN_STREET and REGULAR_STREET.
+pub(crate) const MAIN_STREET_HALF_M: f32 = 3.15;
+pub(crate) const REGULAR_STREET_HALF_M: f32 = 1.15;
+/// R15 flat expansion eligibility, applied to mean dry ward slope.
+pub(crate) const GRID_MAX_SLOPE_DEG: f32 = 10.0;
+
 /// Landmark archetype placed by causal terrain and civic rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -231,6 +255,8 @@ pub enum CityLandmarkKind {
     Citadel = 1,
     /// Major religious sanctuary or cultural hearth hall.
     Temple = 2,
+    /// Secondary guild, toll house or public hall.
+    CivicNode = 3,
 }
 
 /// Two-dimensional metric coordinate on the local tangent plane (`x_m` East, `y_m` South
@@ -245,6 +271,34 @@ pub struct CityPoint2 {
 }
 
 impl CityPoint2 {
+    fn finite(self) -> bool {
+        self.x_m.is_finite() && self.y_m.is_finite()
+    }
+
+    /// Minimum metric distance to the closed segment from a to b, including a point segment.
+    pub fn distance_to_segment(self, a: Self, b: Self) -> f32 {
+        self.segment_distance_squared(a, b).sqrt()
+    }
+
+    /// Minimum metric distance to the segments of a path, or infinity for an empty path.
+    pub(crate) fn distance_to_path(self, points: &[Self]) -> f32 {
+        points
+            .windows(2)
+            .map(|s| self.segment_distance_squared(s[0], s[1]))
+            .fold(f32::INFINITY, f32::min)
+            .sqrt()
+    }
+
+    fn segment_distance_squared(self, a: Self, b: Self) -> f32 {
+        let (dx, dy) = (b.x_m - a.x_m, b.y_m - a.y_m);
+        let t = (((self.x_m - a.x_m) * dx + (self.y_m - a.y_m) * dy)
+            / (dx * dx + dy * dy).max(f32::MIN_POSITIVE))
+        .clamp(0.0, 1.0);
+        let x = self.x_m - (a.x_m + t * dx);
+        let y = self.y_m - (a.y_m + t * dy);
+        x * x + y * y
+    }
+
     /// Constructs a new local tangent-plane point in metres.
     pub const fn new(x_m: f32, y_m: f32) -> Self {
         Self { x_m, y_m }
@@ -443,12 +497,23 @@ impl CityBoundaryConditions {
 /// One street or arterial road polyline inside a [`LocalCityPlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityRoadPolyline {
+    /// Full reserved corridor width in metres.
+    pub width_m: f32,
     /// Road tier for width and cartographic styling.
     pub kind: CityRoadKind,
     /// Ordered centerline vertices in local window metres.
     pub points: Vec<CityPoint2>,
     /// Optional directional badge drawn near the window boundary entry.
     pub entry_label: Option<String>,
+}
+
+impl CityRoadPolyline {
+    /// Returns whether the closed corridor, including round end caps, contains point p.
+    pub fn contains(&self, p: CityPoint2) -> bool {
+        self.points
+            .windows(2)
+            .any(|s| p.distance_to_segment(s[0], s[1]) <= self.width_m * 0.5)
+    }
 }
 
 /// Stone arched bridge segment where an arterial road crosses a river channel.
@@ -481,10 +546,12 @@ pub struct CityGatehouse {
     pub name_zh: String,
 }
 
-/// Non-overlapping convex polygonal building footprint subdivided from a closed urban ward
-/// (Watabou `Ward.createAlleys` / `Ward.createOrthoBuilding`) and clipped to dry buildable land.
+/// Non-overlapping convex polygonal building footprint subdivided from a street strip
+/// or nomadic tent ring, on dry buildable land.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityBuildingFootprint {
+    /// Actual street-facing footprint edge. Tents and farm buildings may lack one.
+    pub frontage_edge: Option<(CityPoint2, CityPoint2)>,
     /// Ordered convex polygon vertices in local window metres (`len >= 3`).
     pub footprint: Vec<CityPoint2>,
     /// Centroid of `footprint` in local window metres.
@@ -501,7 +568,7 @@ pub struct CityBuildingFootprint {
 /// Major civic, military, or religious landmark occupying a dedicated ward polygon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityLandmark {
-    /// Landmark type (`Plaza`, `Citadel`, or `Temple`).
+    /// Functional landmark type.
     pub kind: CityLandmarkKind,
     /// Deterministic localized Chinese landmark name (e.g. `王城内堡`, `海潮圣殿`, `港市广场`).
     pub name_zh: String,
@@ -521,6 +588,10 @@ pub struct CityLandmark {
 /// Named contiguous urban quarter or extramural suburb cluster inside a [`LocalCityPlan`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityDistrict {
+    /// Dissolved closed contours with implicit closing segments.
+    pub boundary_rings: Vec<Vec<CityPoint2>>,
+    /// Interior control points for the district name, ordered along its major axis.
+    pub label_spine: Vec<CityPoint2>,
     /// Deterministic localized Chinese district name (e.g. `铁匠坊`, `泊船坊`, `北关外坊`).
     pub name_zh: String,
     /// Dominant functional urban ward archetype of this quarter.
@@ -539,6 +610,8 @@ pub struct CityDistrict {
 /// Civic park or noble garden ward subdivided via Watabou `Park` (`Cutter.radial` / `semiRadial`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CityParkPatch {
+    /// Natural canopy cluster instead of a formal garden.
+    pub is_woodland: bool,
     /// Inset green garden bed polygons in local window metres.
     pub beds: Vec<Vec<CityPoint2>>,
     /// Deterministic leafy tree canopies `(center, radius_m)` placed inside the garden beds.
@@ -608,6 +681,9 @@ pub enum CityPlanValidationError {
     /// A numeric coordinate, elevation, or slope is non-finite.
     #[error("non-finite value detected in city plan: {context}")]
     NonFiniteValue { context: &'static str },
+    /// A street lot has no usable edge belonging to its footprint.
+    #[error("building {index} has invalid street frontage")]
+    InvalidFrontage { index: usize },
     /// A building footprint violates the dry-land or max-buildable-slope invariant.
     #[error("building {index} violates terrain constraint: {reason}")]
     BuildingTerrainViolation { index: usize, reason: &'static str },
@@ -693,9 +769,9 @@ impl LocalCityPlan {
 
         let district_hit = if !surface.is_water() {
             self.districts.iter().enumerate().find(|(_, d)| {
-                d.polygons
+                d.boundary_rings
                     .iter()
-                    .any(|poly| point_in_convex_or_simple_poly(pt, poly))
+                    .any(|poly| point_in_polygon(pt, poly))
             })
         } else {
             None
@@ -703,10 +779,9 @@ impl LocalCityPlan {
         let district_index = district_hit.map(|(di, _)| di);
 
         let landmark_hit = if !surface.is_water() {
-            self.landmarks.iter().find(|lm| {
-                point_in_convex_or_simple_poly(pt, &lm.polygon)
-                    || lm.center.distance_to(pt) <= lm.radius_m * 0.85
-            })
+            self.landmarks
+                .iter()
+                .find(|lm| point_in_polygon(pt, &lm.polygon))
         } else {
             None
         };
@@ -735,24 +810,53 @@ impl LocalCityPlan {
             let z = match lm.kind {
                 CityLandmarkKind::Citadel => "要塞高地",
                 CityLandmarkKind::Temple => "圣殿区",
+                CityLandmarkKind::CivicNode => "市政建筑",
                 CityLandmarkKind::Plaza => "中心集市",
             };
             (z, Some(lm.name_zh.clone()))
         } else if let Some(gate) = gate_hit {
             ("城门关口", Some(gate.name_zh.clone()))
-        } else if self.parks.iter().any(|park| {
-            park.beds
-                .iter()
-                .any(|bed| point_in_convex_or_simple_poly(pt, bed))
+        } else if let Some(road) = self
+            .roads
+            .iter()
+            .filter(|r| r.contains(pt))
+            .min_by_key(|r| r.kind as u8)
+        {
+            let label = match road.kind {
+                CityRoadKind::MajorArterial => "主干官道",
+                CityRoadKind::CitadelApproach => "御道",
+                CityRoadKind::SecondaryInner => "内城大街",
+                CityRoadKind::SecondarySuburb => "街巷",
+            };
+            (
+                label,
+                district_hit
+                    .map(|(_, d)| d.name_zh.clone())
+                    .or_else(|| road.entry_label.clone()),
+            )
+        } else if let Some(park) = self.parks.iter().find(|park| {
+            park.beds.iter().any(|bed| point_in_polygon(pt, bed))
+                || park.trees.iter().any(|&(c, r)| pt.distance_to(c) <= r)
         }) {
-            ("城内园林", district_hit.map(|(_, d)| d.name_zh.clone()))
-        } else if let Some(b) = self.buildings.iter().find(|b| {
-            b.center.distance_to(pt) <= 18.0 && point_in_convex_or_simple_poly(pt, &b.footprint)
-        }) {
+            (
+                if park.is_woodland {
+                    "城郊林地"
+                } else {
+                    "城内园林"
+                },
+                district_hit.map(|(_, d)| d.name_zh.clone()),
+            )
+        } else if let Some(b) = self
+            .buildings
+            .iter()
+            .find(|b| b.center.distance_to(pt) <= 18.0 && point_in_polygon(pt, &b.footprint))
+        {
             (
                 b.zone.label_zh(),
                 district_hit.map(|(_, d)| d.name_zh.clone()),
             )
+        } else if self.farms.iter().any(|f| point_in_polygon(pt, &f.polygon)) {
+            ("近郊农田", district_hit.map(|(_, d)| d.name_zh.clone()))
         } else if let Some((_, dist)) = district_hit {
             (dist.zone.label_zh(), Some(dist.name_zh.clone()))
         } else if is_unbuildable_slope {
@@ -821,6 +925,7 @@ impl LocalCityPlan {
         }
         for (index, b) in self.buildings.iter().enumerate() {
             if b.footprint.len() < 3
+                || !b.tone.is_finite()
                 || !b.center.x_m.is_finite()
                 || !b.center.y_m.is_finite()
                 || b.footprint
@@ -831,21 +936,63 @@ impl LocalCityPlan {
                     context: "building footprint",
                 });
             }
-            let idx = self.grid_index_at(b.center.x_m, b.center.y_m);
-            if self.surface[idx].is_water() {
-                return Err(CityPlanValidationError::BuildingTerrainViolation {
-                    index,
-                    reason: "building centroid lies on water",
-                });
+            match b.frontage_edge {
+                Some((a, c))
+                    if a.finite()
+                        && c.finite()
+                        && a.distance_to(c) >= CITY_PLAN_MIN_FRONTAGE_M
+                        && b.footprint
+                            .iter()
+                            .zip(b.footprint.iter().cycle().skip(1))
+                            .any(|(&u, &v)| (u, v) == (a, c) || (u, v) == (c, a)) => {}
+                None if matches!(
+                    b.zone,
+                    CityBuildingZone::NomadTent | CityBuildingZone::Farmstead
+                ) => {}
+                _ => return Err(CityPlanValidationError::InvalidFrontage { index }),
             }
-            if self.slope_deg[idx] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
-                return Err(CityPlanValidationError::BuildingTerrainViolation {
-                    index,
-                    reason: "building centroid exceeds max buildable slope",
-                });
+            for p in std::iter::once(&b.center).chain(&b.footprint) {
+                let i = self.grid_index_at(p.x_m, p.y_m);
+                if self.surface[i].is_water()
+                    || self.slope_deg[i] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
+                {
+                    return Err(CityPlanValidationError::BuildingTerrainViolation {
+                        index,
+                        reason: "building on water or excessive slope",
+                    });
+                }
             }
         }
+        let valid_line = |line: &[CityPoint2]| line.len() >= 2 && line.iter().all(|p| p.finite());
+        if self
+            .roads
+            .iter()
+            .any(|r| !r.width_m.is_finite() || r.width_m <= 0.0 || !valid_line(&r.points))
+            || self.bridges.iter().any(|b| !valid_line(&b.points))
+            || self.landmarks.iter().any(|l| {
+                !l.center.finite()
+                    || !l.angle_rad.is_finite()
+                    || !l.radius_m.is_finite()
+                    || !valid_line(&l.polygon)
+                    || l.parts.iter().any(|p| !valid_line(p))
+            })
+        {
+            return Err(CityPlanValidationError::NonFiniteValue {
+                context: "street, bridge or landmark",
+            });
+        }
         for d in &self.districts {
+            if !(5..=9).contains(&d.label_spine.len())
+                || !valid_line(&d.label_spine)
+                || d.boundary_rings.is_empty()
+                || d.boundary_rings
+                    .iter()
+                    .any(|p| p.len() < 3 || !valid_line(p))
+            {
+                return Err(CityPlanValidationError::NonFiniteValue {
+                    context: "district outline or spine",
+                });
+            }
             if !d.anchor.x_m.is_finite()
                 || !d.anchor.y_m.is_finite()
                 || !d.radius_m.is_finite()
@@ -879,7 +1026,8 @@ impl LocalCityPlan {
     }
 }
 
-fn point_in_convex_or_simple_poly(p: CityPoint2, poly: &[CityPoint2]) -> bool {
+/// Tests a metric point against a simple ring with implicit closure.
+pub(crate) fn point_in_polygon(p: CityPoint2, poly: &[CityPoint2]) -> bool {
     if poly.len() < 3 {
         return false;
     }

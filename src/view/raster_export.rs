@@ -767,13 +767,16 @@ pub fn render_city_plan_png(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
         let pts: Vec<(f32, f32)> = road.points.iter().map(|&p| to_xy(p)).collect();
         match road.kind {
             CityRoadKind::MajorArterial | CityRoadKind::CitadelApproach => {
-                canvas.draw_polyline_aa(&pts, 5.2 * zoom_w, pal.road_major_casing);
-                canvas.draw_polyline_aa(&pts, 3.4 * zoom_w, rgb_opaque(pal.road_major_core));
+                canvas.draw_polyline_aa(&pts, road.width_m * scale, pal.road_major_casing);
+                canvas.draw_polyline_aa(
+                    &pts,
+                    road.width_m * scale * 0.65,
+                    rgb_opaque(pal.road_major_core),
+                );
             }
-            CityRoadKind::SecondaryInner => {
-                canvas.draw_polyline_aa(&pts, 3.0 * zoom_w, pal.road_inner_tint);
+            CityRoadKind::SecondaryInner | CityRoadKind::SecondarySuburb => {
+                canvas.draw_polyline_aa(&pts, road.width_m * scale, pal.road_inner_tint);
             }
-            CityRoadKind::SecondarySuburb => {}
         }
     }
     for bridge in &plan.bridges {
@@ -874,7 +877,7 @@ pub fn render_city_plan_png(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
     for lm in &plan.landmarks {
         if !matches!(
             lm.kind,
-            CityLandmarkKind::Citadel | CityLandmarkKind::Temple
+            CityLandmarkKind::Citadel | CityLandmarkKind::Temple | CityLandmarkKind::CivicNode
         ) {
             continue;
         }

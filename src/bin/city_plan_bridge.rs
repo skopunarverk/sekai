@@ -17,11 +17,13 @@ use sekai::generators::human::{
     HabitatGenerator, SettlementRouteGenerator, ToponymyGenerator,
 };
 use sekai::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
+use sekai::world::human::SettlementRouteSnapshot;
 use sekai::world::human::{
     apply_local_override, export_local_city_plan_to_v1, format_world_fingerprint_hex,
     CityLocalOverrideV1, CityPlanGeoAnchor, HumanGeographyMode, SettlementId,
 };
-use sekai::world::natural::NaturalQualityProfile;
+use sekai::world::natural::{AtlasTerrainSnapshot, NaturalQualityProfile};
+use sekai::world::spatial::UnitVector3;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -80,6 +82,18 @@ fn generate_world(
     let names = ToponymyGenerator::generate(atlas.snapshot(), &civ, &sr, u64::from(seed), &cancel)
         .map_err(|e| e.to_string())?;
     Ok((atlas, habitat, civ, sr, names))
+}
+
+// Use the same fine-bed site as PreparedHumanGlobeGeometry without preparing
+// unrelated global routes. Both export and override must resolve the same window.
+fn settlement_anchor(
+    atlas: &AtlasTerrainSnapshot,
+    sr: &SettlementRouteSnapshot,
+    id: SettlementId,
+) -> Option<UnitVector3> {
+    let cell = sr.settlement(id)?.cell;
+    let [x, y, z] = *sekai::view::resolve_dry_anchors(atlas, &[cell]).first()?;
+    UnitVector3::new(x, y, z).ok()
 }
 
 fn run_export(args: &[String]) -> Result<(), String> {
@@ -156,7 +170,7 @@ fn run_export(args: &[String]) -> Result<(), String> {
         &sr,
         &names,
         picked,
-        None,
+        settlement_anchor(atlas.snapshot(), &sr, picked),
     )
     .ok_or_else(|| format!("settlement {} not found", picked.raw()))?;
     let local_plan = generate_local_city_plan(&boundary).map_err(|e| e.to_string())?;
@@ -247,9 +261,16 @@ fn run_apply_override(args: &[String]) -> Result<(), String> {
     let (atlas, habitat, civ, sr, names) = generate_world(seed)?;
     let fp_before = atlas.snapshot().fingerprint();
     let sid = SettlementId::new(override_doc.sekai_settlement_id);
-    let boundary =
-        extract_city_boundary_conditions(atlas.snapshot(), &habitat, &civ, &sr, &names, sid, None)
-            .ok_or_else(|| format!("settlement {} not found", sid.raw()))?;
+    let boundary = extract_city_boundary_conditions(
+        atlas.snapshot(),
+        &habitat,
+        &civ,
+        &sr,
+        &names,
+        sid,
+        settlement_anchor(atlas.snapshot(), &sr, sid),
+    )
+    .ok_or_else(|| format!("settlement {} not found", sid.raw()))?;
     let local_plan = generate_local_city_plan(&boundary).map_err(|e| e.to_string())?;
     let updated = apply_local_override(&local_plan, &override_doc).map_err(|e| e.to_string())?;
     let fp_after = atlas.snapshot().fingerprint();

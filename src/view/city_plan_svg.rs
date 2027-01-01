@@ -337,14 +337,23 @@ pub fn render_city_plan_svg(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
                     &mut out,
                     &pts,
                     &rgba_css(pal.road_major_casing),
-                    5.2 * zoom_w,
+                    road.width_m * scale,
                 );
-                write_svg_polyline(&mut out, &pts, &hex_rgb(pal.road_major_core), 3.4 * zoom_w);
+                write_svg_polyline(
+                    &mut out,
+                    &pts,
+                    &hex_rgb(pal.road_major_core),
+                    road.width_m * scale * 0.65,
+                );
             }
-            CityRoadKind::SecondaryInner => {
-                write_svg_polyline(&mut out, &pts, &rgba_css(pal.road_inner_tint), 3.2 * zoom_w);
+            CityRoadKind::SecondaryInner | CityRoadKind::SecondarySuburb => {
+                write_svg_polyline(
+                    &mut out,
+                    &pts,
+                    &rgba_css(pal.road_inner_tint),
+                    road.width_m * scale,
+                );
             }
-            CityRoadKind::SecondarySuburb => {}
         }
     }
     for bridge in &plan.bridges {
@@ -392,7 +401,7 @@ pub fn render_city_plan_svg(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
         let tree_fill = rgba_css(pal.tree_canopy);
         let tree_shadow = rgba_css(pal.roof_shadow);
         for park in &plan.parks {
-            if park.beds.is_empty() {
+            if park.is_woodland {
                 for &(c, r_m) in &park.trees {
                     let (cx, cy) = to_xy(c);
                     let r = (r_m * scale).clamp(2.8, 12.5);
@@ -549,7 +558,7 @@ pub fn render_city_plan_svg(plan: &LocalCityPlan, opts: &CityPlanSvgOptions) -> 
     for lm in &plan.landmarks {
         if !matches!(
             lm.kind,
-            CityLandmarkKind::Citadel | CityLandmarkKind::Temple
+            CityLandmarkKind::Citadel | CityLandmarkKind::Temple | CityLandmarkKind::CivicNode
         ) {
             continue;
         }
@@ -1047,7 +1056,9 @@ fn write_svg_labels_and_chrome(
                     &[(0.0, -24.0), (0.0, 24.0), (30.0, 0.0), (-30.0, 0.0)]
                 }
                 CityLandmarkKind::Plaza => &[(0.0, 22.0), (0.0, -22.0), (28.0, 0.0), (-28.0, 0.0)],
-                CityLandmarkKind::Temple => &[(0.0, -18.0), (0.0, 20.0), (26.0, 0.0), (-26.0, 0.0)],
+                CityLandmarkKind::Temple | CityLandmarkKind::CivicNode => {
+                    &[(0.0, -18.0), (0.0, 20.0), (26.0, 0.0), (-26.0, 0.0)]
+                }
             };
             try_badge(out, &mut placed, p, offsets, &lm.name_zh);
         }

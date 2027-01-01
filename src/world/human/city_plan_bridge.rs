@@ -8,6 +8,7 @@
 //!   指向 `gate` 节点）以及多 polygon 坊区成员结构；
 //! - `apply_local_override` 仅作用于局部 `LocalCityPlan` 副本，绝不修改全球真值层 T 快照与指纹。
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -24,8 +25,6 @@ pub const CITY_PLAN_V1_SCHEMA_VERSION: u32 = 1;
 pub const CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION: u32 = 1;
 
 const MICRO_RESOLUTION: f64 = 8.0;
-const GATE_SNAP_RADIUS_M: f64 = 16.0;
-const BRIDGEHEAD_SNAP_RADIUS_M: f64 = 16.0;
 const WALL_GATE_MAX_DIST_M: f64 = 24.0;
 
 // 导出默认材质 ID（对应 Voxim 材料表：11=石材，14=地板/石铺装）
@@ -534,7 +533,15 @@ pub fn export_local_city_plan_to_v1(
     ];
 
     let mut nodes: Vec<CityPlanNodeV1> = Vec::new();
-    let mut node_src_pos: Vec<(String, CityPoint2, &'static str)> = Vec::new();
+    let mut node_src_pos = HashMap::new();
+    let key = |p: CityPoint2| (p.x_m.to_bits(), p.y_m.to_bits());
+    let mut incidence = HashMap::new();
+    for road in &plan.roads {
+        for &p in &road.points {
+            *incidence.entry(key(p)).or_insert(0usize) += 1;
+        }
+    }
+    let mut decks = HashMap::new();
     let mut road_edges: Vec<CityPlanRoadEdgeV1> = Vec::new();
     let mut linear_chains: Vec<CityPlanLinearChainV1> = Vec::new();
 
@@ -549,7 +556,7 @@ pub fn export_local_city_plan_to_v1(
             kind: "gate".to_owned(),
             label_zh: Some(gate.name_zh.clone()),
         });
-        node_src_pos.push((id, gate.position, "gate"));
+        node_src_pos.insert(key(gate.position), id);
     }
 
     // 2. 桥梁：每个桥段两端建 bridgehead 节点，并作为独立 bridge 道路边表达
@@ -558,7 +565,7 @@ pub fn export_local_city_plan_to_v1(
             continue;
         }
         let start_pt = bridge.points[0];
-        let end_pt = *bridge.points.last().unwrap();
+        let end_pt = bridge.points[bridge.points.len() - 1];
         let a_id = format!("n_bh_{bi}_a");
         let b_id = format!("n_bh_{bi}_b");
         let a_y = sample_target_macro_y(plan, anchor, start_pt);
@@ -577,8 +584,20 @@ pub fn export_local_city_plan_to_v1(
             kind: "bridgehead".to_owned(),
             label_zh: None,
         });
-        node_src_pos.push((a_id.clone(), start_pt, "bridgehead"));
-        node_src_pos.push((b_id.clone(), end_pt, "bridgehead"));
+        node_src_pos.insert(key(start_pt), a_id.clone());
+        node_src_pos.insert(key(end_pt), b_id.clone());
+        decks.insert(key(start_pt), key(end_pt));
+        let owner = plan
+            .roads
+            .iter()
+            .find(|road| {
+                road.points
+                    .windows(bridge.points.len())
+                    .any(|w| w == bridge.points)
+            })
+            .ok_or_else(|| {
+                CityPlanBridgeError::InvalidSourcePlan("bridge missing from road".to_owned())
+            })?;
 
         road_edges.push(CityPlanRoadEdgeV1 {
             id: format!("r_bridge_{bi}"),
@@ -590,7 +609,7 @@ pub fn export_local_city_plan_to_v1(
                 .map(|&p| anchor.forward_xz(p))
                 .collect(),
             kind: "bridge".to_owned(),
-            width_m: 8.0,
+            width_m: f64::from(owner.width_m),
             paving_material: DEFAULT_BRIDGE_MATERIAL,
             stair_slope_deg: 12.0,
             bridge_prefab_id: None,
@@ -599,46 +618,64 @@ pub fn export_local_city_plan_to_v1(
         });
     }
 
-    // 3. 道路边：端点优先吸附至既有城门或桥头节点，否则建 junction 节点
+    // 3. 按共享坐标拆边，精确复用交口。桥面已有独立边，不能再导出一条重叠陆路。
     for (ri, road) in plan.roads.iter().enumerate() {
-        if road.points.len() < 2 {
-            continue;
-        }
-        let start_pt = road.points[0];
-        let end_pt = *road.points.last().unwrap();
-        let from_node_id = snap_or_create_node(
-            &mut nodes,
-            &mut node_src_pos,
-            start_pt,
-            format!("n_road_{ri}_start"),
-            anchor,
-        );
-        let to_node_id = snap_or_create_node(
-            &mut nodes,
-            &mut node_src_pos,
-            end_pt,
-            format!("n_road_{ri}_end"),
-            anchor,
-        );
-        let (kind_str, width_m) = match road.kind {
-            CityRoadKind::MajorArterial => ("major_arterial", 8.0),
-            CityRoadKind::CitadelApproach => ("citadel_approach", 6.0),
-            CityRoadKind::SecondaryInner => ("secondary_inner", 4.0),
-            CityRoadKind::SecondarySuburb => ("secondary_suburb", 4.0),
+        let kind_str = match road.kind {
+            CityRoadKind::MajorArterial => "major_arterial",
+            CityRoadKind::CitadelApproach => "citadel_approach",
+            CityRoadKind::SecondaryInner => "secondary_inner",
+            CityRoadKind::SecondarySuburb => "secondary_suburb",
         };
-        road_edges.push(CityPlanRoadEdgeV1 {
-            id: format!("r_{ri}"),
-            from_node_id,
-            to_node_id,
-            control_points: road.points.iter().map(|&p| anchor.forward_xz(p)).collect(),
-            kind: kind_str.to_owned(),
-            width_m,
-            paving_material: DEFAULT_ROAD_PAVING_MATERIAL,
-            stair_slope_deg: 18.0,
-            bridge_prefab_id: None,
-            phase_id: "p2_networks".to_owned(),
-            entry_label: road.entry_label.clone(),
-        });
+        let mut start = 0;
+        for end in 1..road.points.len() {
+            let a = road.points[start];
+            let b = road.points[end];
+            if end + 1 < road.points.len()
+                && incidence[&key(b)] == 1
+                && !node_src_pos.contains_key(&key(b))
+            {
+                continue;
+            }
+            if decks.get(&key(a)) != Some(&key(b)) {
+                let mut node = |p: CityPoint2| {
+                    node_src_pos
+                        .entry(key(p))
+                        .or_insert_with(|| {
+                            let id = format!("n_j_{}", nodes.len());
+                            nodes.push(CityPlanNodeV1 {
+                                id: id.clone(),
+                                pos_xz: anchor.forward_xz(p),
+                                y_override: None,
+                                kind: "junction".to_owned(),
+                                label_zh: None,
+                            });
+                            id
+                        })
+                        .clone()
+                };
+                road_edges.push(CityPlanRoadEdgeV1 {
+                    id: format!("r_{ri}_{start}"),
+                    from_node_id: node(a),
+                    to_node_id: node(b),
+                    control_points: road.points[start..=end]
+                        .iter()
+                        .map(|&p| anchor.forward_xz(p))
+                        .collect(),
+                    kind: kind_str.to_owned(),
+                    width_m: f64::from(road.width_m),
+                    paving_material: DEFAULT_ROAD_PAVING_MATERIAL,
+                    stair_slope_deg: 18.0,
+                    bridge_prefab_id: None,
+                    phase_id: "p2_networks".to_owned(),
+                    entry_label: if end + 1 == road.points.len() {
+                        road.entry_label.clone()
+                    } else {
+                        None
+                    },
+                });
+            }
+            start = end;
+        }
     }
 
     // 4. 城墙与驳岸链：把城门显式绑定到对应墙段的 gate_openings[].node_id
@@ -647,7 +684,7 @@ pub fn export_local_city_plan_to_v1(
             continue;
         }
         let closed = chain.points.len() >= 3
-            && chain.points[0].distance_to(*chain.points.last().unwrap()) <= 1.0e-3;
+            && chain.points[0].distance_to(chain.points[chain.points.len() - 1]) <= 1.0e-3;
         let pts_src: &[CityPoint2] = if closed {
             &chain.points[..chain.points.len() - 1]
         } else {
@@ -752,6 +789,7 @@ pub fn export_local_city_plan_to_v1(
             CityLandmarkKind::Plaza => "plaza",
             CityLandmarkKind::Citadel => "citadel",
             CityLandmarkKind::Temple => "temple",
+            CityLandmarkKind::CivicNode => "civic_node",
         };
         districts.push(CityPlanDistrictV1 {
             id: dist_id.clone(),
@@ -766,6 +804,7 @@ pub fn export_local_city_plan_to_v1(
             CityLandmarkKind::Plaza => 4,
             CityLandmarkKind::Citadel => 36,
             CityLandmarkKind::Temple => 40,
+            CityLandmarkKind::CivicNode => default_zone_height_m(CityBuildingZone::Administration),
         };
         lots.push(CityPlanLotV1 {
             id: lot_id.clone(),
@@ -792,7 +831,14 @@ pub fn export_local_city_plan_to_v1(
             continue;
         }
         let fp_xz = anchor.forward_polygon_xz(&b.footprint);
-        let front_dir = dominant_edge_ori4(&fp_xz);
+        let front_dir = b.frontage_edge.map_or_else(
+            || dominant_edge_ori4(&fp_xz),
+            |(a, b)| {
+                let normal =
+                    f64::from((b.y_m - a.y_m).atan2(b.x_m - a.x_m)) - std::f64::consts::FRAC_PI_2;
+                angle_to_ori4(anchor.forward_angle(normal))
+            },
+        );
         let lot_id = format!("lot_b_{bi}");
         let height_m = default_zone_height_m(b.zone);
         lots.push(CityPlanLotV1 {
@@ -1024,39 +1070,6 @@ fn check_window_point(
         )));
     }
     Ok(())
-}
-
-fn snap_or_create_node(
-    nodes: &mut Vec<CityPlanNodeV1>,
-    node_src_pos: &mut Vec<(String, CityPoint2, &'static str)>,
-    pt: CityPoint2,
-    fallback_id: String,
-    anchor: &CityPlanGeoAnchor,
-) -> String {
-    let mut best: Option<(String, f32)> = None;
-    for (id, pos, kind) in node_src_pos.iter() {
-        let radius = match *kind {
-            "gate" => GATE_SNAP_RADIUS_M as f32,
-            "bridgehead" => BRIDGEHEAD_SNAP_RADIUS_M as f32,
-            _ => 4.0,
-        };
-        let d = pos.distance_to(pt);
-        if d <= radius && best.as_ref().is_none_or(|(_, bd)| d < *bd) {
-            best = Some((id.clone(), d));
-        }
-    }
-    if let Some((id, _)) = best {
-        return id;
-    }
-    nodes.push(CityPlanNodeV1 {
-        id: fallback_id.clone(),
-        pos_xz: anchor.forward_xz(pt),
-        y_override: None,
-        kind: "junction".to_owned(),
-        label_zh: None,
-    });
-    node_src_pos.push((fallback_id.clone(), pt, "junction"));
-    fallback_id
 }
 
 fn nearest_chain_segment(

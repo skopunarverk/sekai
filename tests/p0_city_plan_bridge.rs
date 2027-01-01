@@ -18,7 +18,7 @@ use sekai::world::human::{
     apply_local_override, export_local_city_plan_to_v1, format_world_fingerprint_hex,
     CityLocalOverrideV1, CityPlanBridgeError, CityPlanGeoAnchor, CityPoint2, DistrictRenameEntryV1,
     GateOverrideEntryV1, HumanGeographyMode, CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
-    CITY_PLAN_V1_SCHEMA_VERSION,
+    CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_V1_SCHEMA_VERSION,
 };
 use sekai::world::natural::NaturalQualityProfile;
 
@@ -36,7 +36,7 @@ fn sample_anchor() -> CityPlanGeoAnchor {
     CityPlanGeoAnchor {
         sekai_world_fingerprint_hex: Some("a".repeat(64)),
         sekai_settlement_id: Some(42),
-        sekai_generator_version: Some(9),
+        sekai_generator_version: Some(CITY_PLAN_GENERATOR_VERSION),
         source_window_m: [1000.0, 700.0],
         target_world_key: "galaxia_island".to_owned(),
         target_frame: "island_local".to_owned(),
@@ -143,6 +143,13 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         .iter()
         .find(|s| s.is_capital)
         .expect("seed 42 capital");
+    let geometry =
+        sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
+    let capital_anchor = geometry
+        .settlements()
+        .iter()
+        .find(|s| s.id == capital.id)
+        .expect("capital site");
     let boundary = extract_city_boundary_conditions(
         atlas.snapshot(),
         &habitat,
@@ -150,7 +157,7 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         &sr,
         &names,
         capital.id,
-        None,
+        Some(capital_anchor.direction),
     )
     .expect("capital boundary");
     let local_plan = generate_local_city_plan(&boundary).expect("generate capital local plan");
@@ -184,6 +191,49 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     assert_eq!(v1.schema_version, CITY_PLAN_V1_SCHEMA_VERSION);
     assert!(!v1.districts.is_empty());
     assert!(!v1.massings.is_empty());
+    assert_eq!(local_plan.generator_version, CITY_PLAN_GENERATOR_VERSION);
+    assert_eq!(
+        v1.geo_anchor.sekai_generator_version,
+        Some(local_plan.generator_version)
+    );
+    assert!(v1.districts.iter().any(|d| d.zone == "civic_node"));
+    assert_eq!(
+        v1.networks
+            .road_edges
+            .iter()
+            .filter(|e| e.kind == "bridge")
+            .count(),
+        local_plan.bridges.len()
+    );
+    // A bridge replaces, rather than duplicates, the covered road span in the export.
+    let source_length = local_plan
+        .roads
+        .iter()
+        .flat_map(|r| r.points.windows(2))
+        .map(|s| f64::from(s[0].distance_to(s[1])))
+        .sum::<f64>();
+    let exported_length = v1
+        .networks
+        .road_edges
+        .iter()
+        .flat_map(|e| e.control_points.windows(2))
+        .map(|s| (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1]))
+        .sum::<f64>();
+    assert!((source_length - exported_length).abs() < source_length * f64::from(f32::EPSILON));
+    for edge in &v1.networks.road_edges {
+        let path = &edge.control_points;
+        let source = local_plan
+            .roads
+            .iter()
+            .find(|r| {
+                r.points
+                    .windows(path.len())
+                    .any(|w| w.iter().zip(path).all(|(&p, &q)| anchor.forward_xz(p) == q))
+            })
+            .expect("exact source polyline");
+        assert_eq!(edge.width_m, f64::from(source.width_m));
+        assert_ne!(edge.from_node_id, edge.to_node_id);
+    }
 
     let node_kinds: HashMap<&str, &str> = v1
         .networks

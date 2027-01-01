@@ -20,6 +20,9 @@ pub use cartography::{
     MAX_INSCRIPTION_POINTS, MAX_INSCRIPTION_TEXT_CHARS, MAX_INSCRIPTION_ZOOM_TIER,
     MAX_MAP_INSCRIPTIONS, MAX_OVERRIDE_NAME_CHARS,
 };
+pub(crate) use city_plan::{
+    point_in_polygon, GRID_MAX_SLOPE_DEG, MAIN_STREET_HALF_M, REGULAR_STREET_HALF_M,
+};
 pub use city_plan::{
     CityBoundaryConditions, CityBridgeSegment, CityBuildingFootprint, CityBuildingZone,
     CityCoastBoundary, CityDistrict, CityFarmPatch, CityFeatureTag, CityGatehouse, CityHarborPier,
@@ -28,8 +31,9 @@ pub use city_plan::{
     CitySurfaceKind, CityTensorSample, CityWallChain, IncomingMacroRoad, LocalCityPlan,
     CITY_PLAN_GENERATOR_VERSION, CITY_PLAN_GRID_HEIGHT, CITY_PLAN_GRID_WIDTH,
     CITY_PLAN_MAX_ARABLE_SLOPE_DEG, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG,
-    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_METROPOLIS_WIDTH_M, CITY_PLAN_QUAY_EDGE_DISTANCE_M,
-    CITY_PLAN_REGIONAL_WIDTH_M, CITY_PLAN_TOWN_WIDTH_M, CITY_PLAN_WALL_TOWER_SPACING_M,
+    CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_MAX_LOT_ASPECT, CITY_PLAN_METROPOLIS_WIDTH_M,
+    CITY_PLAN_MIN_FRONTAGE_M, CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_REGIONAL_WIDTH_M,
+    CITY_PLAN_SUBURB_BAND_M, CITY_PLAN_TOWN_WIDTH_M, CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 pub use city_plan_bridge::{
     apply_local_override, export_local_city_plan_to_v1, format_world_fingerprint_hex,

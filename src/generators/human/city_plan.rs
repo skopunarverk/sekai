@@ -782,6 +782,14 @@ fn build_local_terrain(
         .as_ref()
         .map(|r| build_river_centerline(r, boundary.coast.as_ref(), world_w, world_h, rng));
 
+    // Resolve channel geometry once for both terrain synthesis and the scarce-land
+    // fallback. An ocean cell exposed by the fallback may itself be in the channel.
+    let river_width = boundary
+        .river
+        .as_ref()
+        .map(|r| (r.channel_width_m * 0.72).clamp(18.0, 42.0));
+    let bank_floor = (datum_elev - 5.0).max(2.5);
+    let in_channel = |distance: f32, rw: f32| distance <= rw * 0.52;
     let citadel_hill_dir = boundary.coast.as_ref().map_or_else(
         || rng.random_range(-PI..PI),
         |c| wrap_angle(c.sea_bearing_rad + PI * 0.78),
@@ -859,16 +867,14 @@ fn build_local_terrain(
                 elevation_m[idx] = h;
             }
 
-            if let (Some(r_bound), Some(ref r_pts)) = (boundary.river.as_ref(), &river_pts) {
-                let d_river = dist_to_polyline(wx, wy, r_pts);
-                let rw = (r_bound.channel_width_m * 0.72).clamp(18.0, 42.0);
-                let bank_floor = (datum_elev - 5.0).max(2.5);
+            if let (Some(rw), Some(ref r_pts)) = (river_width, &river_pts) {
+                let d_river = CityPoint2::new(wx, wy).distance_to_path(r_pts);
                 if surface[idx] == CitySurfaceKind::DryLand {
                     let valley = (-(d_river * d_river) / (2.0 * (rw * 3.0).powi(2))).exp();
                     elevation_m[idx] =
                         elevation_m[idx] * (1.0 - valley * 0.62) + bank_floor * (valley * 0.62);
                 }
-                if d_river <= rw * 0.52 && surface[idx] != CitySurfaceKind::Ocean {
+                if in_channel(d_river, rw) && surface[idx] != CitySurfaceKind::Ocean {
                     surface[idx] = CitySurfaceKind::River;
                     elevation_m[idx] = (bank_floor - 4.0).min(elevation_m[idx]);
                 }
@@ -889,7 +895,14 @@ fn build_local_terrain(
                 let wx = (gx as f32 + 0.5) * cell_m;
                 let wy = (gy as f32 + 0.5) * cell_m;
                 let d = ((wx - cx) / (world_w * 0.34)).hypot((wy - cy) / (world_h * 0.34));
-                if d < 1.0 {
+                if d < 1.0 && surface[idx] != CitySurfaceKind::River {
+                    if let (Some(rw), Some(line)) = (river_width, &river_pts) {
+                        if in_channel(CityPoint2::new(wx, wy).distance_to_path(line), rw) {
+                            surface[idx] = CitySurfaceKind::River;
+                            elevation_m[idx] = (bank_floor - 4.0).min(elevation_m[idx]);
+                            continue;
+                        }
+                    }
                     surface[idx] = CitySurfaceKind::DryLand;
                     elevation_m[idx] = elevation_m[idx].max(4.0 + (1.0 - d) * 26.0);
                 }
@@ -1141,22 +1154,6 @@ fn build_river_centerline(
     pts
 }
 
-fn dist_to_polyline(px: f32, py: f32, pts: &[CityPoint2]) -> f32 {
-    let mut best_d2 = f32::INFINITY;
-    for pair in pts.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let vx = b.x_m - a.x_m;
-        let vy = b.y_m - a.y_m;
-        let l2 = (vx * vx + vy * vy).max(1e-6);
-        let t = (((px - a.x_m) * vx + (py - a.y_m) * vy) / l2).clamp(0.0, 1.0);
-        let dx = px - (a.x_m + vx * t);
-        let dy = py - (a.y_m + vy * t);
-        best_d2 = best_d2.min(dx * dx + dy * dy);
-    }
-    best_d2.sqrt()
-}
-
 fn compute_gradients_and_slope(
     elev: &[f32],
     surface: &[CitySurfaceKind],
@@ -1397,6 +1394,42 @@ mod tests {
             morphology,
             tags,
         }
+    }
+
+    #[test]
+    fn scarce_land_reclamation_preserves_channel_even_in_ocean_cells() {
+        let mut b = synthetic_boundary(
+            SettlementTier::Town,
+            Some(CultureArchetype::Woodland),
+            false,
+            false,
+            None,
+            Some(CityRiverBoundary {
+                inflow_bearing_rad: PI,
+                outflow_bearing_rad: 0.0,
+                discharge_m3_s: 3200.0,
+                channel_width_m: 44.0,
+                name_zh: None,
+            }),
+        );
+        let (gw, gh) = (CITY_PLAN_GRID_WIDTH, CITY_PLAN_GRID_HEIGHT);
+        b.sampled_grid_water = Some(vec![CitySurfaceKind::Ocean; gw * gh]);
+        let cell = b.window_width_m / gw as f32;
+        let mut rng = ChaCha8Rng::seed_from_u64(b.seed);
+        let (_, surface, line) = build_local_terrain(
+            &b,
+            gw,
+            gh,
+            b.window_width_m,
+            b.window_height_m,
+            cell,
+            &mut rng,
+        );
+        assert!(surface.contains(&CitySurfaceKind::DryLand));
+        assert!(surface.contains(&CitySurfaceKind::River));
+        assert!(line
+            .iter()
+            .all(|p| surface[grid_index(p.x_m, p.y_m, gw, gh, cell)].is_water()));
     }
 
     #[test]
