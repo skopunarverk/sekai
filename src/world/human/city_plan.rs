@@ -6,6 +6,8 @@
 //! `CivilizationSnapshot`, `SettlementRouteSnapshot`, `ToponymySnapshot`). They
 //! do not mutate global world artifacts, fingerprints, or recipe versions.
 
+use std::collections::{HashMap, VecDeque};
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -22,7 +24,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 12;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 13;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -271,6 +273,10 @@ pub(crate) const COTTAGE_DEPTH_M: std::ops::RangeInclusive<f32> = 6.5..=10.5;
 
 /// R15 needle diagnostic for rectangular lots and compound wings.
 pub const CITY_PLAN_MAX_LOT_ASPECT: f32 = 5.5;
+/// Additional crown separation from the corridor edge in metres, specified
+/// by the second R15 review after the Kosdos and Orilko canopy conflicts.
+pub const CITY_PLAN_CANOPY_ROAD_MARGIN_M: f32 = 0.5;
+
 /// Single-precision street projection allowance used only on the owning street.
 pub(crate) const CITY_PLAN_FRONTAGE_EPS_M: f32 = 0.001;
 /// R15 minimum continuous frontage in metres, specified for ordinary street lots.
@@ -624,6 +630,30 @@ pub struct CityRoadPolyline {
 }
 
 impl CityRoadPolyline {
+    /// Breadth-first search from the exact plaza anchor. Returns one flag per
+    /// road, with junctions at shared vertices including interior T junctions.
+    pub(crate) fn reachable_from(roads: &[Self], plaza: CityPoint2) -> Vec<bool> {
+        let mut incidence: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for (i, r) in roads.iter().enumerate() {
+            for &p in &r.points {
+                incidence.entry(p.key()).or_default().push(i);
+            }
+        }
+        let mut queue = VecDeque::from([plaza]);
+        let mut reached = vec![false; roads.len()];
+        while let Some(p) = queue.pop_front() {
+            if let Some(ids) = incidence.remove(&p.key()) {
+                for i in ids {
+                    if !reached[i] {
+                        reached[i] = true;
+                        queue.extend(&roads[i].points);
+                    }
+                }
+            }
+        }
+        reached
+    }
+
     /// Tests a closed polygon against the full reserved corridor of this road.
     pub fn crosses_footprint(&self, poly: &[CityPoint2]) -> bool {
         self.points

@@ -110,6 +110,13 @@ impl<'a> TerrainView<'a> {
         gy * self.gw + gx
     }
 
+    fn cells(&self, poly: &[CityPoint2], pad: f32) -> impl Iterator<Item = usize> + use<> {
+        let (x0, x1, y0, y1) = poly_bounds(poly);
+        let a = self.idx(x0 - pad, y0 - pad);
+        let b = self.idx(x1 + pad, y1 + pad);
+        let w = self.gw;
+        (a / w..=b / w).flat_map(move |y| (a % w..=b % w).map(move |x| y * w + x))
+    }
     #[inline]
     fn is_dry_buildable(&self, p: CityPoint2, min_water_dist_m: f32) -> bool {
         if p.x_m < 6.0 || p.x_m > self.world_w - 6.0 || p.y_m < 6.0 || p.y_m > self.world_h - 6.0 {
@@ -600,10 +607,10 @@ pub(super) fn build_watabou_city_layout(
         boundary,
         &wall_chains,
         &landmarks,
-        &parks,
+        &mut parks,
         &buildings,
         &farms,
-        &outer_road_polylines,
+        &roads,
         terrain,
         rng,
     );
@@ -2930,14 +2937,16 @@ fn build_watabou_landmarks(
                 let r = (area.abs() / PI).sqrt();
                 let main_w = (r * 0.56).clamp(8.5, 22.0);
                 let main_h = (r * 0.34).clamp(6.0, 14.0);
-                let wing_c = CityPoint2::new(
-                    center.x_m + obb.ux * (main_w * 0.42) - obb.uy * (main_h * 0.55),
-                    center.y_m + obb.uy * (main_w * 0.42) + obb.ux * (main_h * 0.55),
+                let (x, y) = (main_w * 0.42, main_h * 0.55);
+                let (w, h) = (main_h * 0.92, main_w * 0.65);
+                parts = partition_wings(
+                    center,
+                    (obb.ux, obb.uy),
+                    &[
+                        [-main_w, -main_h, main_w, main_h],
+                        [x - w, y - h, x + w, y + h],
+                    ],
                 );
-                parts = vec![
-                    oriented_rect(center, obb.ux, obb.uy, main_w, main_h),
-                    oriented_rect(wing_c, obb.ux, obb.uy, main_h * 0.92, main_w * 0.65),
-                ];
             }
             let citadel_name = if boundary.is_capital {
                 "王城内堡"
@@ -2989,14 +2998,15 @@ fn build_watabou_landmarks(
             let nave_w = (r * 0.34).clamp(5.2, 11.5);
             let trans_l = (r * 0.68).clamp(9.0, 21.0);
             let trans_w = (r * 0.32).clamp(4.8, 10.5);
-            let trans_c = CityPoint2::new(
-                center.x_m + obb.ux * (nave_l * 0.16),
-                center.y_m + obb.uy * (nave_l * 0.16),
+            let crossing = nave_l * 0.16;
+            let parts = partition_wings(
+                center,
+                (obb.ux, obb.uy),
+                &[
+                    [-nave_l, -nave_w, nave_l, nave_w],
+                    [crossing - trans_w, -trans_l, crossing + trans_w, trans_l],
+                ],
             );
-            let parts = vec![
-                oriented_rect(center, obb.ux, obb.uy, nave_l, nave_w),
-                oriented_rect(trans_c, obb.ux, obb.uy, trans_w, trans_l),
-            ];
             let temple_name = match boundary.culture_archetype {
                 Some(CultureArchetype::Maritime) => "海潮圣殿",
                 Some(CultureArchetype::Highland) => "山岳圣堂",
@@ -3464,22 +3474,44 @@ fn create_keep(
         rects.swap_remove(pick);
     }
 
-    // Preserve exact party walls when converting back to world coordinates.
-    let mut out = Vec::with_capacity(rects.len());
-    for [x0, y0, x1, y1] in rects {
-        let cx = (x0 + x1) * 0.5;
-        let cy = (y0 + y1) * 0.5;
-        let rx = (x1 - x0) * 0.5;
-        let ry = (y1 - y0) * 0.5;
-        let world_c = CityPoint2::new(
-            obb.center.x_m + obb.ux * cx - obb.uy * cy,
-            obb.center.y_m + obb.uy * cx + obb.ux * cy,
-        );
-        let mut quad = oriented_rect(world_c, obb.ux, obb.uy, rx, ry);
-        ensure_positive_winding(&mut quad);
-        out.push(quad);
+    partition_wings(obb.center, (obb.ux, obb.uy), &rects)
+}
+
+// Orthogonal rectangle union (Bentley, 1977). Split on the common grid in
+// the building's frame before rotation. Even a partial T joint now shares both
+// endpoints bit-for-bit, also after placement and bridge frame conversion.
+fn partition_wings(
+    origin: CityPoint2,
+    axis: (f32, f32),
+    rects: &[[f32; 4]],
+) -> Vec<Vec<CityPoint2>> {
+    let cuts = |i: usize| {
+        let mut values: Vec<_> = rects.iter().flat_map(|r| [r[i], r[i + 2]]).collect();
+        values.sort_by(f32::total_cmp);
+        values.dedup();
+        values
+    };
+    let (xs, ys) = (cuts(0), cuts(1));
+    let (u, v) = axis;
+    let vertex =
+        |x: f32, y: f32| CityPoint2::new(origin.x_m + u * x - v * y, origin.y_m + v * x + u * y);
+    let mut parts = Vec::with_capacity(rects.len());
+    for y in ys.windows(2) {
+        for x in xs.windows(2) {
+            if rects
+                .iter()
+                .any(|r| r[0] <= x[0] && x[1] <= r[2] && r[1] <= y[0] && y[1] <= r[3])
+            {
+                parts.push(vec![
+                    vertex(x[0], y[0]),
+                    vertex(x[1], y[0]),
+                    vertex(x[1], y[1]),
+                    vertex(x[0], y[1]),
+                ]);
+            }
+        }
     }
-    out
+    parts
 }
 
 fn rects_are_connected(rects: &[[f32; 4]], skip: usize) -> bool {
@@ -3653,25 +3685,97 @@ fn build_restrained_countryside_farms(
     farms
 }
 
-/// Watabou v0.11.4-inspired organic hillside woodland blobs & inner-cliff groves (`beds = []`):
-/// grows 5-9 tightly-overlapping scalloped forest masses on hillsides and quiet riverbanks
-/// (fusing via double-stroke canopy union with ZERO polka-dot grid artifacts!) and tucks lush
-/// cliffside trees onto any unbuildable steep rock shoulder enclosed inside a fortress wall.
+// Broad phase shared with lot placement. Each bin references real segment
+// corridors and closed footprints, never a proxy radius around a building.
+#[derive(Clone, Copy)]
+enum CanopyObstacle<'a> {
+    Road(CityPoint2, CityPoint2, f32),
+    Site(&'a [CityPoint2]),
+}
+
+struct CanopySpace<'a> {
+    terrain: &'a TerrainView<'a>,
+    bins: Vec<Vec<CanopyObstacle<'a>>>,
+}
+
+impl<'a> CanopySpace<'a> {
+    fn new(
+        terrain: &'a TerrainView<'a>,
+        roads: &[CityRoadPolyline],
+        buildings: &'a [CityBuildingFootprint],
+        landmarks: &'a [CityLandmark],
+    ) -> Self {
+        let mut bins = vec![Vec::new(); terrain.gw * terrain.gh];
+        for road in roads {
+            let margin = road.width_m * 0.5 + crate::world::human::CITY_PLAN_CANOPY_ROAD_MARGIN_M;
+            for s in road.points.windows(2) {
+                for i in terrain.cells(s, margin) {
+                    bins[i].push(CanopyObstacle::Road(s[0], s[1], margin));
+                }
+            }
+        }
+        for poly in buildings.iter().map(|b| &b.footprint).chain(
+            landmarks
+                .iter()
+                .flat_map(|l| std::iter::once(&l.polygon).chain(&l.parts)),
+        ) {
+            for i in terrain.cells(poly, 0.0) {
+                bins[i].push(CanopyObstacle::Site(poly));
+            }
+        }
+        Self { terrain, bins }
+    }
+
+    fn clear(&self, center: CityPoint2, r: f32) -> bool {
+        self.terrain.cells(&[center], r).all(|i| {
+            self.bins[i].iter().all(|obstacle| match *obstacle {
+                CanopyObstacle::Road(a, b, margin) => {
+                    center.distance_to_segment(a, b) >= r + margin
+                }
+                CanopyObstacle::Site(poly) => {
+                    !point_in_polygon(center, poly)
+                        && poly
+                            .iter()
+                            .zip(poly.iter().cycle().skip(1))
+                            .all(|(&a, &b)| center.distance_to_segment(a, b) >= r)
+                }
+            })
+        })
+    }
+
+    fn clear_pocket(&self, poly: &[CityPoint2]) -> bool {
+        // Pockets are bounded by overlapping crowns whose union is already
+        // clear. Also exclude an obstacle wholly enclosed by that boundary.
+        self.terrain.cells(poly, 0.0).all(|i| {
+            self.bins[i].iter().all(|obstacle| match *obstacle {
+                CanopyObstacle::Road(a, b, margin) => {
+                    !crate::world::human::corridor_intersects(poly, a, b, margin)
+                }
+                CanopyObstacle::Site(site) => !site.iter().any(|&p| point_in_polygon(p, poly)),
+            })
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_hillside_and_cliff_woodlands(
     complex: &SharedWardComplex,
     boundary: &CityBoundaryConditions,
     wall_chains: &[CityWallChain],
     landmarks: &[CityLandmark],
-    existing_parks: &[CityParkPatch],
+    existing_parks: &mut [CityParkPatch],
     buildings: &[CityBuildingFootprint],
     farms: &[CityFarmPatch],
-    outer_roads: &[Vec<CityPoint2>],
+    roads: &[CityRoadPolyline],
     terrain: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
 ) -> Vec<CityParkPatch> {
     use crate::world::human::CultureArchetype;
 
+    let space = CanopySpace::new(terrain, roads, buildings, landmarks);
+    for park in existing_parks.iter_mut() {
+        park.trees.retain(|&(p, r)| space.clear(p, r));
+    }
     let target_groves: usize = match boundary.culture_archetype {
         Some(CultureArchetype::Nomadic) => 3,
         Some(CultureArchetype::Woodland) => 9,
@@ -3710,15 +3814,9 @@ fn build_hillside_and_cliff_woodlands(
                 && terrain.dist_water_m[ti] >= 6.0
                 && main_wall_poly.is_some_and(|w| point_in_polygon(cand, w))
             {
-                let clear_of_urban = buildings.iter().all(|b| b.center.distance_to(cand) >= 7.2)
-                    && landmarks.iter().all(|lm| {
-                        lm.parts.iter().all(|part| !point_in_polygon(cand, part))
-                            && (lm.kind != CityLandmarkKind::Plaza
-                                || !point_in_polygon(cand, &lm.polygon))
-                    })
-                    && existing_parks
-                        .iter()
-                        .all(|pk| pk.beds.iter().all(|bed| !point_in_polygon(cand, bed)))
+                let clear_of_urban = existing_parks
+                    .iter()
+                    .all(|pk| pk.beds.iter().all(|bed| !point_in_polygon(cand, bed)))
                     && wall_chains
                         .iter()
                         .all(|wc| cand.distance_to_path(&wc.points) >= 3.2)
@@ -3727,7 +3825,9 @@ fn build_hillside_and_cliff_woodlands(
                         .all(|(p, _)| p.distance_to(cand) >= 4.4);
                 if clear_of_urban {
                     let r = rng.random_range(4.2..6.8);
-                    inner_cliff_trees.push((cand, r));
+                    if space.clear(cand, r) {
+                        inner_cliff_trees.push((cand, r));
+                    }
                 }
             }
             x += inner_step;
@@ -3752,11 +3852,9 @@ fn build_hillside_and_cliff_woodlands(
         {
             return false;
         }
-        outer_roads.iter().all(|r| cand.distance_to_path(r) >= 16.0)
-            && wall_chains
-                .iter()
-                .all(|wc| cand.distance_to_path(&wc.points) >= 18.0)
-            && buildings.iter().all(|b| b.center.distance_to(cand) >= 14.0)
+        wall_chains
+            .iter()
+            .all(|wc| cand.distance_to_path(&wc.points) >= 18.0)
             && farms
                 .iter()
                 .all(|f| f.center.distance_to(cand) > 78.0 || !point_in_polygon(cand, &f.polygon))
@@ -3776,7 +3874,7 @@ fn build_hillside_and_cliff_woodlands(
                 px + rng.random_range(-14.0..14.0),
                 py + rng.random_range(-14.0..14.0),
             );
-            if is_valid_rural_tree(cand) {
+            if is_valid_rural_tree(cand) && space.clear(cand, 0.0) {
                 let ti = terrain.idx(cand.x_m, cand.y_m);
                 let slope = terrain.slope_deg[ti];
                 let score = (slope * 0.45).min(12.0)
@@ -3794,7 +3892,7 @@ fn build_hillside_and_cliff_woodlands(
     }
     anchors.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut chosen_centers: Vec<CityPoint2> = Vec::new();
+    let mut chosen_centers: Vec<(CityPoint2, f32)> = Vec::new();
     let min_grove_sep = (terrain.world_w * 0.14).clamp(115.0, 175.0);
     for (pt, _) in anchors {
         if chosen_centers.len() >= target_groves {
@@ -3802,9 +3900,12 @@ fn build_hillside_and_cliff_woodlands(
         }
         if chosen_centers
             .iter()
-            .all(|c| c.distance_to(pt) >= min_grove_sep)
+            .all(|(c, _)| c.distance_to(pt) >= min_grove_sep)
         {
-            chosen_centers.push(pt);
+            let r = rng.random_range(9.5..13.5);
+            if space.clear(pt, r) {
+                chosen_centers.push((pt, r));
+            }
         }
     }
 
@@ -3819,13 +3920,13 @@ fn build_hillside_and_cliff_woodlands(
 
     // Grow each grove as an organic multi-lobe cluster of heavily overlapping canopies (`40-55%`
     // overlap so double-stroke union fuses them into cohesive hand-inked forest silhouettes!).
-    for center in chosen_centers {
+    for (center, radius) in chosen_centers {
         let mut grove: Vec<(CityPoint2, f32)> = Vec::new();
         let target_n = rng.random_range(16..34);
         let major_ang = rng.random_range(0.0..TAU);
         let elong = rng.random_range(1.15..1.65);
         let (ca, sa) = (major_ang.cos(), major_ang.sin());
-        grove.push((center, rng.random_range(9.5..13.5)));
+        grove.push((center, radius));
 
         let mut attempts = 0usize;
         while grove.len() < target_n && attempts < target_n * 14 {
@@ -3849,6 +3950,7 @@ fn build_hillside_and_cliff_woodlands(
                     .iter()
                     .all(|(p, or)| p.distance_to(cand) >= (r + *or) * 0.42)
                 && is_valid_rural_tree(cand)
+                && space.clear(cand, r)
             {
                 grove.push((cand, r));
             }
@@ -3860,6 +3962,9 @@ fn build_hillside_and_cliff_woodlands(
                 trees: grove,
             });
         }
+    }
+    for patch in &mut out {
+        patch.beds.retain(|p| space.clear_pocket(p));
     }
     out
 }
@@ -4907,6 +5012,31 @@ fn compass_4_zh(angle_rad: f32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cross_partition_preserves_union_and_uses_shared_corners() {
+        let cells = partition_wings(
+            CityPoint2::new(20.0, 30.0),
+            (0.0, 1.0),
+            &[[-3.0, -1.0, 3.0, 1.0], [-1.0, -4.0, 1.0, 4.0]],
+        );
+        // The through nave has two cuts at the transept. All four joints
+        // must be exact even after the common rotation and translation.
+        assert_eq!(cells.iter().map(|p| signed_area(p)).sum::<f32>(), 24.0);
+        let mut exterior = HashSet::new();
+        let mut joints = 0;
+        for cell in cells {
+            assert_eq!(cell.len(), 4);
+            for (a, b) in cell.iter().zip(cell.iter().cycle().skip(1)) {
+                if exterior.remove(&(b.key(), a.key())) {
+                    joints += 1;
+                } else {
+                    exterior.insert((a.key(), b.key()));
+                }
+            }
+        }
+        assert_eq!(joints, 4);
+    }
 
     #[test]
     fn equal_keep_scores_are_independent_of_candidate_order() {

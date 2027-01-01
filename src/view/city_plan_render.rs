@@ -732,7 +732,22 @@ fn paint_roofs(
         for part in &lm.parts {
             canvas.polygon(&map.path(part), None, Some((stroke * 3.0, PAL.stone_ink)));
         }
+        // Paint the shared joints in stone before filling each wing. This
+        // also masks subpixel seams between two separately rasterized cells.
+        let mut seen = std::collections::HashSet::new();
         for part in &lm.parts {
+            if lm.parts.len() > 1 {
+                for (&a, &b) in part.iter().zip(part.iter().cycle().skip(1)) {
+                    if seen.remove(&(b.key(), a.key())) {
+                        canvas.line(
+                            &[map.at(a), map.at(b)],
+                            (stroke * 2.0, opaque(PAL.landmark_stone)),
+                        );
+                    } else {
+                        seen.insert((a.key(), b.key()));
+                    }
+                }
+            }
             canvas.polygon(&map.path(part), Some(opaque(PAL.landmark_stone)), None);
         }
     }
@@ -923,6 +938,51 @@ impl Labels {
             }
         }
         false
+    }
+
+    // Keep the exit as first choice. If marginalia or another label occupies
+    // it, step inward along this arterial by one label height in screen pixels.
+    fn destination(
+        &mut self,
+        c: &mut impl Lettering,
+        road: &crate::world::human::CityRoadPolyline,
+        text: &str,
+        style: Style,
+    ) {
+        let bounds = Bounds::text((0.0, 0.0), text, style.size);
+        let pad = bounds.rx + 6.0;
+        if 2.0 * pad >= self.map.width {
+            return;
+        }
+        let offset = bounds.ry + road.width_m * self.map.scale * 0.5 + style.halo_radius();
+        let mut along = 0.0;
+        for seg in road.points.windows(2).rev() {
+            let (a, b) = (self.map.at(seg[1]), self.map.at(seg[0]));
+            let len = distance(a, b);
+            while along < len {
+                let (x, y) = mix(a, b, along / len);
+                let x0 = x.clamp(pad, self.map.width - pad);
+                let dx = offset + bounds.rx - bounds.ry;
+                for candidate in [(x0, y - offset), (x0, y + offset), (x - dx, y), (x + dx, y)] {
+                    let (u, v) = candidate;
+                    let (rx, ry) = (bounds.rx, bounds.ry);
+                    let label = [
+                        (u - rx, v - ry),
+                        (u + rx, v - ry),
+                        (u + rx, v + ry),
+                        (u - rx, v + ry),
+                    ]
+                    .map(|p| self.map.world(p));
+                    if !road.crosses_footprint(&label)
+                        && self.note(c, "destination", text, &[candidate], style)
+                    {
+                        return;
+                    }
+                }
+                along += 2.0 * bounds.ry;
+            }
+            along -= len;
+        }
     }
 
     // MapLibre GL JS get_anchors / projection / collision_index: walk arc length,
@@ -1283,7 +1343,19 @@ pub(crate) fn annotate(
         if !labels.follow(c, plan, path, style) {
             let mut candidates = vec![map.at(d.anchor)];
             candidates.extend(map.path(&d.label_spine));
-            labels.note(c, "district", &d.name_zh, &candidates, style);
+            if !labels.note(c, "district", &d.name_zh, &candidates, style) && !d.is_inner {
+                // A new crown may cover the whole spine. Keep the same woodland
+                // exclusions and try other occupied sites in this district only.
+                let mut homes: Vec<_> = plan
+                    .buildings
+                    .iter()
+                    .filter(|b| b.zone == d.zone && point_in_polygon(b.center, poly))
+                    .map(|b| map.at(b.center))
+                    .collect();
+                let anchor = map.at(d.anchor);
+                homes.sort_by(|&a, &b| distance(a, anchor).total_cmp(&distance(b, anchor)));
+                labels.note(c, "district", &d.name_zh, &homes, style);
+            }
         }
         labels.taken.drain(reserved..woodland_end);
     }
@@ -1296,22 +1368,13 @@ pub(crate) fn annotate(
         let candidates = [(x, y + ry), (x, y - ry), (x + rx, y), (x - rx, y)];
         labels.note(c, "landmark", &lm.name_zh, &candidates, style);
     }
-    for road in &plan.roads {
-        if let (Some(text), Some(&pt)) = (&road.entry_label, road.points.last()) {
-            let style = Style::plain(font * 0.9);
-            let (x, y) = map.at(pt);
-            let pad = Bounds::text((x, y), text, style.size).rx + 6.0;
-            if 2.0 * pad >= map.width {
-                continue;
-            }
-            let a = x.clamp(pad, map.width - pad);
-            labels.note(
-                c,
-                "destination",
-                text,
-                &[(a, y - 1.4 * font), (a, y + 1.4 * font)],
-                style,
-            );
+    for road in plan
+        .roads
+        .iter()
+        .filter(|r| r.kind == CityRoadKind::MajorArterial)
+    {
+        if let Some(text) = &road.entry_label {
+            labels.destination(c, road, text, Style::plain(font * 0.9));
         }
     }
     for gate in &plan.gates {

@@ -1,7 +1,7 @@
 //! Planar subdivision of dissolved districts. A cut produces two closed faces with a
 //! common road index. Both sides register their T junctions on that same centerline.
 use crate::world::human::BLOCK_DEPTH_RATIO;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use super::{
     compute_min_area_obb, districts::DistrictCluster, dry_segment, edge_key, norm2,
@@ -166,24 +166,7 @@ impl Network<'_> {
         }
         // ProbableTrain/MapGenerator-style endpoint joining. Only the component
         // containing the market can confer frontage on a block.
-        let mut incidence: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-        for (i, r) in self.roads.iter().enumerate() {
-            for &p in &r.points {
-                incidence.entry(p.key()).or_default().push(i);
-            }
-        }
-        let mut queue = VecDeque::from([plaza]);
-        let mut reached = vec![false; self.roads.len()];
-        while let Some(p) = queue.pop_front() {
-            if let Some(ids) = incidence.remove(&p.key()) {
-                for i in ids {
-                    if !reached[i] {
-                        reached[i] = true;
-                        queue.extend(&self.roads[i].points);
-                    }
-                }
-            }
-        }
+        let reached = CityRoadPolyline::reachable_from(self.roads, plaza);
         let mut count = 0;
         let indices: Vec<_> = reached
             .iter()

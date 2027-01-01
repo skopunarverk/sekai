@@ -1,6 +1,9 @@
 //! Integration tests for M6 on-demand local terrain-adaptive city plans on real Sekai worlds
 //! (`docs/superpowers/specs/2026-12-05-m6-local-city-plan-design.md`).
 
+#[path = "support/city_lots.rs"]
+mod city_lots;
+
 use std::time::Instant;
 
 use sekai::engine::BuildCancellation;
@@ -141,6 +144,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
                 assert!(!plan.bridges.is_empty());
             }
         }
+        city_lots::checked_export(&plan);
         check_network_geometry(&plan);
         cartography(&plan);
         layout_metrics(&plan, elapsed_ms);
@@ -314,7 +318,7 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
             })
             .count();
 
-        // These depend on the final shared geometry and reproduced on this same four-city fixture.
+        // These depend on shared geometry across the representative sites.
         for pier in &plan.piers {
             let r = plan.sample_point(pier.base.x_m, pier.base.y_m);
             if r.surface.is_water() || r.slope_deg > CITY_PLAN_MAX_HARBOR_SLOPE_DEG {
@@ -704,6 +708,35 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
 }
 
 fn check_network_geometry(plan: &LocalCityPlan) {
+    let mut crowns = 0;
+    for park in &plan.parks {
+        for &(center, r) in &park.trees {
+            crowns += 1;
+            for (i, road) in plan.roads.iter().enumerate() {
+                let required =
+                    r + road.width_m * 0.5 + sekai::world::human::CITY_PLAN_CANOPY_ROAD_MARGIN_M;
+                assert!(
+                    road.points
+                        .windows(2)
+                        .all(|s| center.distance_to_segment(s[0], s[1]) >= required),
+                    "canopy over street {i} at {center:?}"
+                );
+            }
+        }
+        if park.is_woodland {
+            for pocket in &park.beds {
+                assert!(plan
+                    .roads
+                    .iter()
+                    .all(|road| !road.crosses_footprint(pocket)));
+            }
+        }
+    }
+    eprintln!(
+        "[canopies] {} checked={crowns} blocked=0",
+        plan.boundary.name_latin
+    );
+
     // The endpoints may be shared at a gate. Reject positive overlap even
     // when a wall has been subdivided more finely than the road.
     for wall in &plan.wall_chains {
@@ -818,6 +851,30 @@ fn cartography(plan: &LocalCityPlan) {
         )
         .expect("svg");
     }
+    let names: Vec<_> = plan
+        .roads
+        .iter()
+        .filter_map(|r| r.entry_label.as_deref())
+        .filter(|label| label.starts_with("往 "))
+        .collect();
+    if plan.boundary.name_latin == "Tchospis" {
+        assert_eq!(names.len(), 3);
+    }
+    for name in &names {
+        assert!(
+            svg.contains(&format!(
+                r#"data-role="destination" data-layout="flat" aria-label="{name}""#
+            )),
+            "missing destination {name}"
+        );
+    }
+    eprintln!(
+        "[signs] {} {}/{} {:?}",
+        plan.boundary.name_latin,
+        names.len(),
+        names.len(),
+        names
+    );
     let title = svg
         .split_once("<title>")
         .expect("title start")

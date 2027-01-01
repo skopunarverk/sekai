@@ -1,12 +1,12 @@
 //! Frontage strips (Vanegas et al. 2012 §4.2–4.3, magna-urbis strip_layout).
 //! Reserve actual corridors first. A rejected lot leaves a court, never a narrower road.
 use super::{
-    blocks::Block, compass_4_zh, dry_segment, norm2, point_in_polygon, poly_bounds,
-    regular_polygon, segments_strictly_intersect, streets::lerp, CityBoundaryConditions,
-    CityBuildingFootprint, CityBuildingZone, CityLandmark, CityLandmarkKind, CityPoint2,
-    CityRoadKind, CityRoadPolyline, CityWallChain, SettlementTier, SharedWardComplex, TerrainView,
-    WardArchetype, CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MIN_FRONTAGE_M,
-    MIN_JUNCTION_EDGE_M, REGULAR_STREET_HALF_M, TAU, WALL_CLEARANCE_M,
+    blocks::Block, compass_4_zh, dry_segment, norm2, point_in_polygon, regular_polygon,
+    segments_strictly_intersect, streets::lerp, CityBoundaryConditions, CityBuildingFootprint,
+    CityBuildingZone, CityLandmark, CityLandmarkKind, CityPoint2, CityRoadKind, CityRoadPolyline,
+    CityWallChain, SettlementTier, SharedWardComplex, TerrainView, WardArchetype,
+    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MIN_FRONTAGE_M, MIN_JUNCTION_EDGE_M,
+    REGULAR_STREET_HALF_M, TAU, WALL_CLEARANCE_M,
 };
 use crate::world::human::{
     CITY_PLAN_MAX_LOT_ASPECT, CITY_PLAN_SUBURB_BAND_M, COTTAGE_DEPTH_M, COTTAGE_WIDTH_M,
@@ -267,17 +267,10 @@ struct Space<'a> {
 }
 
 impl Space<'_> {
-    fn cells(&self, poly: &[CityPoint2], pad: f32) -> impl Iterator<Item = usize> + use<> {
-        let (x0, x1, y0, y1) = poly_bounds(poly);
-        let a = self.terrain.idx(x0 - pad, y0 - pad);
-        let b = self.terrain.idx(x1 + pad, y1 + pad);
-        let w = self.terrain.gw;
-        (a / w..=b / w).flat_map(move |y| (a % w..=b % w).map(move |x| y * w + x))
-    }
     fn reserve(&mut self, path: &[CityPoint2], half: f32, owner: Option<usize>) {
         for w in path.windows(2) {
             let id = self.corridors.len();
-            for i in self.cells(w, half) {
+            for i in self.terrain.cells(w, half) {
                 self.bins[i].roads.push(id);
             }
             self.corridors.push(Corridor {
@@ -297,7 +290,7 @@ impl Space<'_> {
         // envelope. Leave one coordinate rounding unit outside independent lots.
         let clearance = f64::from(self.terrain.world_w * f32::EPSILON);
         self.stamp += 1;
-        for i in self.cells(r, 0.0) {
+        for i in self.terrain.cells(r, 0.0) {
             let t = self.terrain;
             if t.surface[i].is_water() || t.slope_deg[i] > CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG {
                 let a = CityPoint2::new((i % t.gw) as f32 * t.cell_m, (i / t.gw) as f32 * t.cell_m);
@@ -342,7 +335,7 @@ impl Space<'_> {
         true
     }
     fn claim(&mut self, r: Rect) {
-        for i in self.cells(&r, 0.0) {
+        for i in self.terrain.cells(&r, 0.0) {
             self.bins[i].lots.push(self.lots.len());
         }
         self.lots.push(r);

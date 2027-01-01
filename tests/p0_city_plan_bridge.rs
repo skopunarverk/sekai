@@ -5,6 +5,9 @@
 //! 2. Seed 42 真实 Sekai 聚落定向导出为 `CityPlanV1` 并验证独立桥边、墙链 `gate_openings -> nodes[].id` 与多边形坊区保留；
 //! 3. `apply_local_override` 修改城门与坊区名后生效且全球真值指纹零变更。
 
+#[path = "support/city_lots.rs"]
+mod city_lots;
+
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -138,13 +141,59 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     let names =
         ToponymyGenerator::generate(atlas.snapshot(), &civ, &sr, 42, &cancel).expect("toponymy");
 
+    let geometry =
+        sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
+    // The exact v12 regressions share the same exported Seed 42 world.
+    let sid = sekai::world::human::SettlementId::new(17);
+    let site = geometry
+        .settlements()
+        .iter()
+        .find(|s| s.id == sid)
+        .expect("Orilko");
+    let town = extract_city_boundary_conditions(
+        atlas.snapshot(),
+        &habitat,
+        &civ,
+        &sr,
+        &names,
+        sid,
+        Some(site.direction),
+    )
+    .expect("Orilko site");
+    let river_plan = generate_local_city_plan(&town).expect("Orilko");
+    for (road_index, position_m, reason) in [
+        (0, [454.0, 232.0], "fixed road anchor"),
+        (3, [810.0, 470.0], "road intersection"),
+    ] {
+        let edit = CityLocalOverrideV1 {
+            schema_version: CITY_LOCAL_OVERRIDE_V1_SCHEMA_VERSION,
+            sekai_world_fingerprint_hex: format_world_fingerprint_hex(&town.world_fingerprint),
+            sekai_settlement_id: sid.raw(),
+            source_generator_version: river_plan.generator_version,
+            city_name_zh: None,
+            gate_overrides: Vec::new(),
+            district_renames: Vec::new(),
+            landmark_renames: Vec::new(),
+            road_junction_overrides: vec![sekai::world::human::RoadJunctionOverrideEntryV1 {
+                road_index,
+                endpoint: "end".to_owned(),
+                position_m,
+                entry_label: None,
+            }],
+        };
+        let err = apply_local_override(&river_plan, &edit)
+            .expect_err("invalid geometry must be rejected");
+        assert!(
+            matches!(&err,CityPlanBridgeError::InvalidOverride(s) if s.contains(reason)),
+            "{err}"
+        );
+        eprintln!("[override] settlement=17 road={road_index} rejected: {err}");
+    }
     let capital = sr
         .settlements()
         .iter()
         .find(|s| s.is_capital)
         .expect("seed 42 capital");
-    let geometry =
-        sekai::view::PreparedHumanGlobeGeometry::build(atlas.snapshot(), &habitat, &civ, &sr);
     let capital_anchor = geometry
         .settlements()
         .iter()
@@ -167,27 +216,8 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
         "capital should have named districts"
     );
 
-    let anchor = CityPlanGeoAnchor {
-        sekai_world_fingerprint_hex: Some(format_world_fingerprint_hex(
-            &local_plan.boundary.world_fingerprint,
-        )),
-        sekai_settlement_id: Some(capital.id.raw()),
-        sekai_generator_version: Some(local_plan.generator_version),
-        source_window_m: [
-            f64::from(local_plan.boundary.window_width_m),
-            f64::from(local_plan.boundary.window_height_m),
-        ],
-        target_world_key: "galaxia_island".to_owned(),
-        target_frame: "island_local".to_owned(),
-        voxim_content_version_hex: "4e3884197a1eb247".to_owned(),
-        origin_macro: [0, 20, 0],
-        basis_2x2: [[1, 0], [0, -1]],
-        elevation_datum: "world_surface".to_owned(),
-        elevation_offset_m: 0,
-    };
-
-    let v1 = export_local_city_plan_to_v1(&local_plan, &anchor, "seed42_capital_p0")
-        .expect("export capital");
+    let v1 = city_lots::checked_export(&local_plan);
+    let anchor = v1.geo_anchor.clone();
     check_network(&v1);
     bridge_t_fixture(&local_plan, &anchor);
     let mut stale = anchor.clone();

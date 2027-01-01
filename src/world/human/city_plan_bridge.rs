@@ -1057,6 +1057,31 @@ pub fn apply_local_override(
         target.name_zh = l.name_zh.clone();
     }
 
+    if let Some(plaza) = updated
+        .landmarks
+        .iter()
+        .find(|l| l.kind == CityLandmarkKind::Plaza)
+    {
+        let reached = super::CityRoadPolyline::reachable_from(&updated.roads, plaza.center);
+        if updated
+            .roads
+            .iter()
+            .zip(reached)
+            .any(|(r, ok)| r.kind == CityRoadKind::MajorArterial && !ok)
+        {
+            return Err(CityPlanBridgeError::InvalidOverride(
+                "arterial disconnected from plaza center".into(),
+            ));
+        }
+    } else if updated
+        .roads
+        .iter()
+        .any(|r| r.kind == CityRoadKind::MajorArterial)
+    {
+        return Err(CityPlanBridgeError::InvalidOverride(
+            "missing plaza anchor".into(),
+        ));
+    }
     updated
         .validate()
         .map_err(|e| CityPlanBridgeError::InvalidOverride(e.to_string()))?;
@@ -1085,6 +1110,67 @@ fn request_move(
     Ok(())
 }
 
+// OGC Simple Features: an endpoint is a junction only if it is a vertex
+// of both lines. Widen f32 before orientation tests; never snap a near miss.
+fn road_conflict(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: CityPoint2) -> bool {
+    if a.x_m.max(b.x_m) < c.x_m.min(d.x_m)
+        || a.x_m.min(b.x_m) > c.x_m.max(d.x_m)
+        || a.y_m.max(b.y_m) < c.y_m.min(d.y_m)
+        || a.y_m.min(b.y_m) > c.y_m.max(d.y_m)
+    {
+        return false;
+    }
+    let vector = |p: CityPoint2, q: CityPoint2| {
+        (
+            f64::from(q.x_m) - f64::from(p.x_m),
+            f64::from(q.y_m) - f64::from(p.y_m),
+        )
+    };
+    let orient = |p, q, r| {
+        let (x, y) = vector(p, q);
+        let (u, v) = vector(p, r);
+        x * v - y * u
+    };
+    for (pivot, u) in [(a, b), (b, a)] {
+        if pivot == c || pivot == d {
+            let v = if pivot == c { d } else { c };
+            let (x, y) = vector(pivot, u);
+            let (s, t) = vector(pivot, v);
+            // Same ray from a common node means positive overlap, including
+            // a reversal onto the immediately preceding segment.
+            return orient(pivot, u, v) == 0.0 && x * s + y * t > 0.0;
+        }
+    }
+    let straddles = |p, q, r, s| {
+        let (x, y) = (orient(p, q, r), orient(p, q, s));
+        x.min(y) <= 0.0 && x.max(y) >= 0.0
+    };
+    straddles(a, b, c, d) && straddles(c, d, a, b)
+}
+
+fn check_moved_segments(
+    source: &LocalCityPlan,
+    updated: &LocalCityPlan,
+) -> Result<(), CityPlanBridgeError> {
+    for (i, road) in updated.roads.iter().enumerate() {
+        for (j, w) in road.points.windows(2).enumerate() {
+            if w == &source.roads[i].points[j..=j + 1] {
+                continue;
+            }
+            for (k, other) in updated.roads.iter().enumerate() {
+                for (l, v) in other.points.windows(2).enumerate() {
+                    if (i, j) != (k, l) && road_conflict(w[0], w[1], v[0], v[1]) {
+                        return Err(CityPlanBridgeError::InvalidOverride(format!(
+                            "unregistered road intersection or backtrack: road {i} segment {j} and road {k} segment {l}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn move_junctions(
     plan: &LocalCityPlan,
     updated: &mut LocalCityPlan,
@@ -1096,6 +1182,13 @@ fn move_junctions(
         let i = plan.grid_index_at(p.x_m, p.y_m);
         !plan.surface[i].is_water() && plan.slope_deg[i] <= super::CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG
     };
+    if plan
+        .landmarks
+        .iter()
+        .any(|l| l.kind == CityLandmarkKind::Plaza && changed(l.center) != l.center)
+    {
+        return Err(invalid("the plaza center is a fixed road anchor"));
+    }
     let mut destinations = HashMap::new();
     for r in &mut updated.roads {
         for point in &mut r.points {
@@ -1113,6 +1206,7 @@ fn move_junctions(
             *point = next;
         }
     }
+    check_moved_segments(plan, updated)?;
     for gate in &mut updated.gates {
         let old = gate.position;
         let next = changed(old);
@@ -1472,6 +1566,18 @@ const fn default_zone_height_m(zone: CityBuildingZone) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_registered_endpoints_and_straight_continuations_are_legal() {
+        let p = CityPoint2::new;
+        let (a, b) = (p(0.0, 0.0), p(2.0, 0.0));
+        assert!(!road_conflict(a, b, b, p(3.0, 0.0)));
+        assert!(!road_conflict(a, b, b, p(2.0, 1.0)));
+        assert!(road_conflict(a, b, b, p(1.0, 0.0)));
+        assert!(road_conflict(a, b, p(1.0, 0.0), p(1.0, 1.0)));
+        assert!(road_conflict(a, b, p(1.0, 0.0), p(3.0, 0.0)));
+        assert!(road_conflict(a, b, p(1.0, -1.0), p(1.0, 1.0)));
+    }
 
     #[test]
     fn gate_uses_nearest_wall_even_when_both_chains_are_in_range() {
