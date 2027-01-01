@@ -46,7 +46,15 @@ impl Canvas for Svg {
 
 impl Lettering for Svg {
     fn label(&mut self, role: &str, name: &str, run: &[Glyph], style: Style) {
-        let layout = if run.len() > 1 { "curve" } else { "flat" };
+        let layout = if run.len() == 1 {
+            "flat"
+        } else if run.iter().all(|g| g.angle == 0.)
+            && run.windows(2).all(|w| w[1].center.1 > w[0].center.1)
+        {
+            "column"
+        } else {
+            "curve"
+        };
         let _=writeln!(self.0,"<g data-role=\"{role}\" data-layout=\"{layout}\" aria-label=\"{}\" fill=\"{}\" stroke=\"{}\" stroke-width=\"{:.2}\" font-size=\"{:.2}\">",
             xml_escape(name),rgba_css(style.ink),rgba_css(style.halo),2.0*style.halo_radius(),style.size);
         for (text, glyph) in render::letter_slices(name, run) {

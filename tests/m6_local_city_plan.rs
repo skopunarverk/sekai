@@ -8,14 +8,14 @@ use std::time::Instant;
 
 use sekai::engine::BuildCancellation;
 use sekai::generators::human::{
-    extract_city_boundary_conditions, generate_local_city_plan, CivilizationGenerator,
-    HabitatGenerator, SettlementRouteGenerator, ToponymyGenerator,
+    extract_city_boundary_conditions, generate_local_city_plan, street_lot_geometry,
+    CivilizationGenerator, HabitatGenerator, SettlementRouteGenerator, ToponymyGenerator,
 };
 use sekai::generators::natural::{AtlasTerrainGenerator, AtlasTerrainRequest};
 use sekai::world::human::{
     CityBuildingZone, CityFeatureTag, CityLandmarkKind, CityMorphology, CityPoint2, CityRoadKind,
     CitySurfaceKind, HumanGeographyMode, LocalCityPlan, SettlementTier,
-    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG, CITY_PLAN_MAX_LOT_ASPECT,
+    CITY_PLAN_MAX_BUILDABLE_SLOPE_DEG, CITY_PLAN_MAX_HARBOR_SLOPE_DEG,
     CITY_PLAN_QUAY_EDGE_DISTANCE_M, CITY_PLAN_SUBURB_BAND_M,
 };
 use sekai::world::natural::NaturalQualityProfile;
@@ -146,8 +146,8 @@ fn m6_real_seed42_settlements_generate_valid_terrain_adaptive_city_plans() {
         }
         city_lots::checked_export(&plan);
         check_network_geometry(&plan);
-        cartography(&plan);
         layout_metrics(&plan, elapsed_ms);
+        cartography(&plan);
         if let Some(dir) = std::env::var_os("SEKAI_M6_EXPORT_PNG") {
             std::fs::write(
                 std::path::Path::new(&dir).join(format!("city-{}.png", boundary.cell.raw())),
@@ -583,22 +583,28 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
     let mut occupied = [0.0_f32; 3];
     let (mut roofs, mut facades, mut depths) = (0.0, 0.0, 0.0);
     let mut needles = 0;
+    let mut tapered = 0;
     let mut detached = 0;
     for b in &plan.buildings {
         let Some((a, c)) = b.frontage_edge else {
             continue;
         };
-        // The two adjacent sides of a rectangular wing give its exact OBB.
-        assert_eq!(b.footprint.len(), 4);
-        let (x, y) = (a.distance_to(c), c.distance_to(b.footprint[2]));
+        let quad: &[CityPoint2; 4] = b.footprint.as_slice().try_into().expect("street quad");
+        assert_eq!((a, c), (quad[0], quad[1]));
+        let Some(geometry) = street_lot_geometry(quad) else {
+            needles += 1;
+            continue;
+        };
+        if !geometry.orthogonal {
+            tapered += 1;
+            assert_eq!(b.compound_id, 0);
+        }
+        let x = a.distance_to(c);
         if b.zone == CityBuildingZone::Suburb {
             facades += x;
-            depths += y;
+            depths += geometry.area_m2 as f32 / x;
         } else {
-            roofs += x * y;
-        }
-        if x.min(y) < 2.8 || x.max(y) > CITY_PLAN_MAX_LOT_ASPECT * x.min(y) {
-            needles += 1;
+            roofs += geometry.area_m2;
         }
         let m = CityPoint2::new((a.x_m + c.x_m) * 0.5, (a.y_m + c.y_m) * 0.5);
         if !plan.roads.iter().any(|r| r.serves_frontage(a, c)) {
@@ -659,9 +665,9 @@ fn layout_metrics(plan: &LocalCityPlan, ms: f64) {
         .iter()
         .filter(|l| l.kind == CityLandmarkKind::CivicNode)
         .count();
-    eprintln!("[R15] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
+    eprintln!("[R16] {} {:?} {ms:.2} ms buildings={n} roads={kinds:?} largest={:.3}% plaza={connected}/{} frontage={frontages}/{n} detached={detached} needles={needles}/{n} bands={bands:?} occupied={occupied:.1?} districts={united}/{districts} spines={spines}/{districts} civic={civic} farms={}",plan.boundary.name_latin,plan.boundary.tier,100.0*largest/total,kinds[0],plan.farms.len());
     eprintln!(
-        "[cover] non-suburban roofs={roofs:.0} m2 cottage ratio={:.2}",
+        "[cover] tapered={tapered}/{n} non-suburban roofs={roofs:.1} m2 cottage ratio={:.2}",
         facades / depths
     );
     assert!(kinds.iter().all(|&n| n > 0));
@@ -784,6 +790,7 @@ fn check_network_geometry(plan: &LocalCityPlan) {
         }
     }
     let mut leaves = 0;
+    let mut directions = [0; 4];
     for r in plan
         .roads
         .iter()
@@ -794,6 +801,13 @@ fn check_network_geometry(plan: &LocalCityPlan) {
                 continue;
             }
             leaves += 1;
+            let (dx, dy) = (tip.x_m - plaza.center.x_m, tip.y_m - plaza.center.y_m);
+            let sector = if dx.abs() > dy.abs() {
+                usize::from(dx < 0.) * 2
+            } else {
+                1 + usize::from(dy < 0.) * 2
+            };
+            directions[sector] += 1;
             let served = |p: CityPoint2| (p.distance_to(tip) - r.width_m * 0.5).abs() < 0.001;
             assert!(
                 plan.buildings
@@ -808,6 +822,9 @@ fn check_network_geometry(plan: &LocalCityPlan) {
                 "unserved lane end {tip:?}"
             );
         }
+    }
+    if !plan.boundary.has_tag(CityFeatureTag::Walled) {
+        assert!(directions.iter().all(|&n| n > 0), "missing served side");
     }
     for bridge in &plan.bridges {
         let p = bridge
@@ -830,7 +847,7 @@ fn check_network_geometry(plan: &LocalCityPlan) {
             .any(|b| b.zone == CityBuildingZone::Suburb && b.center == d.anchor));
     }
     eprintln!(
-        "[network] {} walls={} served_leaves={leaves} civic_radii_m={:?}",
+        "[network] {} walls={} served_leaves={leaves} ESWN={directions:?} civic_radii_m={:?}",
         plan.boundary.name_latin,
         plan.wall_chains.len(),
         plan.landmarks
@@ -839,6 +856,34 @@ fn check_network_geometry(plan: &LocalCityPlan) {
             .map(|l| l.center.distance_to(plaza.center).round() as u32)
             .collect::<Vec<_>>()
     );
+    // Integrated squared heading changes per 100 m penalize abrupt elbows.
+    // Collinear cuts at T junctions add no energy. Omit the fixed bridge decks.
+    for outside in [false, true] {
+        let mut energy = 0.0;
+        let mut peak = 0.0_f32;
+        let mut length = 0.0;
+        let mut turn = 0.0;
+        let deck = |p| plan.bridges.iter().any(|b| b.points.contains(&p));
+        for road in plan.roads.iter().filter(|r| {
+            r.kind != CityRoadKind::SecondarySuburb
+                && (r.kind == CityRoadKind::MajorArterial) == outside
+        }) {
+            for w in road.points.windows(2) {
+                if !(deck(w[0]) && deck(w[1])) {
+                    length += w[0].distance_to(w[1]);
+                }
+            }
+            for w in road.points.windows(3).filter(|s| !deck(s[1])) {
+                let (u, v) = (w[1].x_m - w[0].x_m, w[1].y_m - w[0].y_m);
+                let (x, y) = (w[2].x_m - w[1].x_m, w[2].y_m - w[1].y_m);
+                let a = (u * y - v * x).atan2(u * x + v * y).abs().to_degrees();
+                energy += a * a;
+                peak = peak.max(a);
+                turn += a;
+            }
+        }
+        eprintln!("[bend] {} outside={outside} length={length:.1} total={turn:.1} peak={peak:.2} deg2/100m={:.2}",plan.boundary.name_latin,100.*energy/length);
+    }
 }
 
 fn cartography(plan: &LocalCityPlan) {
@@ -886,13 +931,25 @@ fn cartography(plan: &LocalCityPlan) {
     let curved = svg
         .matches(r#"data-role="district" data-layout="curve""#)
         .count();
+    let columns = svg
+        .matches(r#"data-role="district" data-layout="column""#)
+        .count();
     let visible = svg.matches(r#"data-role="district""#).count();
     let river = svg
         .matches(r#"data-role="river" data-layout="curve""#)
         .count();
     // The steep river metropolis measured 5/12 curves after the tilt cap.
     // Coverage and legibility always take precedence over curving every name.
-    assert_eq!(visible, plan.districts.len());
+    assert_eq!(
+        visible,
+        plan.districts.len(),
+        "missing {:?}",
+        plan.districts
+            .iter()
+            .filter(|d| !svg.contains(&format!("aria-label=\"{}\"", d.name_zh)))
+            .map(|d| (&d.name_zh, d.radius_m))
+            .collect::<Vec<_>>()
+    );
     assert!(
         curved * 12 >= visible * 5,
         "too few curved names: {curved}/{visible}"
@@ -938,7 +995,7 @@ fn cartography(plan: &LocalCityPlan) {
     let span = x[1] - x[0];
     assert!(span > 0.0 && span <= options.width_px as f32 * 0.35);
     eprintln!(
-        "[plate] {} curved={curved}/{} visible={visible} river={river} scale_px={span:.1}",
+        "[plate] {} curved={curved}/{} columns={columns} visible={visible} river={river} scale_px={span:.1}",
         plan.boundary.name_latin,
         plan.districts.len()
     );

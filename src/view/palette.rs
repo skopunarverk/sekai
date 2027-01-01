@@ -287,7 +287,7 @@ pub(crate) const CITY_PLAN_PALETTE: CityPlanPalette = CityPlanPalette {
     badge_border: [84, 72, 58, 138],
     badge_ink: [60, 48, 36],
     district_ink: [70, 48, 33],
-    district_halo: [255, 248, 228, 241],
+    district_halo: [255, 248, 228, 248],
     water_label_ink: [41, 89, 107],
     water_label_halo: [218, 241, 241, 225],
     district_hover_fill: [222, 168, 72, 46],

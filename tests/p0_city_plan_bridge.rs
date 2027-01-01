@@ -220,6 +220,45 @@ fn p0_seed42_real_settlement_export_preserves_topology_and_local_override_keeps_
     let v1 = city_lots::checked_export(&local_plan);
     let anchor = v1.geo_anchor.clone();
     check_network(&v1);
+    // The reflected anchor reverses winding. The mapped street normal must
+    // still point outwards, and the integer envelope must include both eaves.
+    let (i, building) = local_plan
+        .buildings
+        .iter()
+        .enumerate()
+        .find(|(_, b)| {
+            b.footprint
+                .as_slice()
+                .try_into()
+                .ok()
+                .and_then(sekai::generators::human::street_lot_geometry)
+                .is_some_and(|g| !g.orthogonal)
+        })
+        .expect("corner house");
+    let id = format!("lot_b_{i}");
+    let lot = v1.lots.iter().find(|l| l.id == id).expect("street lot");
+    let mass = v1
+        .massings
+        .iter()
+        .find(|m| m.lot_id.as_ref() == Some(&id))
+        .expect("street massing");
+    assert_eq!(
+        lot.footprint_xz,
+        anchor.forward_polygon_xz(&building.footprint)
+    );
+    let (a, b) = building.frontage_edge.expect("front");
+    let [p, q] = [a, b].map(|v| anchor.forward_xz(v));
+    let normal = [p[1] - q[1], q[0] - p[0]];
+    let axis = [[1., 0.], [0., 1.], [-1., 0.], [0., -1.]][lot.front_dir as usize];
+    let dot = axis[0] * normal[0] + axis[1] * normal[1];
+    assert!(dot >= (axis[0] * normal[1] - axis[1] * normal[0]).abs());
+    assert_eq!(mass.orientation_4, lot.front_dir);
+    let [lo, hi] = mass.bounds_macro_xyz;
+    for [x, z] in &lot.footprint_xz {
+        assert!((lo[0] as f64..=hi[0] as f64).contains(x));
+        assert!((lo[2] as f64..=hi[2] as f64).contains(z));
+    }
+    assert_eq!(hi[1] - lo[1], i64::from(lot.max_height_m));
     bridge_t_fixture(&local_plan, &anchor);
     let mut stale = anchor.clone();
     stale.sekai_generator_version = Some(local_plan.generator_version - 1);

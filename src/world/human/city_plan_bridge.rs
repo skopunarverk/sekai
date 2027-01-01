@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::city_plan::{
-    CanopyCorridor, CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind, LocalCityPlan,
-    CITY_PLAN_WALL_TOWER_SPACING_M,
+    road_conflict, CanopyCorridor, CityBuildingZone, CityLandmarkKind, CityPoint2, CityRoadKind,
+    LocalCityPlan, CITY_PLAN_WALL_TOWER_SPACING_M,
 };
 
 /// 跨仓冻结的 `CityPlan` JSON 协议版本。
@@ -856,8 +856,9 @@ pub fn export_local_city_plan_to_v1(
         let front_dir = b.frontage_edge.map_or_else(
             || dominant_edge_ori4(&fp_xz),
             |(a, b)| {
-                let normal =
-                    f64::from((b.y_m - a.y_m).atan2(b.x_m - a.x_m)) - std::f64::consts::FRAC_PI_2;
+                let normal = (f64::from(b.y_m) - f64::from(a.y_m))
+                    .atan2(f64::from(b.x_m) - f64::from(a.x_m))
+                    - std::f64::consts::FRAC_PI_2;
                 angle_to_ori4(anchor.forward_angle(normal))
             },
         );
@@ -1108,44 +1109,6 @@ fn request_move(
         ));
     }
     Ok(())
-}
-
-// OGC Simple Features: an endpoint is a junction only if it is a vertex
-// of both lines. Widen f32 before orientation tests; never snap a near miss.
-fn road_conflict(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: CityPoint2) -> bool {
-    if a.x_m.max(b.x_m) < c.x_m.min(d.x_m)
-        || a.x_m.min(b.x_m) > c.x_m.max(d.x_m)
-        || a.y_m.max(b.y_m) < c.y_m.min(d.y_m)
-        || a.y_m.min(b.y_m) > c.y_m.max(d.y_m)
-    {
-        return false;
-    }
-    let vector = |p: CityPoint2, q: CityPoint2| {
-        (
-            f64::from(q.x_m) - f64::from(p.x_m),
-            f64::from(q.y_m) - f64::from(p.y_m),
-        )
-    };
-    let orient = |p, q, r| {
-        let (x, y) = vector(p, q);
-        let (u, v) = vector(p, r);
-        x * v - y * u
-    };
-    for (pivot, u) in [(a, b), (b, a)] {
-        if pivot == c || pivot == d {
-            let v = if pivot == c { d } else { c };
-            let (x, y) = vector(pivot, u);
-            let (s, t) = vector(pivot, v);
-            // Same ray from a common node means positive overlap, including
-            // a reversal onto the immediately preceding segment.
-            return orient(pivot, u, v) == 0.0 && x * s + y * t > 0.0;
-        }
-    }
-    let straddles = |p, q, r, s| {
-        let (x, y) = (orient(p, q, r), orient(p, q, s));
-        x.min(y) <= 0.0 && x.max(y) >= 0.0
-    };
-    straddles(a, b, c, d) && straddles(c, d, a, b)
 }
 
 fn check_moved_segments(

@@ -743,7 +743,10 @@ fn paint_roofs(
                 if let Some((a, z)) = b.frontage_edge {
                     let (p, q) = (map.at(a), map.at(z));
                     let (m, n) = (mix(p, poly[3], 0.5), mix(q, poly[2], 0.5));
-                    let lit = (m.0 + m.1) > (p.0 + p.1);
+                    // The midpoints are inside the convex eaves. Use the
+                    // ridge normal for light, independent of side wall tilt.
+                    let (dx, dy) = delta(n, m);
+                    let lit = dx > dy;
                     canvas.polygon(
                         &[p, q, n, m],
                         Some(if lit { PAL.roof_light } else { PAL.roof_shadow }),
@@ -921,6 +924,28 @@ impl Bounds {
             ry: size * 0.65,
         }
     }
+    fn inside(self, map: Map, poly: &[CityPoint2]) -> bool {
+        let (x, y) = self.center;
+        let corners = [
+            (x - self.rx, y - self.ry),
+            (x + self.rx, y - self.ry),
+            (x + self.rx, y + self.ry),
+            (x - self.rx, y + self.ry),
+        ]
+        .map(|p| map.world(p));
+        corners.iter().all(|&p| point_in_polygon(p, poly))
+            && !poly
+                .iter()
+                .zip(poly.iter().cycle().skip(1))
+                .any(|(&a, &b)| {
+                    corners
+                        .iter()
+                        .zip(corners.iter().cycle().skip(1))
+                        .any(|(&u, &v)| {
+                            crate::world::human::segments_strictly_intersect(a, b, u, v)
+                        })
+                })
+    }
     fn gap(self, b: Self) -> f32 {
         let (x, y) = delta(self.center, b.center);
         (x.abs() - self.rx - b.rx).max(y.abs() - self.ry - b.ry)
@@ -1045,6 +1070,7 @@ impl Labels {
             name,
             line,
             ring,
+            upright,
         } = path;
         let count = name.chars().count();
         if line.len() < 2 || count < 2 {
@@ -1055,7 +1081,13 @@ impl Labels {
         if points.len() < 2 {
             return false;
         }
-        if points[0].0 > points[points.len() - 1].0 {
+        let last = points[points.len() - 1];
+        let reverse = if upright {
+            points[0].1 > last.1
+        } else {
+            points[0].0 > last.0
+        };
+        if reverse {
             points.reverse();
         }
         let mut lengths = vec![0.0];
@@ -1063,8 +1095,15 @@ impl Labels {
             lengths.push(lengths[i] + distance(p[0], p[1]));
         }
         let total = lengths[lengths.len() - 1];
-        let advance = style.size * 1.13;
-        let needed = advance * count as f32;
+        let minimum = 1.15 * style.size;
+        let advance = if upright {
+            minimum
+        } else if ring.is_some() {
+            (total / count as f32).clamp(minimum, 1.45 * style.size)
+        } else {
+            style.size * 1.13
+        };
+        let needed = advance * (count - 1) as f32 + style.size;
         if total < needed {
             return false;
         }
@@ -1078,16 +1117,25 @@ impl Labels {
                 ((d - lengths[i - 1]) / (lengths[i] - lengths[i - 1])).clamp(0.0, 1.0),
             )
         };
-        let n = ((total - needed) / advance).ceil() as usize;
+        let n = ((total - needed) / if upright { 1. } else { advance }).ceil() as usize;
         let mut best: Vec<Glyph> = Vec::new();
         let mut score = f32::NEG_INFINITY;
         let mut glyphs: Vec<Glyph> = Vec::with_capacity(count);
+        let radius = if upright {
+            style.size * 0.5 + style.halo_radius()
+        } else {
+            style.size * std::f32::consts::FRAC_1_SQRT_2 + style.halo_radius()
+        };
         let bounds = |p| Bounds {
             center: p,
-            rx: style.size * 0.72,
-            ry: style.size * 0.72,
+            rx: radius,
+            ry: radius,
         };
-        'candidate: for k in 0..=n {
+        // For vertical ideographs compare a straight column with one that
+        // follows the local bend. Both must read monotonically downwards.
+        let candidates =
+            (0..=n).flat_map(|k| std::iter::once((k, false)).chain(upright.then_some((k, true))));
+        'candidate: for (k, curved_column) in candidates {
             let start = if n == 0 {
                 0.0
             } else {
@@ -1095,14 +1143,22 @@ impl Labels {
             };
             glyphs.clear();
             let mut clearance = f32::INFINITY;
+            let column = at(start + needed * 0.5);
             for idx in 0..count {
-                let d = start + advance * (idx as f32 + 0.5);
-                let p = at(d);
-                let (x, y) = delta(at(d + advance * 0.5), at(d - advance * 0.5));
-                let angle = y.atan2(x);
+                let d = start + style.size * 0.5 + advance * idx as f32;
+                let (p, angle) = if curved_column {
+                    (at(d), 0.)
+                } else if upright {
+                    ((column.0, column.1 + d - start - needed * 0.5), 0.)
+                } else {
+                    let (x, y) = delta(at(d + advance * 0.5), at(d - advance * 0.5));
+                    (at(d), y.atan2(x))
+                };
                 if angle.abs() > MAX_LABEL_ANGLE_RAD
                     || glyphs.last().is_some_and(|g| {
-                        (g.angle - angle).abs() > FRAC_PI_4 || distance(g.center, p) < style.size
+                        (g.angle - angle).abs() > FRAC_PI_4
+                            || distance(g.center, p) < style.size
+                            || upright && p.1 - g.center.1 < style.size
                     })
                 {
                     continue 'candidate;
@@ -1110,7 +1166,7 @@ impl Labels {
                 let q = self.map.world(p);
                 let water = plan.surface[plan.grid_index_at(q.x_m, q.y_m)].is_water();
                 if let Some(poly) = ring {
-                    if water || !point_in_polygon(q, poly) {
+                    if water || !bounds(p).inside(self.map, poly) {
                         continue 'candidate;
                     }
                 } else if plan.surface[plan.grid_index_at(q.x_m, q.y_m)] != CitySurfaceKind::River {
@@ -1144,6 +1200,7 @@ struct LineLabel<'a> {
     name: &'a str,
     line: &'a [CityPoint2],
     ring: Option<&'a [CityPoint2]>,
+    upright: bool,
 }
 
 // Heckbert (1990), Nice Numbers for Graph Labels. Pick the largest round
@@ -1325,6 +1382,7 @@ pub(crate) fn annotate(
             name,
             line: &plan.river_centerline,
             ring: None,
+            upright: false,
         };
         let style = Style::water(font);
         if !labels.follow(c, plan, path, style) {
@@ -1354,6 +1412,19 @@ pub(crate) fn annotate(
         labels.note(c, "coast", name, &[map.at(p)], Style::water(font * 1.25));
     }
     c.layer("districts");
+    let reserved = labels.taken.len();
+    for park in &plan.parks {
+        labels
+            .taken
+            .extend(park.trees.iter().map(|&(center, r)| Bounds {
+                center: map.at(center),
+                rx: r * map.scale + 1.,
+                ry: r * map.scale + 1.,
+            }));
+    }
+    let canopy_end = labels.taken.len();
+    let inner = plan.districts.iter().filter(|d| d.is_inner);
+    let mean = inner.clone().map(|d| d.radius_m).sum::<f32>() / inner.count().max(1) as f32;
     for d in &plan.districts {
         let Some(poly) = d.boundary_rings.first() else {
             continue;
@@ -1363,47 +1434,66 @@ pub(crate) fn annotate(
             name: &d.name_zh,
             line: &d.label_spine,
             ring: Some(poly),
+            upright: false,
+        };
+        let size = if d.is_inner {
+            (13.5 * d.radius_m / mean).clamp(13.5, 15.5)
+        } else {
+            (font * 0.9).clamp(11.8, 12.5)
         };
         let style = Style {
             ink: opaque(PAL.district_ink),
-            ..Style::plain(if d.is_inner {
-                font
-            } else {
-                (font * 0.9).max(11.5)
-            })
+            ..Style::plain(size)
         };
-        let reserved = labels.taken.len();
-        if !d.is_inner {
-            for park in plan.parks.iter().filter(|p| p.is_woodland) {
-                labels
-                    .taken
-                    .extend(park.trees.iter().map(|&(center, r)| Bounds {
-                        center: map.at(center),
-                        rx: r * map.scale + 1.0,
-                        ry: r * map.scale + 1.0,
-                    }));
+        if labels.follow(c, plan, path, style) {
+            continue;
+        }
+        let anchor = map.at(d.anchor);
+        let mut candidates = vec![anchor];
+        candidates.extend(map.path(&d.label_spine));
+        let fits = |p: &Pt| Bounds::text(*p, &d.name_zh, size).inside(map, poly);
+        candidates.retain(fits);
+        if labels.note(c, "district", &d.name_zh, &candidates, style) {
+            continue;
+        }
+        // A steep or obstructed spine may still admit a horizontal run
+        // at an occupied site. Keep the same boundary and canopy tests.
+        let mut homes: Vec<_> = plan
+            .buildings
+            .iter()
+            .filter(|b| b.zone == d.zone && point_in_polygon(b.center, poly))
+            .map(|b| map.at(b.center))
+            .filter(fits)
+            .collect();
+        homes.sort_by(|&a, &b| distance(a, anchor).total_cmp(&distance(b, anchor)));
+        if labels.note(c, "district", &d.name_zh, &homes, style) {
+            continue;
+        }
+        // Narrow waterfront slivers can fit upright ideographs only. Follow
+        // the actual dry spine top-to-bottom, trying larger em squares first.
+        if !d.name_zh.is_ascii() {
+            let column = LineLabel {
+                upright: true,
+                ..path
+            };
+            // The narrowest reference is the harbour strip at Ortutol.
+            // Suppress smaller runs until the user zooms in.
+            for px in (8..=size.ceil() as u32).rev() {
+                if labels.follow(
+                    c,
+                    plan,
+                    column,
+                    Style {
+                        size: size.min(px as f32),
+                        ..style
+                    },
+                ) {
+                    break;
+                }
             }
         }
-        let woodland_end = labels.taken.len();
-        if !labels.follow(c, plan, path, style) {
-            let mut candidates = vec![map.at(d.anchor)];
-            candidates.extend(map.path(&d.label_spine));
-            if !labels.note(c, "district", &d.name_zh, &candidates, style) && !d.is_inner {
-                // A new crown may cover the whole spine. Keep the same woodland
-                // exclusions and try other occupied sites in this district only.
-                let mut homes: Vec<_> = plan
-                    .buildings
-                    .iter()
-                    .filter(|b| b.zone == d.zone && point_in_polygon(b.center, poly))
-                    .map(|b| map.at(b.center))
-                    .collect();
-                let anchor = map.at(d.anchor);
-                homes.sort_by(|&a, &b| distance(a, anchor).total_cmp(&distance(b, anchor)));
-                labels.note(c, "district", &d.name_zh, &homes, style);
-            }
-        }
-        labels.taken.drain(reserved..woodland_end);
     }
+    labels.taken.drain(reserved..canopy_end);
     c.layer("places");
     for (lm, b) in landmarks {
         let style = Style::plain(font * 0.92);

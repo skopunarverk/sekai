@@ -40,6 +40,7 @@ pub use city_plan::{
     classify_city_morphology, derive_causal_city_tags, extract_city_boundary_conditions,
     generate_local_city_plan,
 };
+pub use city_plan_layout::{street_lot_geometry, StreetLotGeometry};
 pub use civilization::{CivilizationGenerationError, CivilizationGenerator};
 pub use gravity::GravityClassificationError;
 pub use habitat::{HabitatGenerationError, HabitatGenerator};

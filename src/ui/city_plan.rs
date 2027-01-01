@@ -466,10 +466,15 @@ impl CityPlanViewerState {
 
         let world_w = plan.boundary.window_width_m;
         let world_h = plan.boundary.window_height_m;
+        const MAX_ZOOM: f32 = 4.5;
+        let fit_scale = (rect.width() / world_w).min(rect.height() / world_h);
         if let Some(anchor) = focus {
+            // A narrow ward can be too small for even the upright label.
+            // Reach the reference plate scale without undoing a closer zoom.
+            let reference = Map::export(&plan, &CityPlanSvgOptions::default());
+            self.zoom = self.zoom.max((reference.scale / fit_scale).min(MAX_ZOOM));
             self.pan_m = vec2(anchor.x_m - world_w * 0.5, anchor.y_m - world_h * 0.5);
         }
-        let fit_scale = (rect.width() / world_w).min(rect.height() / world_h);
         let mut scale = fit_scale * self.zoom;
 
         // Scroll-wheel zoom anchored on pointer.
@@ -477,7 +482,7 @@ impl CityPlanViewerState {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_y.abs() > 0.1 {
                 let factor = (1.0 + scroll_y * 0.0022).clamp(0.7, 1.45);
-                let new_zoom = (self.zoom * factor).clamp(0.75, 4.5);
+                let new_zoom = (self.zoom * factor).clamp(0.75, MAX_ZOOM);
                 if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
                     let center = rect.center();
                     let world_before = Vec2::new(
@@ -891,8 +896,8 @@ fn ward_links(
     }
     let mut preview = None;
     ui.small(tr(
-        "悬停查看范围，点击坊名居中",
-        "Hover to highlight, click to center",
+        "悬停查看范围，点击坊名放大居中",
+        "Hover to highlight, click to zoom and center",
     ));
     for (inner, title) in [
         (true, tr("内城坊区", "Inner wards")),

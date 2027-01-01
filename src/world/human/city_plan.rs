@@ -24,7 +24,7 @@ pub const CITY_PLAN_GRID_WIDTH: usize = 160;
 pub const CITY_PLAN_GRID_HEIGHT: usize = 112;
 
 /// Identity of the local terrain and layout generator, independent of its terrain noise seed.
-pub const CITY_PLAN_GENERATOR_VERSION: u32 = 13;
+pub const CITY_PLAN_GENERATOR_VERSION: u32 = 14;
 
 /// Local tangent-plane window width in metres for a `SettlementTier::Metropolis`.
 /// Sized so the historic walled city occupies ~55-65% of the viewport (Watabou cartographic framing).
@@ -271,7 +271,22 @@ pub(crate) const BLOCK_DEPTH_RATIO: f32 = 2.85;
 pub(crate) const COTTAGE_WIDTH_M: std::ops::RangeInclusive<f32> = 8.5..=14.5;
 pub(crate) const COTTAGE_DEPTH_M: std::ops::RangeInclusive<f32> = 6.5..=10.5;
 
-/// R15 needle diagnostic for rectangular lots and compound wings.
+/// Author's city-plan silhouette limits, applied to the minimum-area box.
+pub(crate) const LOT_RECT_DEPTH_RATIO: f32 = 0.85;
+/// Maximum departure from the frontage normal at either side wall (art direction).
+pub(crate) const LOT_SIDE_TILT_DEG: f32 = 26.0;
+/// Minimum inside corner angle, symmetric about a right angle (art direction).
+pub(crate) const LOT_MIN_ANGLE_DEG: f32 = 58.0;
+/// Only near-orthogonal lots permit a rectangular wing subtraction.
+pub(crate) const LOT_ORTHOGONAL_TOLERANCE_DEG: f32 = 2.0;
+/// Minimum inner chord for shared tangent subdivision, in metres (art direction).
+pub(crate) const ARTERY_CHORD_M: f32 = 18.0;
+/// Minimum organic cut for quadratic sampling, in metres (art direction).
+pub(crate) const ORGANIC_ARC_M: f32 = 34.0;
+/// Open-town street extension before trimming to the final occupied front (art direction).
+pub(crate) const OPEN_LANE_M: std::ops::RangeInclusive<f32> = 24.0..=62.0;
+
+/// Maximum long-to-short side ratio for street lots and compound wings.
 pub const CITY_PLAN_MAX_LOT_ASPECT: f32 = 5.5;
 /// Additional crown separation from the corridor edge in metres, specified
 /// by the second R15 review after the Kosdos and Orilko canopy conflicts.
@@ -691,6 +706,45 @@ pub(crate) fn segments_strictly_intersect(
     let d4 = cross(c, d, b);
     ((d1 > 1e-3 && d2 < -1e-3) || (d1 < -1e-3 && d2 > 1e-3))
         && ((d3 > 1e-3 && d4 < -1e-3) || (d3 < -1e-3 && d4 > 1e-3))
+}
+
+// OGC Simple Features: an endpoint is a junction only if it is a vertex
+// of both lines. Widen f32 before orientation tests; never snap a near miss.
+/// Checks two road segments for a crossing or backtrack outside a shared junction.
+pub(crate) fn road_conflict(a: CityPoint2, b: CityPoint2, c: CityPoint2, d: CityPoint2) -> bool {
+    if a.x_m.max(b.x_m) < c.x_m.min(d.x_m)
+        || a.x_m.min(b.x_m) > c.x_m.max(d.x_m)
+        || a.y_m.max(b.y_m) < c.y_m.min(d.y_m)
+        || a.y_m.min(b.y_m) > c.y_m.max(d.y_m)
+    {
+        return false;
+    }
+    let vector = |p: CityPoint2, q: CityPoint2| {
+        (
+            f64::from(q.x_m) - f64::from(p.x_m),
+            f64::from(q.y_m) - f64::from(p.y_m),
+        )
+    };
+    let orient = |p, q, r| {
+        let (x, y) = vector(p, q);
+        let (u, v) = vector(p, r);
+        x * v - y * u
+    };
+    for (pivot, u) in [(a, b), (b, a)] {
+        if pivot == c || pivot == d {
+            let v = if pivot == c { d } else { c };
+            let (x, y) = vector(pivot, u);
+            let (s, t) = vector(pivot, v);
+            // Same ray from a common node means positive overlap, including
+            // a reversal onto the immediately preceding segment.
+            return orient(pivot, u, v) == 0.0 && x * s + y * t > 0.0;
+        }
+    }
+    let straddles = |p, q, r, s| {
+        let (x, y) = (orient(p, q, r), orient(p, q, s));
+        x.min(y) <= 0.0 && x.max(y) >= 0.0
+    };
+    straddles(a, b, c, d) && straddles(c, d, a, b)
 }
 
 /// A single shared endpoint is legal. Proper crossings and a positive overlap

@@ -3,6 +3,7 @@ use super::{
     CityBridgeSegment, CityPoint2, CityRoadKind, CityRoadPolyline, CitySurfaceKind, GateCandidate,
     HeapNode, IncomingMacroRoad, SharedWardComplex, TerrainView, DIRS_8, MAIN_STREET_HALF_M,
 };
+use crate::world::human::{road_conflict, ARTERY_CHORD_M, COTTAGE_WIDTH_M};
 use std::collections::{BinaryHeap, HashSet};
 /// Roads, arterial edge keys, bridges, outer approach polylines, and active gate vertices.
 type RoutedStreets = (
@@ -220,8 +221,8 @@ pub(super) fn route_and_smooth_streets(
             let b = complex.vertices[n[1]];
             let q = lerp(complex.vertices[id], lerp(a, b, 0.5), 0.5);
             if q.distance_to(initial[id]) <= super::MIN_JUNCTION_EDGE_M
-                && dry_segment(a, q, terrain)
-                && dry_segment(q, b, terrain)
+                && buildable_segment(a, q, terrain)
+                && buildable_segment(q, b, terrain)
                 && clear(a, q)
                 && clear(q, b)
                 && complex.is_safe_vertex_move(id, q, &incident[id], true, true, true, terrain)
@@ -229,6 +230,10 @@ pub(super) fn route_and_smooth_streets(
                 complex.vertices[id] = q;
             }
         }
+    }
+    // Keep the plaza as a virtual endpoint outside the ward vertex arena.
+    for _ in 0..2 {
+        refine_arteries(complex, &mut inner_artery_chains, plaza_center, terrain);
     }
     complex.refresh_geometry(terrain);
     let mut arterial_edge_keys = HashSet::new();
@@ -271,7 +276,28 @@ pub(super) fn route_and_smooth_streets(
 
     let mut bridges = Vec::new();
     let mut outer_road_polylines = Vec::with_capacity(approaches.len());
-    for (road, road_bridges) in approaches {
+    for (mut road, road_bridges) in approaches {
+        let curved = round_dry_approach(&road.points, &road_bridges);
+        let deck = |a, b| {
+            road_bridges
+                .iter()
+                .any(|bridge| bridge.points.windows(2).any(|w| w == [a, b]))
+        };
+        if curved.windows(2).enumerate().all(|(i, w)| {
+            let (a, b) = (w[0], w[1]);
+            a != b
+                && clear(a, b)
+                && (deck(a, b) || buildable_segment(a, b, terrain))
+                && !curved[..=i]
+                    .windows(2)
+                    .any(|s| road_conflict(a, b, s[0], s[1]))
+                && !roads
+                    .iter()
+                    .flat_map(|r| r.points.windows(2))
+                    .any(|s| road_conflict(a, b, s[0], s[1]))
+        }) {
+            road.points = curved;
+        }
         outer_road_polylines.push(road.points.clone());
         roads.push(road);
         bridges.extend(road_bridges);
@@ -283,6 +309,126 @@ pub(super) fn route_and_smooth_streets(
         outer_road_polylines,
         gate_vids,
     )
+}
+
+/// Checks grade and land cover at both ends and across every raster interval.
+pub(super) fn buildable_segment(a: CityPoint2, b: CityPoint2, terrain: &TerrainView<'_>) -> bool {
+    let valid = |p| terrain.is_dry_buildable(p, 0.);
+    valid(a) && valid(b) && a.visit_cells(b, terrain.cell_m, valid)
+}
+
+// One Chaikin cut per free corner. Collapse the cut to its midpoint if it
+// would fragment the shortest cottage facade. Keep entire bridge subsequences.
+fn round_dry_approach(points: &[CityPoint2], bridges: &[CityBridgeSegment]) -> Vec<CityPoint2> {
+    let mut out = Vec::with_capacity(points.len() * 2);
+    out.push(points[0]);
+    for w in points.windows(3) {
+        if bridges.iter().any(|b| b.points.contains(&w[1])) {
+            out.push(w[1]);
+            continue;
+        }
+        let a = lerp(w[1], w[0], 0.25);
+        let b = lerp(w[1], w[2], 0.25);
+        if a.distance_to(b) >= *COTTAGE_WIDTH_M.start() {
+            out.extend([a, b]);
+        } else {
+            out.push(lerp(a, b, 0.5));
+        }
+    }
+    out.push(points[points.len() - 1]);
+    out
+}
+
+// Interpolating four-point subdivision (Dyn, Levin & Gregory 1987).
+// Normal projections avoid overshoot along unevenly spaced Voronoi edges.
+fn refine_arteries(
+    c: &mut SharedWardComplex,
+    chains: &mut [Vec<usize>],
+    plaza: CityPoint2,
+    terrain: &TerrainView<'_>,
+) {
+    let mut splits = std::collections::HashMap::new();
+    let mut touching = vec![Vec::new(); c.vertices.len()];
+    for (wid, ward) in c.wards.iter().enumerate() {
+        for &v in &ward.vertex_ids {
+            touching[v].push(wid);
+        }
+    }
+    for chain in chains {
+        let mut path = Vec::with_capacity(2 * chain.len());
+        for (i, w) in chain.windows(2).enumerate() {
+            let (u, v) = (w[0], w[1]);
+            path.push(u);
+            let key = edge_key(u, v);
+            if let Some(&id) = splits.get(&key) {
+                path.push(id);
+                continue;
+            }
+            let (a, b) = (c.vertices[u], c.vertices[v]);
+            let len = a.distance_to(b);
+            if len < ARTERY_CHORD_M {
+                continue;
+            }
+            let mid = lerp(a, b, 0.5);
+            let (x, y) = norm2(a.y_m - b.y_m, b.x_m - a.x_m);
+            let offset = |origin: CityPoint2, p: CityPoint2| {
+                let (u, v) = norm2(p.x_m - origin.x_m, p.y_m - origin.y_m);
+                x * u + y * v
+            };
+            let before = i
+                .checked_sub(1)
+                .map_or(0., |j| offset(a, c.vertices[chain[j]]));
+            let after = offset(b, chain.get(i + 2).map_or(plaza, |&j| c.vertices[j]));
+            let delta = -len * (before + after) / 16.;
+            if delta.abs() < crate::world::human::CITY_PLAN_FRONTAGE_EPS_M {
+                continue;
+            }
+            let knot = CityPoint2::new(mid.x_m + x * delta, mid.y_m + y * delta);
+            if !buildable_segment(a, knot, terrain) || !buildable_segment(knot, b, terrain) {
+                continue;
+            }
+            let mut incident = Vec::new();
+            let mut blocked = false;
+            // The old edge is contained in the union of the adjacent
+            // faces. Leaving it would cross one of their other edges.
+            for &wid in &touching[u] {
+                let ids = &c.wards[wid].vertex_ids;
+                for (j, (&r, &s)) in ids.iter().zip(ids.iter().cycle().skip(1)).enumerate() {
+                    if edge_key(r, s) == key {
+                        incident.push((wid, j + 1));
+                    } else if [a, b]
+                        .iter()
+                        .any(|&end| road_conflict(end, knot, c.vertices[r], c.vertices[s]))
+                    {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if blocked {
+                    break;
+                }
+            }
+            if blocked || incident.is_empty() {
+                continue;
+            }
+            let id = c.vertices.len();
+            for &(wid, at) in &incident {
+                c.wards[wid].vertex_ids.insert(at, id);
+            }
+            let wards: Vec<_> = incident.iter().map(|&(wid, _)| wid).collect();
+            if !c.is_safe_vertex_move(id, knot, &wards, true, true, true, terrain) {
+                for &(wid, at) in &incident {
+                    c.wards[wid].vertex_ids.remove(at);
+                }
+                continue;
+            }
+            c.vertices.push(knot);
+            splits.insert(key, id);
+            path.push(id);
+        }
+        path.push(*chain.last().expect("path reaches market"));
+        *chain = path;
+    }
 }
 
 fn trace_outer_approach(

@@ -1,6 +1,6 @@
 //! Planar subdivision of dissolved districts. A cut produces two closed faces with a
 //! common road index. Both sides register their T junctions on that same centerline.
-use crate::world::human::BLOCK_DEPTH_RATIO;
+use crate::world::human::{BLOCK_DEPTH_RATIO, ORGANIC_ARC_M};
 use std::collections::HashMap;
 
 use super::{
@@ -419,7 +419,14 @@ fn subdivide(block: Block, style: Fabric, net: &mut Network<'_>, out: &mut Vec<B
                     center.y_m + depth * (v + t) * 0.5,
                 );
                 if point_in_polygon(bend, &poly) {
-                    line.push(bend);
+                    if a.distance_to(b) >= ORGANIC_ARC_M {
+                        // de Casteljau: sample the same controls on both child faces.
+                        for t in [1.0 / 3.0, 2.0 / 3.0] {
+                            line.push(lerp(lerp(a, bend, t), lerp(bend, b, t), t));
+                        }
+                    } else {
+                        line.push(bend);
+                    }
                 }
             }
             line.push(b);

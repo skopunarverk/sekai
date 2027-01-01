@@ -16,6 +16,7 @@
 mod blocks;
 mod districts;
 mod parcels;
+pub use parcels::{street_lot_geometry, StreetLotGeometry};
 mod streets;
 
 use crate::world::human::{
@@ -570,6 +571,7 @@ pub(super) fn build_watabou_city_layout(
             parcels::Streets {
                 roads: &roads,
                 walls: &wall_chains,
+                landmarks: &landmarks,
                 bridgeheads: &bridgehead_pts,
                 first_branch,
                 fringe_uses: &fringe_uses,
