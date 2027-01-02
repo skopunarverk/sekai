@@ -1,0 +1,25 @@
+[package]
+name = "sekai-android"
+version.workspace = true
+edition = "2021"
+rust-version = "1.85"
+license = "AGPL-3.0-only"
+description = "Android tablet NativeActivity entrypoint for the Sekai world and atlas generator"
+publish = false
+
+[lib]
+name = "sekai_android"
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+eframe = { version = "0.31", default-features = false, features = [
+    "accesskit",
+    "android-native-activity",
+    "default_fonts",
+    "persistence",
+    "wgpu",
+] }
+env_logger = "0.11"
+log = "0.4"
+sekai = { path = "../.." }

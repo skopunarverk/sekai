@@ -30,6 +30,15 @@ pub const GLYPH_DENSITY_LABELS: [&str; 3] = ["Low", "Medium", "High"];
 /// Edge picking tolerance expressed in egui logical pixels.
 pub const EDGE_PICK_TOLERANCE_LOGICAL_PIXELS: f64 = 8.0;
 
+#[inline]
+const fn active_pick_tolerance_logical_pixels() -> f64 {
+    if cfg!(target_os = "android") {
+        14.0
+    } else {
+        EDGE_PICK_TOLERANCE_LOGICAL_PIXELS
+    }
+}
+
 /// One declarative user intent emitted by the spherical controls or canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SphericalCanvasAction {
@@ -1010,16 +1019,11 @@ impl SphericalCanvasState {
                 continue;
             };
             let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
+            let base_tol = active_pick_tolerance_logical_pixels();
             let hit_r = match s.tier {
-                crate::world::human::SettlementTier::Metropolis => {
-                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 2.0
-                }
-                crate::world::human::SettlementTier::RegionalCenter => {
-                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS
-                }
-                crate::world::human::SettlementTier::Town => {
-                    EDGE_PICK_TOLERANCE_LOGICAL_PIXELS - 1.5
-                }
+                crate::world::human::SettlementTier::Metropolis => base_tol + 2.0,
+                crate::world::human::SettlementTier::RegionalCenter => base_tol,
+                crate::world::human::SettlementTier::Town => base_tol - 1.5,
             };
             if d <= hit_r && best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((s.id, d));
@@ -1052,7 +1056,7 @@ impl SphericalCanvasState {
                     continue;
                 };
                 let d = (screen[0] - pos[0]).hypot(screen[1] - pos[1]);
-                if d <= EDGE_PICK_TOLERANCE_LOGICAL_PIXELS + 1.5
+                if d <= active_pick_tolerance_logical_pixels() + 1.5
                     && best.is_none_or(|(_, bd)| d < bd)
                 {
                     best = Some((pass.cell, d));
@@ -1082,7 +1086,8 @@ impl SphericalCanvasState {
                 }
                 for seg in self.project_polyline_to_screen(&poly.points, canvas_size) {
                     let d = point_segment_distance(screen, seg[0], seg[1]);
-                    if d <= EDGE_PICK_TOLERANCE_LOGICAL_PIXELS && best.is_none_or(|(_, bd)| d < bd)
+                    if d <= active_pick_tolerance_logical_pixels()
+                        && best.is_none_or(|(_, bd)| d < bd)
                     {
                         best = Some((poly.id, d));
                     }
@@ -1226,7 +1231,7 @@ impl SphericalCanvasState {
             }
         }
         closest
-            .filter(|(_, distance)| *distance <= EDGE_PICK_TOLERANCE_LOGICAL_PIXELS)
+            .filter(|(_, distance)| *distance <= active_pick_tolerance_logical_pixels())
             .map(|(edge, _)| edge)
     }
 
@@ -2099,7 +2104,13 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
         ui.ctx().request_repaint();
     }
 
-    if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
+    let multi_touch = super::canvas_multi_touch(ui, rect);
+    if let Some(touch) = multi_touch {
+        if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
+            s.cancel_active_stroke();
+        }
+        apply_multi_touch_camera_gesture(state.view_mode(), rect, &touch, &mut actions);
+    } else if let Some((s, _)) = sculpt.as_mut().filter(|(s, _)| s.active) {
         if !ui.ctx().wants_keyboard_input() {
             let (shrink, grow) = ui.input(|input| {
                 (
@@ -2192,7 +2203,7 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
             || response.dragged_by(egui::PointerButton::Middle)
             || (shift_held && response.dragged_by(egui::PointerButton::Primary))
         {
-            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
+            push_camera_drag(state, rect, &response, ui, &mut actions);
         }
     } else if placing_cartography {
         if !ui.ctx().wants_keyboard_input()
@@ -2230,7 +2241,7 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
             || response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
         {
-            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
+            push_camera_drag(state, rect, &response, ui, &mut actions);
         }
     } else {
         if (state.pinned_probe.is_some() || state.field_state().selected_entity().is_some())
@@ -2290,26 +2301,19 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
             }
         }
         if response.dragged_by(egui::PointerButton::Primary) {
-            push_camera_drag(state, rect, &response, ui, canvas_size, &mut actions);
+            push_camera_drag(state, rect, &response, ui, &mut actions);
         }
     }
-    if response.hovered() {
+    if multi_touch.is_none() && response.hovered() {
         let scroll = ui.input(|input| input.smooth_scroll_delta.y);
         if scroll != 0.0 {
-            let factor = f64::from((scroll * 0.002).exp());
-            let anchor = response
-                .hover_pos()
-                .map(|position| {
-                    [
-                        2.0 * f64::from(position.x - rect.min.x) / canvas_size[0] - 1.0,
-                        1.0 - 2.0 * f64::from(position.y - rect.min.y) / canvas_size[1],
-                    ]
-                })
-                .unwrap_or([0.0, 0.0]);
-            actions.push(match state.view_mode() {
-                SphericalViewMode::Map => SphericalCanvasAction::ZoomMap { factor, anchor },
-                SphericalViewMode::Globe => SphericalCanvasAction::ZoomGlobe { factor },
-            });
+            apply_canvas_zoom(
+                state.view_mode(),
+                rect,
+                (scroll * 0.002).exp(),
+                response.hover_pos().unwrap_or_else(|| rect.center()),
+                &mut actions,
+            );
         }
     }
 
@@ -2348,11 +2352,28 @@ fn push_camera_drag(
     rect: egui::Rect,
     response: &egui::Response,
     ui: &egui::Ui,
-    canvas_size: [f64; 2],
     actions: &mut Vec<SphericalCanvasAction>,
 ) {
-    let delta = ui.input(|input| input.pointer.delta());
-    match state.view_mode() {
+    push_camera_delta(
+        state.view_mode(),
+        rect,
+        ui.input(|input| input.pointer.delta()),
+        response.interact_pointer_pos(),
+        actions,
+    );
+}
+
+fn push_camera_delta(
+    view_mode: SphericalViewMode,
+    rect: egui::Rect,
+    delta: egui::Vec2,
+    current_pos: Option<egui::Pos2>,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    if delta == egui::Vec2::ZERO || !rect.is_positive() {
+        return;
+    }
+    match view_mode {
         SphericalViewMode::Map => actions.push(SphericalCanvasAction::PanMap {
             delta: [
                 f64::from(delta.x / rect.width()),
@@ -2360,7 +2381,7 @@ fn push_camera_drag(
             ],
         }),
         SphericalViewMode::Globe => {
-            if let Some(current) = response.interact_pointer_pos() {
+            if let Some(current) = current_pos {
                 let end = [
                     f64::from(current.x - rect.min.x),
                     f64::from(current.y - rect.min.y),
@@ -2369,11 +2390,50 @@ fn push_camera_drag(
                 actions.push(SphericalCanvasAction::TrackballGlobe {
                     start,
                     end,
-                    canvas_size,
+                    canvas_size: [f64::from(rect.width()), f64::from(rect.height())],
                 });
             }
         }
     }
+}
+
+fn apply_canvas_zoom(
+    view_mode: SphericalViewMode,
+    rect: egui::Rect,
+    factor: f32,
+    center: egui::Pos2,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    if !factor.is_finite() || factor <= 0.0 || factor == 1.0 || !rect.is_positive() {
+        return;
+    }
+    let factor = f64::from(factor);
+    actions.push(match view_mode {
+        SphericalViewMode::Map => SphericalCanvasAction::ZoomMap {
+            factor,
+            anchor: [
+                2.0 * f64::from(center.x - rect.min.x) / f64::from(rect.width()) - 1.0,
+                1.0 - 2.0 * f64::from(center.y - rect.min.y) / f64::from(rect.height()),
+            ],
+        },
+        SphericalViewMode::Globe => SphericalCanvasAction::ZoomGlobe { factor },
+    });
+}
+
+fn apply_multi_touch_camera_gesture(
+    view_mode: SphericalViewMode,
+    rect: egui::Rect,
+    touch: &egui::MultiTouchInfo,
+    actions: &mut Vec<SphericalCanvasAction>,
+) {
+    push_camera_delta(
+        view_mode,
+        rect,
+        touch.translation_delta,
+        Some(touch.center_pos),
+        actions,
+    );
+    apply_canvas_zoom(view_mode, rect, touch.zoom_delta, touch.center_pos, actions);
 }
 
 /// Queues exactly one callback after the app has published all actions from this frame.
@@ -3659,10 +3719,10 @@ fn show_quick_overlay_bar(
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(path) = state.global_export_path.clone() {
+        if let Some(path) = &state.global_export_path {
             let reveal = ui.add(
                 egui::Button::new(
-                    egui::RichText::new(crate::ui::i18n::tr("打开文件夹", "Open Folder"))
+                    egui::RichText::new(crate::app::native_io::export_path_action_label())
                         .size(10.5)
                         .color(theme::rgb(p.ink_secondary)),
                 )
@@ -3671,11 +3731,8 @@ fn show_quick_overlay_bar(
                 .corner_radius(egui::CornerRadius::same(4)),
             );
             if reveal.clicked() {
-                if let Err(err) = crate::app::native_io::reveal_in_file_manager(&path) {
-                    state.global_export_status = Some(format!(
-                        "{}：{err}",
-                        crate::ui::i18n::tr("无法打开文件夹", "Could not open folder")
-                    ));
+                if let Some(note) = crate::app::native_io::reveal_or_copy_export_path(path) {
+                    state.global_export_status = Some(note);
                 }
             }
         }
@@ -11750,7 +11807,81 @@ fn city_plan_hint() -> &'static str {
     )
 }
 
-/// Unit tests covering attribution badge persistence and bilingual spherical UI readouts.
+#[cfg(test)]
+mod touch_tests {
+    use super::*;
+
+    #[test]
+    fn two_finger_multi_touch_emits_pinch_zoom_and_pan_actions_for_map_and_globe() {
+        use egui::{pos2, Event, TouchPhase};
+
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 500.0));
+        let finger = |id, phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(id),
+            phase,
+            pos,
+            force: None,
+        };
+        let frame = |events| {
+            let mut touch = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        touch = crate::ui::canvas_multi_touch(ui, rect);
+                    });
+                },
+            );
+            touch
+        };
+        let start = pos2(350.0, 250.0);
+        assert!(frame(vec![
+            Event::PointerMoved(start),
+            Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            finger(1, TouchPhase::Start, start),
+        ])
+        .is_none());
+        frame(vec![finger(2, TouchPhase::Start, pos2(450.0, 250.0))]);
+        let touch = frame(vec![
+            Event::PointerMoved(pos2(340.0, 270.0)),
+            finger(1, TouchPhase::Move, pos2(340.0, 270.0)),
+            finger(2, TouchPhase::Move, pos2(540.0, 270.0)),
+        ])
+        .expect("pinch on the visible canvas");
+        let mut actions = Vec::new();
+        apply_multi_touch_camera_gesture(SphericalViewMode::Map, rect, &touch, &mut actions);
+        assert!(matches!(actions.as_slice(), [
+            SphericalCanvasAction::PanMap { delta },
+            SphericalCanvasAction::ZoomMap { factor: 2.0, anchor },
+        ] if (delta[0] - 0.05).abs() < 1e-6 && (delta[1] + 0.04).abs() < 1e-6
+            && (anchor[0] - 0.1).abs() < 1e-6 && (anchor[1] + 0.08).abs() < 1e-6));
+        actions.clear();
+        apply_multi_touch_camera_gesture(SphericalViewMode::Globe, rect, &touch, &mut actions);
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                SphericalCanvasAction::TrackballGlobe {
+                    start: [400.0, 250.0],
+                    end: [440.0, 270.0],
+                    ..
+                },
+                SphericalCanvasAction::ZoomGlobe { factor: 2.0 },
+            ]
+        ));
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod attribution_badge_tests {
     use super::*;

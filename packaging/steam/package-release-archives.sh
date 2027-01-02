@@ -126,6 +126,11 @@ stage_common() {
 
 for bin in "${BINS[@]}"; do
   base="$(basename "${bin}")"
+  if [[ "${base}" == *.apk ]]; then
+    # Self-contained Android tablet APK already embeds `assets/licenses/`; publish directly.
+    cp "${bin}" "${STAGE_OUT}/${base}"
+    continue
+  fi
   stem="${base%.exe}"
   bundle_dir="${BUNDLE_WORK}/bundle/${stem}"
   mkdir -p "${bundle_dir}"

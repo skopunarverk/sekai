@@ -7,13 +7,31 @@
 //! - **macOS**: built-in `osascript` native Finder file dialogs and alert sheets.
 //! - **Linux / SteamOS**: `zenity` or `kdialog` when installed, falling back to non-overwriting
 //!   exclusive filenames under `~/Documents/Sekai/<subdir>`.
+//! - **Android**: app-scoped storage, in-app recipe picker and system clipboard.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
 
 use crate::ui::i18n::tr;
 
+#[cfg(target_os = "android")]
+static ANDROID_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers the Android app-specific writable data root (`external_data_path` or
+/// `internal_data_path`) before the UI loop starts so exports and recipes land in
+/// `<app_files>/Sekai/<subdir>` without requiring storage runtime permissions.
+#[cfg(target_os = "android")]
+pub fn register_android_data_dir(dir: PathBuf) {
+    let _ = ANDROID_DATA_DIR.set(dir);
+}
+
 /// Outcome of requesting a native OS open/save file dialog.
+#[cfg_attr(
+    target_os = "android",
+    expect(dead_code, reason = "Android only returns Unavailable")
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NativeDialogOutcome {
     /// User chose a destination or source path.
@@ -41,6 +59,14 @@ pub(crate) fn default_export_dir(subdir: &str) -> PathBuf {
 }
 
 fn user_documents_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(dir) = ANDROID_DATA_DIR.get() {
+            if !dir.as_os_str().is_empty() {
+                return Some(dir.clone());
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(docs) = win32_dialogs::known_documents_dir() {
@@ -201,7 +227,12 @@ pub(crate) fn confirm_overwrite_dialog(title: &str, message: &str) -> bool {
                     o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Overwrite")
                 })
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(target_os = "android")]
+        {
+            let _ = (title, message);
+            false
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
         {
             if let Ok(status) = std::process::Command::new("zenity")
                 .args(["--question", "--title", title, "--text", message])
@@ -453,7 +484,11 @@ pub fn show_fatal_error_dialog(title: &str, message: &str) {
             .arg(script)
             .status();
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        log::error!("{title}: {message}");
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         let shown = std::process::Command::new("zenity")
             .args(["--error", "--title", title, "--text", message])
@@ -478,7 +513,7 @@ fn existing_dir_or_create(preferred: Option<&Path>, fallback_subdir: &str) -> Op
     dir.is_dir().then_some(dir)
 }
 
-fn ensure_sekai_json_extension(path: PathBuf) -> PathBuf {
+pub(super) fn ensure_sekai_json_extension(path: PathBuf) -> PathBuf {
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -504,8 +539,112 @@ fn ensure_extension(path: PathBuf, default_ext: Option<&str>) -> PathBuf {
     path.with_extension(ext)
 }
 
+/// Lists existing `.sekai.json` / `.json` recipe files inside `dir`, ordered newest-modified
+/// first (with filename ascending as a deterministic tie-breaker) for in-app tablet/headless
+/// recipe browsing.
+#[must_use]
+pub(super) fn list_saved_project_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case("json") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| (meta.modified().ok(), path))
+        })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.into_iter().map(|(_, path)| path).collect()
+}
+
+/// Returns the localized button caption for acting on an exported path (`Copy Path` on Android,
+/// `Open Folder` on desktop OSes).
+#[must_use]
+pub(crate) fn export_path_action_label() -> &'static str {
+    if cfg!(target_os = "android") {
+        tr("复制路径", "Copy Path")
+    } else {
+        tr("打开文件夹", "Open Folder")
+    }
+}
+
+/// Reveals `path` in the desktop OS file manager, or copies the exported file path to the
+/// system clipboard on Android tablets where desktop file managers are absent.
+pub(crate) fn reveal_or_copy_export_path(path: &Path) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        let display = path.display().to_string();
+        if let Err(err) = copy_android_path(&display) {
+            log::error!("Android clipboard failed: {err}");
+            return Some(tr("无法复制路径", "Could not copy path").to_owned());
+        }
+        Some(if crate::ui::i18n::is_english() {
+            format!("Copied export path: {display}")
+        } else {
+            format!("已复制导出路径：{display}")
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        reveal_in_file_manager(path)
+            .err()
+            .map(|err| format!("{}：{err}", tr("无法打开文件夹", "Could not open folder")))
+    }
+}
+
+#[cfg(target_os = "android")]
+fn copy_android_path(path: &str) -> jni::errors::Result<()> {
+    use jni::objects::{JObject, JValue};
+
+    let ctx = ndk_context::android_context();
+    // SAFETY: android-activity owns the VM and the activity global reference for the
+    // entire UI loop. Borrow the repr(transparent) JObject only during this action.
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }?;
+    let raw: jni::sys::jobject = ctx.context().cast();
+    let activity = unsafe { &*std::ptr::from_ref(&raw).cast::<JObject<'static>>() };
+    let mut env = vm.attach_current_thread()?;
+    let result = env.with_local_frame(16, |env| {
+        let service = env.new_string("clipboard")?;
+        let clipboard = env
+            .call_method(
+                activity,
+                "getSystemService",
+                "(Ljava/lang/String;)Ljava/lang/Object;",
+                &[JValue::Object(&service)],
+            )?
+            .l()?;
+        let text = env.new_string(path)?;
+        let clip = env
+            .call_static_method(
+                "android/content/ClipData",
+                "newPlainText",
+                "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                &[JValue::Object(&JObject::null()), JValue::Object(&text)],
+            )?
+            .l()?;
+        env.call_method(
+            clipboard,
+            "setPrimaryClip",
+            "(Landroid/content/ClipData;)V",
+            &[JValue::Object(&clip)],
+        )?;
+        Ok(())
+    });
+    // A Java exception must not poison later JNI calls on the event thread.
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result
+}
+
 /// Opens the host OS file manager positioned at `path` (or its parent folder).
-pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+#[cfg(not(target_os = "android"))]
+fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     let target = if path.exists() {
         path
     } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
@@ -545,7 +684,7 @@ pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
         Ok(())
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         let open_dir = if target.is_file() {
             target.parent().unwrap_or(target)
@@ -587,7 +726,12 @@ fn native_open_file(
         let _ = filter_label;
         macos_file_dialog(false, title, initial_dir, "", extensions)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (title, initial_dir, filter_label, extensions);
+        NativeDialogOutcome::Unavailable
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         linux_file_dialog(false, title, initial_dir, "", filter_label, extensions)
     }
@@ -618,7 +762,19 @@ fn native_save_file(
         let _ = (filter_label, default_ext);
         macos_file_dialog(true, title, initial_dir, default_name, extensions)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        let _ = (
+            title,
+            initial_dir,
+            default_name,
+            filter_label,
+            extensions,
+            default_ext,
+        );
+        NativeDialogOutcome::Unavailable
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         let _ = default_ext;
         linux_file_dialog(
@@ -972,7 +1128,7 @@ fn macos_file_dialog(
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
 fn linux_file_dialog(
     save: bool,
     title: &str,
@@ -1217,6 +1373,32 @@ mod tests {
             std::fs::read(&old_bak).expect("earlier bak preserved"),
             b"EARLIER RECOVERY"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_saved_project_paths_filters_recipes_and_ignores_other_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "sekai-native-io-recipe-list-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let alpha = dir.join("alpha.sekai.json");
+        let beta = dir.join("beta.json");
+        let image = dir.join("not-a-recipe.png");
+        let sub = dir.join("nested.sekai.json");
+        std::fs::write(&alpha, b"{}").expect("write alpha");
+        std::fs::write(&beta, b"{}").expect("write beta");
+        std::fs::write(&image, b"PNG").expect("write image");
+        std::fs::create_dir_all(&sub).expect("create nested dir");
+
+        let listed = super::list_saved_project_paths(&dir);
+        assert_eq!(listed.len(), 2);
+        assert!(listed.contains(&alpha));
+        assert!(listed.contains(&beta));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

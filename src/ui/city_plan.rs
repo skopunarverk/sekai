@@ -378,29 +378,34 @@ impl CityPlanViewerState {
                 self.record_city_export(export_city_plan_png(&plan, &opts));
             }
             ui.label(
-                egui::RichText::new(tr(
-                    "左键拖拽平移 · 滚轮缩放 · 悬停查看地物",
-                    "Drag to pan · Scroll to zoom · Hover to inspect",
-                ))
+                egui::RichText::new(if cfg!(target_os = "android") {
+                    tr("拖动平移 · 双指缩放", "Drag to pan · Pinch to zoom")
+                } else {
+                    tr(
+                        "左键拖拽平移 · 滚轮缩放 · 悬停查看地物",
+                        "Drag to pan · Scroll to zoom · Hover to inspect",
+                    )
+                })
                 .size(11.0)
                 .color(theme::rgb(ui_palette.ink_muted)),
             );
         });
         if let Some(msg) = self.export_message.clone() {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(msg)
                         .size(11.0)
                         .color(theme::rgb(ui_palette.status_ok)),
                 );
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(path) = self.export_path.clone() {
-                    if ui.small_button(tr("打开文件夹", "Open Folder")).clicked() {
-                        if let Err(err) = crate::app::native_io::reveal_in_file_manager(&path) {
-                            self.export_message = Some(format!(
-                                "{}：{err}",
-                                tr("无法打开文件夹", "Could not open folder")
-                            ));
+                if let Some(path) = &self.export_path {
+                    if ui
+                        .small_button(crate::app::native_io::export_path_action_label())
+                        .clicked()
+                    {
+                        if let Some(note) = crate::app::native_io::reveal_or_copy_export_path(path)
+                        {
+                            self.export_message = Some(note);
                         }
                     }
                 }
@@ -504,35 +509,31 @@ impl CityPlanViewerState {
         }
         let mut scale = fit_scale * self.zoom;
 
-        // Scroll-wheel zoom anchored on pointer.
-        if response.hover_pos().is_some_and(|p| rect.contains(p)) {
-            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll_y.abs() > 0.1 {
-                let factor = (1.0 + scroll_y * 0.0022).clamp(0.7, 1.45);
-                let new_zoom = (self.zoom * factor).clamp(0.75, MAX_ZOOM);
-                if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
-                    let center = rect.center();
-                    let world_before = Vec2::new(
-                        (pointer.x - center.x) / scale + world_w * 0.5 + self.pan_m.x,
-                        (pointer.y - center.y) / scale + world_h * 0.5 + self.pan_m.y,
-                    );
-                    self.zoom = new_zoom;
-                    scale = fit_scale * self.zoom;
-                    let world_after = Vec2::new(
-                        (pointer.x - center.x) / scale + world_w * 0.5 + self.pan_m.x,
-                        (pointer.y - center.y) / scale + world_h * 0.5 + self.pan_m.y,
-                    );
-                    self.pan_m += world_before - world_after;
-                } else {
-                    self.zoom = new_zoom;
-                    scale = fit_scale * self.zoom;
-                }
-            }
+        let touch = super::canvas_multi_touch(ui, rect);
+        let zoom_request = if let Some(touch) = touch {
+            self.pan_m -= touch.translation_delta / scale;
+            (touch.zoom_delta.is_finite() && touch.zoom_delta > 0.0 && touch.zoom_delta != 1.0)
+                .then_some((touch.zoom_delta, touch.center_pos))
+        } else {
+            response
+                .hover_pos()
+                .filter(|p| rect.contains(*p))
+                .and_then(|pointer| {
+                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                    (scroll_y.abs() > 0.1)
+                        .then(|| ((1.0 + scroll_y * 0.0022).clamp(0.7, 1.45), pointer))
+                })
+        };
+        if let Some((factor, anchor)) = zoom_request {
+            // Keep the same map point under the moving pinch center or wheel pointer.
+            let offset = anchor - rect.center();
+            let before = offset / scale;
+            self.zoom = (self.zoom * factor).clamp(0.75, MAX_ZOOM);
+            scale = fit_scale * self.zoom;
+            self.pan_m += before - offset / scale;
         }
-        if response.dragged() {
-            let delta = response.drag_delta();
-            self.pan_m.x -= delta.x / scale;
-            self.pan_m.y -= delta.y / scale;
+        if touch.is_none() && response.dragged() {
+            self.pan_m -= response.drag_delta() / scale;
         }
         let max_pan_x = world_w * 0.55;
         let max_pan_y = world_h * 0.55;

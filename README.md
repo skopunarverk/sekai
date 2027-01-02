@@ -146,6 +146,21 @@ trunk serve --release
 
 线上 GitHub Pages 部署的多线程 Web Workers + Rayon 产物由 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) 使用 nightly 工具链、`-Z build-std=std,panic_abort` 与 `wasm32` `+atomics` 特性自动构建并发布至 `gh-pages` 分支。
 
+### 安卓平板 APK 构建
+
+面向 64 位安卓平板（Android 10+ / API 29+，`arm64-v8a`），支持横屏全屏、双指缩放和平移。安装 Android SDK（包含支持 16 KB 页对齐的构建工具和平台）、NDK r27+ 与 JDK 17+，在当前终端通过环境变量 `SEKAI_ANDROID_KEYSTORE_PASS` 提供签名口令，再在仓库根目录运行以下命令。
+
+```powershell
+rustup target add aarch64-linux-android
+powershell -ExecutionPolicy Bypass -File packaging/android/build-apk.ps1
+# Linux / macOS:
+# bash packaging/android/build-apk.sh
+```
+
+产物默认输出至 `dist/android/sekai-<version>-android-tablet.apk`，可用 `adb install -r` 加上 APK 路径安装。配方与导出地图保存在应用专属目录 `Android/data/io.github.skopunarverk.sekai/files/Sekai/` 下，外部目录不可用时回退到内部目录。
+
+本机构建默认复用 `target/android-apk/debug.keystore`，首次构建时生成。覆盖升级需要同一证书，请在清理构建目录前妥善备份密钥。也可以设置 `SEKAI_ANDROID_KEYSTORE` 与 `SEKAI_ANDROID_KEY_ALIAS` 指定已有密钥。GitHub Actions 每次使用临时签名，无法覆盖使用其他密钥安装的版本。
+
 ## 工程验证与文档
 
 工程门禁包括 `cargo fmt --all -- --check`、严格 workspace Clippy（`--all-targets --all-features -- -D warnings`）与 `wasm32` 库检查；测试按改动影响面选择执行，高成本语料与参考探针默认保持 ignored/offline 运行。

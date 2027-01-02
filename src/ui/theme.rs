@@ -133,6 +133,13 @@ fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
     style.spacing.combo_width = 148.0;
     style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
+    #[cfg(target_os = "android")]
+    {
+        style.spacing.button_padding = vec2(9.0, 5.0);
+        style.spacing.interact_size = vec2(36.0, 28.0);
+        style.spacing.scroll.bar_width = 8.0;
+        style.interaction.interact_radius = 9.0;
+    }
 
     let mut visuals = if dark_mode {
         Visuals::dark()

@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 
+use super::native_io::{default_export_dir, ensure_sekai_json_extension, list_saved_project_paths};
 #[cfg(not(test))]
 use super::native_io::{pick_open_project_path, pick_save_project_path, NativeDialogOutcome};
 use super::{
@@ -105,6 +106,7 @@ pub(super) struct ProjectUiState {
     disk_stamp: Option<DiskStamp>,
     path_text: String,
     path_dialog: Option<PathDialog>,
+    saved_recipes: Vec<PathBuf>,
     confirmation: Option<PendingConfirmation>,
     after_save: Option<(u64, ProjectAction)>,
     io: Option<PendingProjectIo>,
@@ -797,13 +799,27 @@ impl TemplateApp {
         });
     }
 
+    fn default_recipe_name(&self) -> String {
+        format!("sekai-seed{}.sekai.json", self.authoring.draft().world_seed)
+    }
+
     fn show_project_path_dialog(&mut self, kind: PathDialog) {
-        self.project_ui.path_text = self
-            .project_ui
-            .path
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
+        let projects_dir = default_export_dir("projects");
+        let _ = std::fs::create_dir_all(&projects_dir);
+        self.project_ui.saved_recipes = list_saved_project_paths(&projects_dir);
+        self.project_ui.path_text = match (self.project_ui.path.as_ref(), kind) {
+            (Some(path), _) => path.display().to_string(),
+            (None, PathDialog::SaveAs) => projects_dir
+                .join(self.default_recipe_name())
+                .display()
+                .to_string(),
+            (None, PathDialog::Open) => self
+                .project_ui
+                .saved_recipes
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        };
         self.project_ui.path_dialog = Some(kind);
     }
 
@@ -847,9 +863,7 @@ impl TemplateApp {
                 .and_then(|p| p.file_name())
                 .and_then(|s| s.to_str())
                 .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    format!("sekai-seed{}.sekai.json", self.authoring.draft().world_seed)
-                });
+                .unwrap_or_else(|| self.default_recipe_name());
             match pick_save_project_path(initial_dir, &default_name) {
                 NativeDialogOutcome::Picked(path) => {
                     self.start_project_save(path, None, ctx);
@@ -875,23 +889,40 @@ impl TemplateApp {
         ui: &mut egui::Ui,
         actions: &mut Vec<ProjectAction>,
     ) {
+        let show_hotkeys = !cfg!(target_os = "android");
         ui.menu_button(tr("文件", "File"), |ui| {
-            let new_label = tr("新建  Ctrl+N", "New  Ctrl+N");
+            let new_label = if show_hotkeys {
+                tr("新建  Ctrl+N", "New  Ctrl+N")
+            } else {
+                tr("新建", "New")
+            };
             if ui.button(new_label).clicked() {
                 actions.push(ProjectAction::New);
                 ui.close_menu();
             }
-            let open_label = tr("打开…  Ctrl+O", "Open…  Ctrl+O");
+            let open_label = if show_hotkeys {
+                tr("打开…  Ctrl+O", "Open…  Ctrl+O")
+            } else {
+                tr("打开…", "Open…")
+            };
             if ui.button(open_label).clicked() {
                 ui.close_menu();
                 self.request_open_dialog(actions);
             }
-            let save_label = tr("保存  Ctrl+S", "Save  Ctrl+S");
+            let save_label = if show_hotkeys {
+                tr("保存  Ctrl+S", "Save  Ctrl+S")
+            } else {
+                tr("保存", "Save")
+            };
             if ui.button(save_label).clicked() {
                 actions.push(ProjectAction::Save);
                 ui.close_menu();
             }
-            let save_as_label = tr("另存为…  Ctrl+Shift+S", "Save As…  Ctrl+Shift+S");
+            let save_as_label = if show_hotkeys {
+                tr("另存为…  Ctrl+Shift+S", "Save As…  Ctrl+Shift+S")
+            } else {
+                tr("另存为…", "Save As…")
+            };
             if ui.button(save_as_label).clicked() {
                 ui.close_menu();
                 self.request_save_as_dialog(ui.ctx());
@@ -903,12 +934,20 @@ impl TemplateApp {
             }
         });
         ui.menu_button(tr("编辑", "Edit"), |ui| {
-            let undo_label = tr("撤销  Ctrl+Z", "Undo  Ctrl+Z");
+            let undo_label = if show_hotkeys {
+                tr("撤销  Ctrl+Z", "Undo  Ctrl+Z")
+            } else {
+                tr("撤销", "Undo")
+            };
             if ui.button(undo_label).clicked() {
                 actions.push(ProjectAction::Undo);
                 ui.close_menu();
             }
-            let redo_label = tr("重做  Ctrl+Shift+Z / Ctrl+Y", "Redo  Ctrl+Shift+Z / Ctrl+Y");
+            let redo_label = if show_hotkeys {
+                tr("重做  Ctrl+Shift+Z / Ctrl+Y", "Redo  Ctrl+Shift+Z / Ctrl+Y")
+            } else {
+                tr("重做", "Redo")
+            };
             if ui.button(redo_label).clicked() {
                 actions.push(ProjectAction::Redo);
                 ui.close_menu();
@@ -978,6 +1017,79 @@ impl TemplateApp {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     let p = crate::ui::theme::palette(ui);
+                    let projects_dir = default_export_dir("projects");
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}{}{}",
+                                tr("默认配方目录", "Recipes folder"),
+                                tr("：", ": "),
+                                projects_dir.display()
+                            ))
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_muted)),
+                        );
+                        if ui.small_button(tr("刷新", "Refresh")).clicked() {
+                            self.project_ui.saved_recipes = list_saved_project_paths(&projects_dir);
+                        }
+                    });
+                    if !self.project_ui.saved_recipes.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "已保存配方（点击选择，双击直接打开）",
+                                "Saved recipes (tap to select, double-tap to open)",
+                            ))
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_secondary)),
+                        );
+                        egui::Frame::NONE
+                            .fill(crate::ui::theme::rgb(p.card_tint_bg))
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                crate::ui::theme::rgb(p.border_subtle),
+                            ))
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(418.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("sekai_project_saved_recipes_scroll")
+                                    .max_height(148.0)
+                                    .show(ui, |ui| {
+                                        for recipe in &self.project_ui.saved_recipes {
+                                            let selected =
+                                                std::path::Path::new(&self.project_ui.path_text)
+                                                    == recipe;
+                                            let label = recipe
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy();
+                                            let resp = ui.selectable_label(selected, label);
+                                            if resp.clicked() {
+                                                self.project_ui.path_text =
+                                                    recipe.display().to_string();
+                                            }
+                                            if matches!(kind, PathDialog::Open)
+                                                && resp.double_clicked()
+                                            {
+                                                accepted = Some(recipe.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                    } else if matches!(kind, PathDialog::Open) {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(tr(
+                                "默认目录内暂无已保存的 .sekai.json 配方文件",
+                                "No saved .sekai.json recipes found in the default folder yet",
+                            ))
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_muted)),
+                        );
+                    }
+                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(tr(
                             "完整的绝对文件路径（支持中文与空格）",
@@ -1001,7 +1113,10 @@ impl TemplateApp {
                         .color(crate::ui::theme::rgb(p.ink_muted)),
                     );
                     ui.add_space(6.0);
-                    let path = self.project_ui.entered_path();
+                    let path = self.project_ui.entered_path().map(|p| match kind {
+                        PathDialog::Open => p,
+                        PathDialog::SaveAs => ensure_sekai_json_extension(p),
+                    });
                     ui.horizontal(|ui| {
                         if crate::ui::theme::primary_button(
                             ui,

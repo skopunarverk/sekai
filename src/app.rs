@@ -35,6 +35,8 @@ mod terrain_sculpt_preview;
 
 pub(crate) use terrain_mask_import::{DetectedImageKind, MaskImportInterpretation};
 
+#[cfg(target_os = "android")]
+pub use native_io::register_android_data_dir;
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_io::show_fatal_error_dialog;
 pub use pipeline::{
@@ -4571,6 +4573,31 @@ impl TemplateApp {
     }
 }
 
+#[cfg(target_os = "android")]
+fn sync_android_tablet_zoom(ctx: &egui::Context) {
+    let Some(native_ppp) = ctx.native_pixels_per_point() else {
+        return;
+    };
+    let ppp = ctx.pixels_per_point();
+    if !ppp.is_finite() || ppp <= 0.0 {
+        return;
+    }
+    let screen = ctx.input(|input| input.screen_rect());
+    let phys_w = (screen.width() * ppp).round().max(0.0) as u32;
+    let phys_h = (screen.height() * ppp).round().max(0.0) as u32;
+    if phys_w == 0 || phys_h == 0 {
+        return;
+    }
+    let key = (phys_w, phys_h, native_ppp.to_bits());
+    let id = egui::Id::new("sekai_android_tablet_display_metrics");
+    let unchanged = ctx.data(|data| data.get_temp::<(u32, u32, u32)>(id) == Some(key));
+    if !unchanged {
+        let zoom = crate::ui::tablet_landscape_zoom_factor(phys_w, phys_h, native_ppp);
+        ctx.set_zoom_factor(zoom);
+        ctx.data_mut(|data| data.insert_temp(id, key));
+    }
+}
+
 // Read modifiers on key-down. A quick chord may be released before the same frame ends.
 fn command_keys(input: &egui::InputState) -> impl Iterator<Item = (egui::Key, bool)> + '_ {
     input.events.iter().filter_map(|event| match event {
@@ -4598,6 +4625,8 @@ impl eframe::App for TemplateApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "android")]
+        sync_android_tablet_zoom(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         let mut project_actions = Vec::new();
         let update_time_seconds = ctx.input(|input| input.time);

@@ -17,6 +17,8 @@ pub mod ui;
 /// Renderer-neutral, read-only world presentation contracts.
 pub mod view;
 pub mod world;
+#[cfg(target_os = "android")]
+pub use app::register_android_data_dir;
 #[cfg(not(target_arch = "wasm32"))]
 pub use app::show_fatal_error_dialog;
 pub use app::TemplateApp;

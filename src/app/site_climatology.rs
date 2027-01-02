@@ -492,13 +492,14 @@ impl SiteClimatologyPanel {
             ui.horizontal_wrapped(|ui| {
                 ui.label(message);
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(path) = self.last_export_path.clone() {
-                    if ui.small_button(tr("打开文件夹", "Open Folder")).clicked() {
-                        if let Err(err) = crate::app::native_io::reveal_in_file_manager(&path) {
-                            self.message = Some(format!(
-                                "{}：{err}",
-                                tr("无法打开文件夹", "Could not open folder")
-                            ));
+                if let Some(path) = &self.last_export_path {
+                    if ui
+                        .small_button(crate::app::native_io::export_path_action_label())
+                        .clicked()
+                    {
+                        if let Some(note) = crate::app::native_io::reveal_or_copy_export_path(path)
+                        {
+                            self.message = Some(note);
                         }
                     }
                 }

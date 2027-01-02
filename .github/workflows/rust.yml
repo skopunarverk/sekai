@@ -56,7 +56,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
-      - run: cargo test --all-targets --all-features --no-fail-fast
+      - run: cargo test -p sekai --all-targets --all-features --no-fail-fast
       - run: cargo test --manifest-path crates/civ-atlas-terrain/Cargo.toml --all-targets --no-fail-fast
 
   field_display_gpu:
@@ -74,7 +74,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          output="$(cargo test --lib gpu::spherical::renderer::tests::offscreen_map_and_unlit_globe_scalar_and_category_match_cpu_colors -- --exact 2>&1 | tee /dev/stderr)"
+          output="$(cargo test -p sekai --lib gpu::spherical::renderer::tests::offscreen_map_and_unlit_globe_scalar_and_category_match_cpu_colors -- --exact 2>&1 | tee /dev/stderr)"
           if ! grep -Eq 'test result: ok\. [1-9][0-9]* passed;' <<<"$output"; then
             echo "ERROR: expected at least 1 GPU reference test to run and pass" >&2
             exit 1
@@ -118,6 +118,41 @@ jobs:
         run: wget -qO- https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xzf-
       - name: Build
         run: ./trunk build
+
+  build_android:
+    name: Build Android Tablet APK
+    runs-on: ubuntu-latest
+    env:
+      SEKAI_BUILD_GIT_SHA: ${{ github.sha }}
+      SEKAI_BUILD_GIT_DIRTY: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: aarch64-linux-android
+          cache-targets: false
+      - name: Ensure stable SDK tools for the manifest and 16 KB alignment
+        run: sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;27.3.13750724"
+      - name: Build signed arm64-v8a tablet APK
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          # CI keys are disposable. Never publish or cache the local tablet signing key.
+          SEKAI_ANDROID_KEYSTORE_PASS="$(openssl rand -hex 32)"
+          export SEKAI_ANDROID_KEYSTORE_PASS
+          bash packaging/android/build-apk.sh --abis arm64-v8a --out "${BINARY_NAME}-android-tablet-arm64-v8a.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BINARY_NAME }}-android-tablet-arm64-v8a.apk
+          path: ${{ env.BINARY_NAME }}-android-tablet-arm64-v8a.apk
+          if-no-files-found: error
 
   build:
     runs-on: ${{ matrix.os }}
@@ -165,7 +200,7 @@ jobs:
           SEKAI_BUILD_GIT_DIRTY: "0"
         run: |
           $env:CROSS_NO_WARNINGS=0
-          cross build --verbose --release --locked --target=${{ matrix.TARGET }}
+          cross build -p sekai --bin sekai --verbose --release --locked --target=${{ matrix.TARGET }}
         shell: pwsh
 
       - name: Build for macOS and Linux
@@ -174,7 +209,7 @@ jobs:
           SEKAI_BUILD_GIT_SHA: ${{ github.sha }}
           SEKAI_BUILD_GIT_DIRTY: "0"
         run: |
-          CROSS_NO_WARNINGS=0 cross build --verbose --release --locked --target=${{ matrix.TARGET }}
+          CROSS_NO_WARNINGS=0 cross build -p sekai --bin sekai --verbose --release --locked --target=${{ matrix.TARGET }}
 
       - name: Rename
         run: cp target/${{ matrix.TARGET }}/release/${{ env.BINARY_NAME }}${{ matrix.EXTENSION }} ${{ env.BINARY_NAME }}-${{ matrix.TARGET }}${{ matrix.EXTENSION }}
@@ -186,7 +221,7 @@ jobs:
 
   nightly-release:
     name: Nightly Release
-    needs: [build]
+    needs: [build, build_android]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -216,13 +251,13 @@ jobs:
             --target "${GITHUB_SHA}" \
             --title "Nightly Build" \
             --notes "Automated nightly build from the latest commit on main branch.
-          Each platform archive bundles the binary, \`SOURCE-OFFER.txt\`, and the complete \`licenses/\` tree.
+          Desktop archives include the executable, source offer and licenses. The standalone Android APK uses a fresh CI key for each build. Keep the local tablet build installed for in-place upgrades with its original key.
 
           **Commit:** ${GITHUB_SHA}"
 
   release:
     name: Formal Release
-    needs: [check, check_wasm, test, field_display_gpu, fmt, clippy, trunk, build]
+    needs: [check, check_wasm, test, field_display_gpu, fmt, clippy, trunk, build, build_android]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

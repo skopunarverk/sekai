@@ -1,7 +1,14 @@
+[workspace]
+members = [".", "crates/civ-atlas-terrain", "crates/sekai-android"]
+default-members = [".", "crates/civ-atlas-terrain"]
+
+[workspace.package]
+version = "0.3.1"
+
 [package]
 name = "sekai"
 default-run = "sekai"
-version = "0.3.1"
+version.workspace = true
 authors = ["Sekai Contributors <dyzdyz010@gmail.com>"]
 description = "Free, open-source spherical fantasy world & atlas generator built with Rust, egui, and wgpu."
 homepage = "https://skopunarverk.github.io/sekai/"
@@ -38,8 +45,6 @@ eframe = { version = "0.31", default-features = false, features = [
     "default_fonts", # Embed the default egui fonts.
     "wgpu",          # Use the wgpu rendering backend, alternative: glow.
     "persistence",   # Enable restoring app state when restarting the app.
-    "wayland",       # To support Linux Wayland
-    "x11",           # To support Linux X11
 ] }
 log = "0.4"
 
@@ -67,6 +72,16 @@ rayon = "1.10"
 # native:
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 env_logger = "0.11"
+
+# egui-winit only provides an in-process clipboard on Android. Use the same JNI
+# bridge and activity context as android-activity to copy paths across apps.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+# desktop Linux / BSD display servers (excluded on Android):
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wayland", "x11"] }
 
 # web:
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -103,6 +118,9 @@ opt-level = 2
 opt-level = 3
 
 [profile.release.package.civ-atlas-terrain]
+opt-level = 3
+
+[profile.release.package.sekai-android]
 opt-level = 3
 
 # Optimize all dependencies even in debug builds:
