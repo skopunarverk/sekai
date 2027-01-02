@@ -123,6 +123,7 @@ jobs:
     name: Build Android Tablet APK
     runs-on: ubuntu-latest
     env:
+      SEKAI_NDK_VERSION: "27.3.13750724"
       SEKAI_BUILD_GIT_SHA: ${{ github.sha }}
       SEKAI_BUILD_GIT_DIRTY: "0"
     steps:
@@ -139,11 +140,28 @@ jobs:
           key: aarch64-linux-android
           cache-targets: false
       - name: Ensure stable SDK tools for the manifest and 16 KB alignment
-        run: sdkmanager "platforms;android-35" "build-tools;36.0.0" "ndk;27.3.13750724"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          tools="$SDK_ROOT/cmdline-tools"
+          SDKMANAGER="$tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" && -d "$tools" ]]; then
+            SDKMANAGER="$(find "$tools" -mindepth 3 -maxdepth 3 -type f -executable \
+              -path '*/bin/sdkmanager' | sort -V | tail -n 1)"
+          fi
+          if [[ ! -f "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::No executable sdkmanager under $tools" >&2
+            exit 1
+          fi
+          # yes may exit on SIGPIPE once sdkmanager has read the last answer.
+          (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null)
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" \
+            "build-tools;36.0.0" "ndk;$SEKAI_NDK_VERSION"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
       - name: Build signed arm64-v8a tablet APK
         run: |
           set -euo pipefail
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.3.13750724"
+          export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$SEKAI_NDK_VERSION"
           # CI keys are disposable. Never publish or cache the local tablet signing key.
           SEKAI_ANDROID_KEYSTORE_PASS="$(openssl rand -hex 32)"
           export SEKAI_ANDROID_KEYSTORE_PASS

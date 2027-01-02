@@ -519,9 +519,16 @@ impl CityPlanViewerState {
                 .hover_pos()
                 .filter(|p| rect.contains(*p))
                 .and_then(|pointer| {
-                    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
-                    (scroll_y.abs() > 0.1)
-                        .then(|| ((1.0 + scroll_y * 0.0022).clamp(0.7, 1.45), pointer))
+                    ui.input(|input| {
+                        super::pointer_zoom(input, |y| {
+                            if y.abs() > 0.1 {
+                                (1.0 + y * 0.0022).clamp(0.7, 1.45)
+                            } else {
+                                1.0
+                            }
+                        })
+                    })
+                    .map(|factor| (factor, pointer))
                 })
         };
         if let Some((factor, anchor)) = zoom_request {

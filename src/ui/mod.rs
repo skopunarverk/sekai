@@ -18,6 +18,22 @@ fn canvas_multi_touch(ui: &egui::Ui, rect: egui::Rect) -> Option<egui::MultiTouc
     })
 }
 
+/// egui also exposes the active touch gesture through zoom_delta. Only the canvas
+/// that owns that gesture may use it, even if the pointer has crossed into another one.
+fn pointer_zoom(input: &egui::InputState, wheel: impl FnOnce(f32) -> f32) -> Option<f32> {
+    if input.multi_touch().is_some() {
+        return None;
+    }
+    let mut factor = input.zoom_delta();
+    if factor == 1.0 {
+        if input.smooth_scroll_delta.y == 0.0 {
+            return None;
+        }
+        factor = wheel(input.smooth_scroll_delta.y);
+    }
+    (factor.is_finite() && factor > 0.0 && factor != 1.0).then_some(factor)
+}
+
 /// Minimum logical landscape viewport (`[width, height]` in egui points) supported by the
 /// five-zone studio layout across desktop and tablet builds.
 pub const MIN_STUDIO_VIEWPORT_SIZE: [f32; 2] = [1280.0, 720.0];
@@ -94,5 +110,36 @@ mod tests {
         assert_eq!(tablet_landscape_zoom_factor(0, 1600, 2.0), 1.0);
         assert_eq!(tablet_landscape_zoom_factor(2560, 1600, 0.0), 1.0);
         assert_eq!(tablet_landscape_zoom_factor(2560, 1600, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn pointer_zoom_prefers_pinch_or_ctrl_wheel_to_plain_scrolling() {
+        use egui::{Event, Modifiers, MouseWheelUnit};
+
+        let wheel = |modifiers| Event::MouseWheel {
+            unit: MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 2.0),
+            modifiers,
+        };
+        let zoom = |events| {
+            let ctx = egui::Context::default();
+            let mut factor = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    factor = ctx.input(|input| super::pointer_zoom(input, |delta| delta));
+                },
+            );
+            factor
+        };
+        assert_eq!(zoom(vec![wheel(Modifiers::NONE)]), Some(2.0));
+        assert_eq!(
+            zoom(vec![wheel(Modifiers::NONE), Event::Zoom(1.5)]),
+            Some(1.5)
+        );
+        assert!(zoom(vec![wheel(Modifiers::CTRL)]).is_some_and(|factor| factor > 1.0));
     }
 }

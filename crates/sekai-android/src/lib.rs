@@ -54,6 +54,12 @@ pub fn android_main(app: AndroidApp) {
                 egui_wgpu::SurfaceErrorAction::SkipFrame
             }),
             wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew {
+                // The spherical vertex shader needs read-only storage buffers. GLES does
+                // not guarantee them, so the manifest requires Vulkan 1.1 explicitly.
+                instance_descriptor: wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::VULKAN,
+                    ..Default::default()
+                },
                 device_descriptor: Arc::new(sekai::gpu::wgpu_device_descriptor),
                 ..Default::default()
             }),

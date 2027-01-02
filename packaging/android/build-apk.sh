@@ -191,7 +191,7 @@ else
     KEYSTORE="$WORK_DIR/debug.keystore"
     KEY_ALIAS=androiddebugkey
     if [[ ! -f "$KEYSTORE" ]]; then
-        keytool -genkeypair -v \
+        "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -genkeypair -v \
             -keystore "$KEYSTORE" \
             -storepass:env SEKAI_ANDROID_KEYSTORE_PASS \
             -alias "$KEY_ALIAS" \

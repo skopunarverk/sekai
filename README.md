@@ -148,7 +148,7 @@ trunk serve --release
 
 ### 安卓平板 APK 构建
 
-面向 64 位安卓平板（Android 10+ / API 29+，`arm64-v8a`），支持横屏全屏、双指缩放和平移。安装 Android SDK（包含支持 16 KB 页对齐的构建工具和平台）、NDK r27+ 与 JDK 17+，在当前终端通过环境变量 `SEKAI_ANDROID_KEYSTORE_PASS` 提供签名口令，再在仓库根目录运行以下命令。
+面向 64 位安卓平板（Android 10+ / API 29+，`arm64-v8a`），需要 Vulkan 1.1 或更高版本，支持横屏全屏、双指缩放和平移。安装 Android SDK（包含支持 16 KB 页对齐的构建工具和平台）、NDK r27+ 与 JDK 17+，在当前终端通过环境变量 `SEKAI_ANDROID_KEYSTORE_PASS` 提供签名口令，再在仓库根目录运行以下命令。
 
 ```powershell
 rustup target add aarch64-linux-android

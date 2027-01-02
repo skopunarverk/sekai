@@ -1,9 +1,10 @@
 pub mod spherical;
 
-/// Clamps desired `wgpu::Limits` to the hardware bounds advertised by `allowed` so mobile and
-/// embedded Vulkan drivers (for example Android tablets reporting a 16 KiB uniform-buffer range
-/// or narrower compute workgroup limits) never reject device creation while desktop and WebGPU
-/// adapters keep their full limits.
+/// Vertex-stage storage bindings in the spherical fill bind group layout.
+pub const REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 4;
+
+/// Fit optional limits to the adapter. Leave mandatory bindings in the request so an
+/// unsupported device fails at startup, before any render pipeline is created.
 #[must_use]
 fn clamp_limits_to_adapter(
     desired: eframe::wgpu::Limits,
@@ -40,7 +41,8 @@ fn clamp_limits_to_adapter(
             .min(allowed.max_samplers_per_shader_stage),
         max_storage_buffers_per_shader_stage: desired
             .max_storage_buffers_per_shader_stage
-            .min(allowed.max_storage_buffers_per_shader_stage),
+            .min(allowed.max_storage_buffers_per_shader_stage)
+            .max(REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE),
         max_storage_textures_per_shader_stage: desired
             .max_storage_textures_per_shader_stage
             .min(allowed.max_storage_textures_per_shader_stage),
@@ -113,52 +115,79 @@ fn clamp_limits_to_adapter(
     }
 }
 
-/// Builds the shared `wgpu::DeviceDescriptor` used across desktop, web, and Android frontends.
-///
-/// Requests up to `8192` 2D texture dimensions and the adapter's maximum buffer size while
-/// clamping all limits to the adapter's advertised bounds so mobile Vulkan GPUs (e.g. 16 KiB
-/// uniform buffers) succeed cleanly.
-#[must_use]
-pub fn wgpu_device_descriptor(
-    adapter: &eframe::wgpu::Adapter,
-) -> eframe::wgpu::DeviceDescriptor<'static> {
-    let base_limits = if adapter.get_info().backend == eframe::wgpu::Backend::Gl {
-        eframe::wgpu::Limits::downlevel_webgl2_defaults()
+fn renderer_limits(
+    backend: eframe::wgpu::Backend,
+    adapter_limits: &eframe::wgpu::Limits,
+) -> eframe::wgpu::Limits {
+    let base_limits = if backend == eframe::wgpu::Backend::Gl {
+        eframe::wgpu::Limits::downlevel_defaults()
     } else {
         eframe::wgpu::Limits::default()
     };
-    let adapter_limits = adapter.limits();
     let desired = eframe::wgpu::Limits {
         max_texture_dimension_2d: 8192,
         max_buffer_size: adapter_limits.max_buffer_size,
         max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
         ..base_limits
     };
+    clamp_limits_to_adapter(desired, adapter_limits)
+}
+
+/// Returns the shared device request for `adapter`. Device creation rejects adapters
+/// with fewer than [`REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE`] storage bindings.
+#[must_use]
+pub fn wgpu_device_descriptor(
+    adapter: &eframe::wgpu::Adapter,
+) -> eframe::wgpu::DeviceDescriptor<'static> {
     eframe::wgpu::DeviceDescriptor {
         label: Some("egui wgpu device"),
         required_features: eframe::wgpu::Features::default(),
-        required_limits: clamp_limits_to_adapter(desired, &adapter_limits),
+        required_limits: renderer_limits(adapter.get_info().backend, &adapter.limits()),
         memory_hints: eframe::wgpu::MemoryHints::default(),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_limits_to_adapter;
+    use eframe::wgpu::{Backend, Limits};
+
+    use super::{renderer_limits, REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE};
+
+    #[test]
+    fn gl_preserves_vertex_storage_on_capable_adapters() {
+        let allowed = Limits::downlevel_defaults();
+        let requested = renderer_limits(Backend::Gl, &allowed);
+        assert!(requested.check_limits(&allowed));
+        assert!(
+            requested.max_storage_buffers_per_shader_stage
+                >= REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE
+        );
+    }
+
+    #[test]
+    fn gl_rejects_adapters_without_enough_storage_before_first_frame() {
+        let allowed = Limits::downlevel_webgl2_defaults();
+        let requested = renderer_limits(Backend::Gl, &allowed);
+        assert_eq!(
+            requested.max_storage_buffers_per_shader_stage,
+            REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE
+        );
+        assert!(!requested.check_limits(&allowed));
+    }
 
     #[test]
     fn clamp_limits_to_adapter_satisfies_mobile_downlevel_vulkan_limits() {
-        let mobile_allowed = eframe::wgpu::Limits {
+        let mobile_allowed = Limits {
             max_texture_dimension_2d: 4096,
             min_uniform_buffer_offset_alignment: 512,
-            ..eframe::wgpu::Limits::downlevel_defaults()
+            ..Limits::downlevel_defaults()
         };
-        let desired = eframe::wgpu::Limits {
-            max_texture_dimension_2d: 8192,
-            ..eframe::wgpu::Limits::default()
-        };
-        let clamped = clamp_limits_to_adapter(desired, &mobile_allowed);
+        let clamped = renderer_limits(Backend::Vulkan, &mobile_allowed);
         assert!(clamped.check_limits(&mobile_allowed));
+        assert!(
+            clamped.max_storage_buffers_per_shader_stage
+                >= REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE
+        );
         assert_eq!(clamped.max_uniform_buffer_binding_size, 16 << 10);
         assert_eq!(clamped.max_texture_dimension_2d, 4096);
         assert_eq!(clamped.min_uniform_buffer_offset_alignment, 512);

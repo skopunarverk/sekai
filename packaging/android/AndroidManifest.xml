@@ -6,13 +6,14 @@
         android:minSdkVersion="29"
         android:targetSdkVersion="35" />
 
-    <!-- Prefer Vulkan 1.1+ on modern Android tablets while allowing GLES 3.0 fallback. -->
+    <!-- Vulkan 1.1, encoded as (major << 22) | (minor << 12). -->
     <uses-feature
         android:name="android.hardware.vulkan.level"
         android:version="0"
-        android:required="false" />
+        android:required="true" />
     <uses-feature
-        android:glEsVersion="0x00030000"
+        android:name="android.hardware.vulkan.version"
+        android:version="0x00401000"
         android:required="true" />
     <uses-feature
         android:name="android.hardware.touchscreen"

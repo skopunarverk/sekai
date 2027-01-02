@@ -98,7 +98,16 @@ fn main() -> eframe::Result {
     let run_result = eframe::run_native(
         "Sekai - World Generator",
         native_options,
-        Box::new(|cc| Ok(Box::new(sekai::TemplateApp::new(cc)))),
+        Box::new(|cc| {
+            // GL can report fragment storage capacity even when the vertex stage has none.
+            if let Some(state) = &cc.wgpu_render_state {
+                let flags = state.adapter.get_downlevel_capabilities().flags;
+                if !flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE) {
+                    return Err("The graphics adapter lacks vertex-stage storage buffers.".into());
+                }
+            }
+            Ok(Box::new(sekai::TemplateApp::new(cc)))
+        }),
     );
     if let Err(err) = &run_result {
         let message = format!(
@@ -106,7 +115,7 @@ fn main() -> eframe::Result {
              Sekai 无法启动图形渲染器。\n\n\
              Details / 错误详情:\n{err}\n\n\
              Troubleshooting / 排查建议:\n\
-             1. Update your GPU driver (DirectX 12, Vulkan, or OpenGL 3.3+).\n\
+             1. Update your GPU driver (DirectX 12, Vulkan, or OpenGL 4.3+).\n\
              2. Try launching with environment variable WGPU_BACKEND=dx12, vulkan, or gl.\n\
              3. Report issues at https://github.com/skopunarverk/sekai/issues"
         );

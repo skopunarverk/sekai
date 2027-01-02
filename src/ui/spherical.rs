@@ -2305,12 +2305,11 @@ pub(crate) fn interact_spherical_canvas_with_sculpt(
         }
     }
     if multi_touch.is_none() && response.hovered() {
-        let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-        if scroll != 0.0 {
+        if let Some(factor) = ui.input(|input| super::pointer_zoom(input, |y| (y * 0.002).exp())) {
             apply_canvas_zoom(
                 state.view_mode(),
                 rect,
-                (scroll * 0.002).exp(),
+                factor,
                 response.hover_pos().unwrap_or_else(|| rect.center()),
                 &mut actions,
             );
@@ -11835,6 +11834,11 @@ mod touch_tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         touch = crate::ui::canvas_multi_touch(ui, rect);
+                        if touch.is_some() {
+                            assert!(ui
+                                .input(|input| crate::ui::pointer_zoom(input, |_| 2.0))
+                                .is_none());
+                        }
                     });
                 },
             );

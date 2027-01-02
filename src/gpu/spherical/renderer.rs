@@ -68,14 +68,7 @@ pub(crate) fn shared_test_gpu_device() -> Option<(wgpu::Adapter, wgpu::Device, w
                     }
                 };
                 let (device, queue) = adapter
-                    .request_device(
-                        &wgpu::DeviceDescriptor {
-                            label: Some("Shared Unit Test GPU Device"),
-                            required_limits: wgpu::Limits::downlevel_defaults(),
-                            ..Default::default()
-                        },
-                        None,
-                    )
+                    .request_device(&crate::gpu::wgpu_device_descriptor(&adapter), None)
                     .await
                     .ok()?;
                 Some(SharedGpu {
@@ -3534,24 +3527,41 @@ fn create_buffer(
 }
 
 fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entries = [
+        storage_layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        storage_layout_entry(1, wgpu::ShaderStages::VERTEX),
+        storage_layout_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        storage_layout_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
+    ];
+    debug_assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| {
+                entry.visibility.contains(wgpu::ShaderStages::VERTEX)
+                    && matches!(
+                        entry.ty,
+                        wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            ..
+                        }
+                    )
+            })
+            .count(),
+        crate::gpu::REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE as usize
+    );
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("Spherical Fill Bind Group Layout"),
-        entries: &[
-            storage_layout_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            storage_layout_entry(1, wgpu::ShaderStages::VERTEX),
-            storage_layout_entry(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            storage_layout_entry(4, wgpu::ShaderStages::VERTEX_FRAGMENT),
-        ],
+        entries: &entries,
     })
 }
 
