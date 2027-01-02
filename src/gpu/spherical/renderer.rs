@@ -5486,9 +5486,11 @@ mod tests {
             ("NVIDIA GeForce RTX 4080 SUPER", wgpu::Backend::Vulkan)
                 | ("NVIDIA GeForce RTX 4080 SUPER/PCIe/SSE2", wgpu::Backend::Gl)
         );
+        // Includes the sequential ramp from 4d955da behind the diagnostic cell.
+        // Reverting only that ramp on 09747a2 reproduces both original cc94b43 images.
         for ((mode, pixels), expected_hash) in rendered.into_iter().zip([
-            "dff1205540d94745dbb36fd43f64f882afdfec43385f1c4dd6d53fe10791662c",
-            "55136898b70af3a770a973686f0a7bc500cd57bc1f10c97af4916f43d07e6574",
+            "407987065872bf89f49d791ddcd24ccdc2780f3472ba90f1dc8b4c3f03106a80",
+            "f5d2325f1cfa51850ded0b7ae2193d623667a6b0ca0b844a131ff3850ebf0e44",
         ]) {
             let hash = blake3::hash(&pixels).to_hex().to_string();
             eprintln!(

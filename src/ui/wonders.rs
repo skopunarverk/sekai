@@ -234,17 +234,40 @@ impl WonderWindow {
             self.reset_editor();
             return output;
         }
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && !self.editor.dismiss_subview()
+        {
+            self.open = false;
+            self.reset_editor();
+            return WonderWindowOutput::default();
+        }
         let mut open = self.open;
-        let height = (ctx.screen_rect().height() * 0.80).max(520.0);
+        let screen = ctx.screen_rect();
+        let raw_avail = ctx.available_rect();
+        let avail = if raw_avail.width() >= 320.0 && raw_avail.height() >= 240.0 {
+            raw_avail
+        } else {
+            screen.shrink(12.0)
+        };
+        let default_pos = egui::pos2(
+            (avail.left() + 16.0)
+                .max(300.0)
+                .min((avail.right() - 400.0).max(avail.left())),
+            (avail.top() + 48.0).max(64.0),
+        );
+        let height = (screen.height() * 0.72).clamp(400.0, 680.0);
         egui::Window::new(tr("奇观志", "Wonders"))
             .id(egui::Id::new("atlas_wonders"))
             .open(&mut open)
             .collapsible(false)
-            .default_pos(egui::pos2(24.0, 76.0))
+            .default_pos(default_pos)
             .default_width(388.0)
             .default_height(height)
             .min_width(320.0)
-            .resizable([true, false])
+            .min_height(280.0)
+            .resizable(true)
+            .constrain_to(screen.shrink(8.0))
             .show(ctx, |ui| {
                 let Some(src) = source else {
                     self.book = None;
@@ -257,7 +280,6 @@ impl WonderWindow {
                 self.refresh(&src);
                 if let Some(book) = &mut self.book {
                     egui::ScrollArea::vertical()
-                        .max_height(height)
                         .id_salt("wonder_contents")
                         .show(ui, |ui| {
                             self.editor
@@ -734,5 +756,100 @@ impl Book {
             "Equivalent km include borders and transfers. Trade and saves remain unchanged.",
         ));
         jump
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_dismisses_subviews_before_closing_wonder_window_and_consumes_key() {
+        let rules = WorldRuleSettings::default();
+        let mut window = WonderWindow {
+            open: true,
+            ..Default::default()
+        };
+        window.editor.set_packs_open_for_test(true);
+        window.editor.open_draft_for_test(&rules);
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let escape_input = || egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1. Draft dismissed first; window stays open and Escape is consumed.
+        let mut leaked = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let _ = window.show(ctx, None);
+            leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!leaked);
+        assert!(window.open);
+        assert!(window.editor.has_active_subview());
+
+        // 2. Packs drawer dismissed second; window stays open and Escape is consumed.
+        let mut leaked = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let _ = window.show(ctx, None);
+            leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!leaked);
+        assert!(window.open);
+        assert!(!window.editor.has_active_subview());
+
+        // 3. Final Escape closes the window and consumes Escape.
+        let mut leaked = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let _ = window.show(ctx, None);
+            leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!leaked);
+        assert!(!window.open);
+    }
+
+    #[test]
+    fn wonder_window_avoids_left_sidebar_and_stays_constrained_on_720p() {
+        let mut window = WonderWindow {
+            open: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("test_left_sidebar")
+                        .exact_width(284.0)
+                        .show(ctx, |_| {});
+                    let _ = window.show(ctx, None);
+                },
+            );
+        }
+        let area_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("atlas_wonders")))
+            .expect("wonder window area rect");
+        let bounds = screen.shrink(8.0);
+        assert!(
+            area_rect.left() >= 284.0,
+            "WonderWindow overlapped left sidebar: {area_rect:?}"
+        );
+        assert!(
+            bounds.contains_rect(area_rect),
+            "WonderWindow exceeded 720p constrained bounds: {area_rect:?} vs {bounds:?}"
+        );
     }
 }

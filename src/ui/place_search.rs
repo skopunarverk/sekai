@@ -125,7 +125,7 @@ impl PlaceSearchState {
         if !self.open {
             return None;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.open = false;
             return None;
         }
@@ -144,6 +144,7 @@ impl PlaceSearchState {
             .default_size(egui::vec2(420.0, 470.0))
             .min_size(egui::vec2(340.0, 280.0))
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            .constrain_to(ctx.screen_rect().shrink(8.0))
             .show(ctx, |ui| {
                 if !has_atlas {
                     theme::tinted_card(ui, |ui| {
@@ -155,24 +156,29 @@ impl PlaceSearchState {
                     return;
                 }
 
-                // 1. Search query bar + clear button.
-                ui.horizontal(|ui| {
-                    let edit = egui::TextEdit::singleline(&mut self.query)
-                        .hint_text(tr(
-                            "输入中文/拉丁地名、政权、河流、山脉或 #编号…",
-                            "Search cities, states, cultures, rivers, ranges, or #id...",
-                        ))
-                        .desired_width((ui.available_width() - 48.0).max(160.0));
-                    let resp = ui.add(edit);
-                    if self.focus_input_next_frame {
-                        resp.request_focus();
-                        self.focus_input_next_frame = false;
-                    }
-                    if !self.query.is_empty() && ui.button(tr("清空", "Clear")).clicked() {
-                        self.query.clear();
-                        resp.request_focus();
-                    }
-                });
+                // Lay out the localized button first. Guessing its width makes the
+                // resizable window grow every frame while a query is present.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if !self.query.is_empty() && ui.button(tr("清空", "Clear")).clicked() {
+                            self.query.clear();
+                            self.focus_input_next_frame = true;
+                        }
+                        let edit = egui::TextEdit::singleline(&mut self.query)
+                            .hint_text(tr(
+                                "输入中文/拉丁地名、政权、河流、山脉或 #编号…",
+                                "Search cities, states, cultures, rivers, ranges, or #id...",
+                            ))
+                            .desired_width(f32::INFINITY);
+                        let resp = ui.add(edit);
+                        if self.focus_input_next_frame {
+                            resp.request_focus();
+                            self.focus_input_next_frame = false;
+                        }
+                    },
+                );
 
                 ui.add_space(4.0);
                 // 2. Category filter pills.
@@ -894,5 +900,49 @@ mod tests {
         let pol = filter_place_entries(&entries, "", PlaceCategoryFilter::Polities, 10);
         assert_eq!(pol.len(), 1);
         assert_eq!(pol[0].name_zh, "普波");
+    }
+
+    #[test]
+    fn escape_closes_open_search_window_and_consumes_key_event() {
+        let mut state = PlaceSearchState::default();
+        state.open();
+        assert!(state.is_open());
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(state.show_window(ctx, None).is_none());
+            },
+        );
+        assert!(state.is_open());
+
+        let mut escape_still_pressed = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(state.show_window(ctx, None).is_none());
+                escape_still_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            },
+        );
+        assert!(!state.is_open(), "Escape must close PlaceSearchState");
+        assert!(
+            !escape_still_pressed,
+            "closing PlaceSearchState must consume Key::Escape"
+        );
     }
 }

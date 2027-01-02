@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档声明（2026-01 Phase-0 平面原型）**：本文档为 2026-01 早期平面原型（`MapSystem` / 平面网格）架构归档，**不反映**现行球面 `world` / `generators` / `engine` / `view` / `gpu` / `ui` / `app` 分层架构。现行架构边界与设计事实源请参阅 [`AGENTS.md`](../AGENTS.md) 与 [`docs/superpowers/specs/`](superpowers/specs/)（界面与人机交互统一规范见 [`2026-12-18-sekai-ui-and-hci-conventions-design.md`](superpowers/specs/2026-12-18-sekai-ui-and-hci-conventions-design.md)）。
+
 # Sekai 架构设计文档
 
 ## 一、系统架构总览

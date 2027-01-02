@@ -1,3 +1,6 @@
+> [!NOTE]
+> **历史归档声明（2026-01 Phase-0 平面原型）**：本文档为 2026-01 早期平面 Voronoi 原型阶段的需求归档，**不反映**现行球面 `world` / `generators` / `engine` / `view` / `gpu` / `ui` / `app` 架构与产品契约。现行唯一协作指令与权威设计规格请参阅 [`AGENTS.md`](../AGENTS.md) 与 [`docs/superpowers/specs/`](superpowers/specs/)（界面与人机交互统一规范见 [`2026-12-18-sekai-ui-and-hci-conventions-design.md`](superpowers/specs/2026-12-18-sekai-ui-and-hci-conventions-design.md)）。
+
 # Sekai - 拟真地图生成器 需求文档
 
 > **项目代号**: sekai (日语: 世界)

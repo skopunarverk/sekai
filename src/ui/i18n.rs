@@ -5,6 +5,7 @@
 //! on host OS locale; `TemplateApp::new` applies [`detect_system_language`] only when no
 //! persisted user preference exists yet.
 
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Supported application interface languages.
@@ -57,17 +58,37 @@ impl UiLanguage {
     }
 }
 
+#[cfg(not(test))]
 static ACTIVE_LANGUAGE: AtomicU8 = AtomicU8::new(UiLanguage::ZhCn.to_u8());
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_LANGUAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(UiLanguage::ZhCn.to_u8()) };
+}
 
 /// Returns the currently active UI language.
 #[must_use]
 pub fn current_language() -> UiLanguage {
-    UiLanguage::from_u8(ACTIVE_LANGUAGE.load(Ordering::Relaxed))
+    #[cfg(not(test))]
+    {
+        UiLanguage::from_u8(ACTIVE_LANGUAGE.load(Ordering::Relaxed))
+    }
+    #[cfg(test)]
+    {
+        UiLanguage::from_u8(ACTIVE_LANGUAGE.with(std::cell::Cell::get))
+    }
 }
 
 /// Sets the active UI language for subsequent frame rendering and localization queries.
 pub fn set_language(lang: UiLanguage) {
-    ACTIVE_LANGUAGE.store(lang.to_u8(), Ordering::Relaxed);
+    #[cfg(not(test))]
+    {
+        ACTIVE_LANGUAGE.store(lang.to_u8(), Ordering::Relaxed);
+    }
+    #[cfg(test)]
+    {
+        ACTIVE_LANGUAGE.with(|cell| cell.set(lang.to_u8()));
+    }
 }
 
 /// Returns `true` when the active UI language is English.

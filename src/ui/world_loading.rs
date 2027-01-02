@@ -77,6 +77,8 @@ const CLOCK_FONT_SIZE: f32 = 12.5;
 const CLOCK_PILL_PAD_Y: f32 = 4.0;
 const PROCESS_TOP_GAP_POINTS: f32 = 9.0;
 const PROCESS_FONT_SIZE: f32 = 11.5;
+const CANCEL_TOP_GAP_POINTS: f32 = 12.0;
+const CANCEL_BUTTON_HEIGHT_POINTS: f32 = 26.0;
 
 const MAP_SURFACE_ALPHA_LIGHT: f32 = 0.92;
 const MAP_SURFACE_ALPHA_DARK: f32 = 0.86;
@@ -103,7 +105,9 @@ const AMBIENT_GLOW_LAYER_COUNT: usize = 18;
 const AMBIENT_TOTAL_ALPHA_LIGHT: f32 = 0.09;
 const AMBIENT_TOTAL_ALPHA_DARK: f32 = 0.13;
 
-const EYEBROW: &str = "WORLD FORMATION ENGINE";
+fn eyebrow() -> &'static str {
+    crate::ui::i18n::tr("世界生成引擎", "WORLD FORMATION ENGINE")
+}
 fn active_title() -> &'static str {
     crate::ui::i18n::tr("世界正在成形", "Shaping Your World")
 }
@@ -115,6 +119,13 @@ fn process_copy() -> &'static str {
         "构筑地表 · 求解海陆 · 发布新世界",
         "Sculpting terrain · Solving climate & hydrology · Publishing atlas",
     )
+}
+fn cancel_button_label(cancelling: bool) -> &'static str {
+    if cancelling {
+        crate::ui::i18n::tr("正在取消…", "Cancelling…")
+    } else {
+        crate::ui::i18n::tr("取消生成", "Cancel Build")
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -271,13 +282,14 @@ const WORLD_LOADING_PIECES: [LoadingPiece; WORLD_LOADING_PIECE_COUNT] = [
     },
 ];
 
-/// Renders the theme-adaptive Equal Earth world-formation loading screen.
+/// Renders the theme-adaptive Equal Earth world-formation loading screen and
+/// returns `true` when the user initiates cancellation on this frame.
 pub(crate) fn show_world_loading(
     ui: &mut Ui,
     elapsed: Duration,
     reduce_motion: bool,
     cancelling: bool,
-) {
+) -> bool {
     ui.ctx().request_repaint_after(REPAINT_INTERVAL);
 
     let dark_mode = ui.visuals().dark_mode;
@@ -304,6 +316,8 @@ pub(crate) fn show_world_loading(
             + (fonts.row_height(&FontId::monospace(CLOCK_FONT_SIZE)) + 2.0 * CLOCK_PILL_PAD_Y)
             + PROCESS_TOP_GAP_POINTS
             + fonts.row_height(&FontId::proportional(PROCESS_FONT_SIZE))
+            + CANCEL_TOP_GAP_POINTS
+            + CANCEL_BUTTON_HEIGHT_POINTS
     });
     let compact = viewport.height() <= COMPACT_VIEWPORT_HEIGHT_POINTS;
     let stage_padding = if compact {
@@ -383,6 +397,13 @@ pub(crate) fn show_world_loading(
             .size(PROCESS_FONT_SIZE)
             .color(opaque(palette.muted)),
     );
+    status_ui.add_space(CANCEL_TOP_GAP_POINTS);
+    let cancel_resp = crate::ui::theme::secondary_button(
+        &mut status_ui,
+        !cancelling,
+        cancel_button_label(cancelling),
+    );
+    !cancelling && (cancel_resp.clicked() || cancel_resp.is_pointer_button_down_on())
 }
 
 fn paint_eyebrow_pill(
@@ -398,7 +419,7 @@ fn paint_eyebrow_pill(
             / WORLD_LOADING_CYCLE_SECONDS) as f32;
         0.55 + 0.45 * (phase * std::f32::consts::TAU).sin().mul_add(0.5, 0.5)
     };
-    let text = RichText::new(EYEBROW)
+    let text = RichText::new(eyebrow())
         .size(EYEBROW_FONT_SIZE)
         .strong()
         .color(opaque(palette.accent));
@@ -477,7 +498,12 @@ fn paint_kinetic_track(
 }
 
 fn paint_elapsed_pill(ui: &mut Ui, elapsed: Duration, palette: &WorldLoadingPalette) {
-    let text = RichText::new(format!("{} · ELAPSED", format_elapsed(elapsed)))
+    let label = if crate::ui::i18n::is_english() {
+        format!("{} · ELAPSED", format_elapsed(elapsed))
+    } else {
+        format!("已用时 · {}", format_elapsed(elapsed))
+    };
+    let text = RichText::new(label)
         .size(CLOCK_FONT_SIZE)
         .monospace()
         .color(opaque(palette.ink));
@@ -1221,43 +1247,190 @@ mod tests {
         assert_eq!(format_elapsed(Duration::from_secs(3_600)), "60:00");
     }
 
-    #[test]
-    fn loading_view_draws_all_pieces_and_semantic_status_text_in_light_and_dark() {
-        for dark_mode in [false, true] {
-            let context = egui::Context::default();
-            context.set_visuals(if dark_mode {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            });
-            let output = context.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(960.0, 640.0),
-                    )),
-                    ..Default::default()
-                },
-                |context| {
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE)
-                        .show(context, |ui| {
-                            show_world_loading(ui, Duration::from_millis(1_300), false, false);
-                        });
-                },
-            );
+    struct LanguageGuard {
+        previous: crate::ui::i18n::UiLanguage,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
 
-            let mut texts = Vec::new();
-            let mut filled_paths = 0;
-            for shape in &output.shapes {
-                collect_rendered_content(&shape.shape, &mut texts, &mut filled_paths);
+    impl LanguageGuard {
+        fn set(lang: crate::ui::i18n::UiLanguage) -> Self {
+            let lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let previous = crate::ui::i18n::current_language();
+            crate::ui::i18n::set_language(lang);
+            Self {
+                previous,
+                _lock: lock,
             }
-            assert!(texts.iter().any(|text| text == active_title()));
-            assert!(texts.iter().any(|text| text == EYEBROW));
-            assert!(texts.iter().any(|text| text.contains("00:01")));
-            assert!(texts.iter().any(|text| text == process_copy()));
-            assert!(filled_paths > WORLD_LOADING_PIECE_COUNT);
         }
+    }
+
+    impl Drop for LanguageGuard {
+        fn drop(&mut self) {
+            crate::ui::i18n::set_language(self.previous);
+        }
+    }
+
+    #[test]
+    fn loading_view_draws_bilingual_status_text_and_pieces_in_light_and_dark() {
+        use crate::ui::i18n::UiLanguage;
+
+        for (lang, expected_eyebrow, expected_elapsed, expected_cancel) in [
+            (
+                UiLanguage::ZhCn,
+                "世界生成引擎",
+                "已用时 · 00:01",
+                "取消生成",
+            ),
+            (
+                UiLanguage::EnUs,
+                "WORLD FORMATION ENGINE",
+                "00:01 · ELAPSED",
+                "Cancel Build",
+            ),
+        ] {
+            let _guard = LanguageGuard::set(lang);
+            for dark_mode in [false, true] {
+                let context = egui::Context::default();
+                context.set_visuals(if dark_mode {
+                    egui::Visuals::dark()
+                } else {
+                    egui::Visuals::light()
+                });
+                let mut cancel_requested = true;
+                let output = context.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(960.0, 640.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |context| {
+                        egui::CentralPanel::default().frame(egui::Frame::NONE).show(
+                            context,
+                            |ui| {
+                                cancel_requested = show_world_loading(
+                                    ui,
+                                    Duration::from_millis(1_300),
+                                    false,
+                                    false,
+                                );
+                            },
+                        );
+                    },
+                );
+                assert!(!cancel_requested);
+
+                let mut texts = Vec::new();
+                let mut filled_paths = 0;
+                for shape in &output.shapes {
+                    collect_rendered_content(&shape.shape, &mut texts, &mut filled_paths);
+                }
+                assert!(texts.iter().any(|text| text == active_title()));
+                assert!(texts.iter().any(|text| text == expected_eyebrow));
+                assert!(texts.iter().any(|text| text == expected_elapsed));
+                assert!(texts.iter().any(|text| text == process_copy()));
+                assert!(texts.iter().any(|text| text == expected_cancel));
+                assert!(filled_paths > WORLD_LOADING_PIECE_COUNT);
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_button_fires_on_pointer_down_and_is_suppressed_while_cancelling() {
+        let _guard = LanguageGuard::set(crate::ui::i18n::UiLanguage::ZhCn);
+        let context = egui::Context::default();
+        crate::ui::theme::install_studio_theme(&context);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 640.0));
+
+        // 1. Idle pass locates the cancel button and confirms it is not clipped on 640 px height.
+        let initial = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        assert!(!show_world_loading(
+                            ui,
+                            Duration::from_secs(2),
+                            false,
+                            false,
+                        ));
+                    });
+            },
+        );
+        let cancel_rect = find_text_rect(&initial.shapes, "取消生成").expect("cancel CTA text");
+        assert!(
+            cancel_rect.bottom() <= screen.bottom(),
+            "cancel CTA clipped below 640 px viewport: {cancel_rect:?}"
+        );
+        let cancel_pos = cancel_rect.center();
+
+        // 2. Pointer-down on the active cancel button immediately returns true.
+        let mut fired_on_down = false;
+        let _ = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(cancel_pos),
+                    egui::Event::PointerButton {
+                        pos: cancel_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        fired_on_down =
+                            show_world_loading(ui, Duration::from_secs(2), false, false);
+                    });
+            },
+        );
+        assert!(
+            fired_on_down,
+            "pointer-down on Cancel Build must immediately return true"
+        );
+
+        // 3. When cancelling == true, pointer-down returns false and shows cancelling label.
+        let mut fired_while_cancelling = true;
+        let cancelling_out = context.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![
+                    egui::Event::PointerMoved(cancel_pos),
+                    egui::Event::PointerButton {
+                        pos: cancel_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        fired_while_cancelling =
+                            show_world_loading(ui, Duration::from_secs(2), false, true);
+                    });
+            },
+        );
+        assert!(
+            !fired_while_cancelling,
+            "Cancel Build must return false when cancelling is already true"
+        );
+        assert!(find_text_rect(&cancelling_out.shapes, "正在取消…").is_some());
     }
 
     fn is_convex(indices: &[usize]) -> bool {
@@ -1304,6 +1477,27 @@ mod tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], target: &str) -> Option<Rect> {
+        for clipped in shapes {
+            if let Some(rect) = find_text_rect_in_shape(&clipped.shape, target) {
+                return Some(rect);
+            }
+        }
+        None
+    }
+
+    fn find_text_rect_in_shape(shape: &egui::epaint::Shape, target: &str) -> Option<Rect> {
+        match shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == target => {
+                Some(text.visual_bounding_rect())
+            }
+            egui::epaint::Shape::Vec(nested) => nested
+                .iter()
+                .find_map(|child| find_text_rect_in_shape(child, target)),
+            _ => None,
         }
     }
 }

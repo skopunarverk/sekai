@@ -94,6 +94,39 @@ impl Editor {
         self.pending.take()
     }
 
+    /// Returns `true` when either the custom-wonder draft form or the rule-packs drawer is open.
+    pub(super) const fn has_active_subview(&self) -> bool {
+        self.draft.is_some() || self.packs_open
+    }
+
+    /// Dismisses the top-most active editor subview (draft form first, then rule-packs drawer),
+    /// returning `true` if a subview was dismissed so the enclosing window stays open.
+    pub(super) fn dismiss_subview(&mut self) -> bool {
+        if !self.has_active_subview() {
+            return false;
+        }
+        if self.draft.is_some() {
+            self.draft = None;
+            self.error = None;
+        } else if self.packs_open {
+            self.packs_open = false;
+        }
+        true
+    }
+
+    /// Opens a custom-wonder draft form with a sample error for layered `Escape` unit tests.
+    #[cfg(test)]
+    pub(super) fn open_draft_for_test(&mut self, rules: &WorldRuleSettings) {
+        self.draft = Some(Draft::new(rules, None));
+        self.error = Some("draft error".into());
+    }
+
+    /// Toggles the rule-packs drawer visibility for layered `Escape` unit tests.
+    #[cfg(test)]
+    pub(super) fn set_packs_open_for_test(&mut self, open: bool) {
+        self.packs_open = open;
+    }
+
     // WorldRuleSettings validates the entire dependency graph before each mutation returns.
     fn change(
         &mut self,
@@ -833,5 +866,28 @@ mod tests {
         next.rules.remove_custom_wonder(&renamed.item_id).unwrap();
         assert_eq!(next.rules, WorldRuleSettings::default());
         assert!(edit.save(&next.rules).is_err());
+    }
+
+    #[test]
+    fn dismiss_subview_clears_draft_before_packs_drawer() {
+        let rules = WorldRuleSettings::default();
+        let mut editor = Editor::default();
+        assert!(!editor.has_active_subview());
+        assert!(!editor.dismiss_subview());
+
+        editor.set_packs_open_for_test(true);
+        editor.open_draft_for_test(&rules);
+        assert!(editor.has_active_subview());
+
+        assert!(editor.dismiss_subview());
+        assert!(editor.draft.is_none());
+        assert!(editor.error.is_none());
+        assert!(editor.packs_open);
+        assert!(editor.has_active_subview());
+
+        assert!(editor.dismiss_subview());
+        assert!(!editor.packs_open);
+        assert!(!editor.has_active_subview());
+        assert!(!editor.dismiss_subview());
     }
 }

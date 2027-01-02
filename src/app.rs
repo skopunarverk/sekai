@@ -80,16 +80,15 @@ use crate::{
             P4_WATER_FLUX_UNIT,
         },
         spherical::{
-            apply_spherical_canvas_action, derived_pick_rows, format_bottom_hover_summary,
-            interact_spherical_canvas_with_sculpt, paint_mineral_deposits,
-            paint_resource_trade_overlay, paint_spherical_attribution_badge,
-            paint_spherical_canvas_legend, paint_spherical_graticule,
-            paint_spherical_pinned_marker, paint_spherical_place_labels,
-            queue_spherical_canvas_callback, show_resource_trade_inspector_section,
-            show_spherical_controls, show_spherical_derived_pick,
-            show_spherical_hover_panel_with_context, show_spherical_inspector_interactive,
-            HoverPanelOutcome, SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
-            SphericalInspectorCache, SphericalInspectorOutcome,
+            apply_spherical_canvas_action, format_bottom_hover_summary,
+            interact_spherical_canvas_with_sculpt, paint_mineral_deposit_markers,
+            paint_mineral_legend_card, paint_resource_trade_overlay,
+            paint_spherical_attribution_badge, paint_spherical_canvas_legend,
+            paint_spherical_graticule, paint_spherical_pinned_marker, paint_spherical_place_labels,
+            placed_label_screen_obstacles, queue_spherical_canvas_callback,
+            show_spherical_controls, show_spherical_hover_panel_with_context, HoverPanelOutcome,
+            SphericalCanvasAction, SphericalCanvasState, SphericalDerivedPick,
+            SphericalInspectorCache,
         },
         terrain_sculpt::{
             paint_terrain_sculpt_overlay, show_imported_mask_window, TerrainSculptContext,
@@ -121,19 +120,30 @@ const INITIAL_PLATE_COUNT_LABEL: &str = "初始板块数";
 const PROCEDURAL_COAST_DRAFT_ONLY_TEXT: &str = "程序化海岸（实验）目前仅支持完整生成链的草稿档";
 /// The authored combo label per quality tier (single source for the selector).
 fn quality_tier_label(profile: crate::world::natural::NaturalQualityProfile) -> String {
-    format!(
-        "{} · 约 {} 万格",
-        quality_tier_short_label(profile),
-        profile.authoritative_target_cell_count() / 10_000,
-    )
+    if crate::ui::i18n::is_english() {
+        format!(
+            "{} · ~{}k cells",
+            quality_tier_short_label(profile),
+            profile.authoritative_target_cell_count() / 1_000,
+        )
+    } else {
+        format!(
+            "{} · 约 {} 万格",
+            quality_tier_short_label(profile),
+            profile.authoritative_target_cell_count() / 10_000,
+        )
+    }
 }
 
 /// The short tier name shown on the published-world status line.
 fn quality_tier_short_label(profile: crate::world::natural::NaturalQualityProfile) -> &'static str {
+    use crate::ui::i18n::tr;
     match profile {
-        crate::world::natural::NaturalQualityProfile::Draft => "草稿档",
-        crate::world::natural::NaturalQualityProfile::Standard => "标准档",
-        crate::world::natural::NaturalQualityProfile::High => "高档（实验性）",
+        crate::world::natural::NaturalQualityProfile::Draft => tr("草稿档", "Draft"),
+        crate::world::natural::NaturalQualityProfile::Standard => tr("标准档", "Standard"),
+        crate::world::natural::NaturalQualityProfile::High => {
+            tr("高档（实验性）", "High (Experimental)")
+        }
     }
 }
 
@@ -363,10 +373,11 @@ enum WorldBuildPhase {
 
 impl WorldBuildPhase {
     fn label(self) -> &'static str {
+        use crate::ui::i18n::tr;
         match self {
-            Self::Surface => "地表准备",
-            Self::Graph => "自然世界构建",
-            Self::Presentation => "显示准备/发布",
+            Self::Surface => tr("地表准备", "Preparing Surface"),
+            Self::Graph => tr("自然世界构建", "Building World"),
+            Self::Presentation => tr("显示准备/发布", "Publishing Atlas"),
         }
     }
 
@@ -923,6 +934,7 @@ fn derived_pick_for_direction(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn derived_pick(
     state: &SphericalCanvasState,
     pick_geometry: Option<InstalledDetailPick<'_>>,
@@ -1149,6 +1161,7 @@ pub struct TemplateApp {
     active_runtime_graph: Option<AppRuntimeGraph>,
     active_runtime_stage_ids: Vec<String>,
     spherical_runtime_error: Option<String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     spherical_inspector_cache: SphericalInspectorCache,
     site_climatology: site_climatology::SiteClimatologyPanel,
     /// Engine-published mineral layer paired with current presentation metadata.
@@ -2546,23 +2559,62 @@ impl TemplateApp {
         self.spherical_runtime_error = None;
     }
 
-    fn show_pending_world_build_status(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+    fn record_cancel_feedback(&mut self) {
+        if let Some(observation) = &mut self.build_observation {
+            observation
+                .cancel_feedback_at
+                .get_or_insert(observation.started_at.elapsed());
+        }
+    }
+
+    fn trigger_pending_build_cancel(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.dispatch_project_action(project_ui::ProjectAction::CancelBuild, ctx);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            self.cancel_world_build();
+        }
+    }
+
+    fn pending_world_build_meta(&self) -> Option<(bool, &'static str, f32)> {
         let pending = self.world_build.as_ref()?;
-        if pending.cancellation.is_cancelled() {
-            if let Some(observation) = &mut self.build_observation {
-                observation
-                    .cancel_feedback_at
-                    .get_or_insert(observation.started_at.elapsed());
-            }
+        let cancelling = pending.cancellation.is_cancelled();
+        let phase = pending
+            .phase
+            .try_lock()
+            .map(|phase| *phase)
+            .unwrap_or(WorldBuildPhase::Graph)
+            .label();
+        let secs = pending.started_at.elapsed().as_secs_f32();
+        Some((cancelling, phase, secs))
+    }
+
+    fn show_pending_world_build_status(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+        let (cancelling, phase, secs) = self.pending_world_build_meta()?;
+        if cancelling {
+            self.record_cancel_feedback();
         }
         let mut cancel_rect = None;
         let mut cancel_requested = false;
         let p = crate::ui::theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let accent = if pending.cancellation.is_cancelled() {
+        let accent = if cancelling {
             crate::ui::theme::DomainAccent::Warn
         } else {
             crate::ui::theme::DomainAccent::Primary
+        };
+        let prefix = if cancelling && self.pending_rebuild.is_some() {
+            crate::ui::i18n::tr("正在等待旧构建退出后重建", "Waiting for prior build…")
+        } else if cancelling {
+            crate::ui::i18n::tr("正在取消", "Cancelling")
+        } else {
+            crate::ui::i18n::tr("正在生成世界", "Generating world")
+        };
+        let suffix = if crate::ui::i18n::is_english() {
+            format!(" · {phase}… {secs:.0}s")
+        } else {
+            format!(" · {phase}…已用 {secs:.0} 秒")
         };
         egui::Frame::NONE
             .fill(accent.soft_fill(p, dark))
@@ -2574,28 +2626,15 @@ impl TemplateApp {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().color(accent.color(p)));
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {}…已用 {:.0} 秒",
-                            if pending.cancellation.is_cancelled() && self.pending_rebuild.is_some()
-                            {
-                                "正在等待旧构建退出后重建"
-                            } else if pending.cancellation.is_cancelled() {
-                                "正在取消"
-                            } else {
-                                "正在生成世界"
-                            },
-                            pending
-                                .phase
-                                .try_lock()
-                                .map(|phase| *phase)
-                                .unwrap_or(WorldBuildPhase::Graph)
-                                .label(),
-                            pending.started_at.elapsed().as_secs_f32()
-                        ))
-                        .size(12.0)
-                        .color(crate::ui::theme::rgb(p.ink_primary)),
+                        egui::RichText::new(format!("{prefix}{suffix}"))
+                            .size(12.0)
+                            .color(crate::ui::theme::rgb(p.ink_primary)),
                     );
-                    let cancel = crate::ui::theme::secondary_button(ui, true, "取消");
+                    let cancel = crate::ui::theme::secondary_button(
+                        ui,
+                        true,
+                        crate::ui::i18n::tr("取消", "Cancel"),
+                    );
                     cancel_rect = Some(cancel.rect);
                     // `clicked()` only fires on the release pass, so a user pressing
                     // and holding 取消 while the worker's completion is staged in that
@@ -2607,10 +2646,71 @@ impl TemplateApp {
                 });
             });
         if cancel_requested {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.dispatch_project_action(project_ui::ProjectAction::CancelBuild, ui.ctx());
-            #[cfg(target_arch = "wasm32")]
-            self.cancel_world_build();
+            self.trigger_pending_build_cancel(ui.ctx());
+        }
+        cancel_rect
+    }
+
+    /// Compact inline top-bar build strip that never claims remaining horizontal width,
+    /// keeping right-aligned top-bar workspace controls visible at `1280×720`.
+    fn show_pending_world_build_top_strip(&mut self, ui: &mut egui::Ui) -> Option<egui::Rect> {
+        let (cancelling, phase, secs) = self.pending_world_build_meta()?;
+        if cancelling {
+            self.record_cancel_feedback();
+        }
+        let mut cancel_rect = None;
+        let mut cancel_requested = false;
+        let p = crate::ui::theme::palette(ui);
+        let dark = ui.visuals().dark_mode;
+        let accent = if cancelling {
+            crate::ui::theme::DomainAccent::Warn
+        } else {
+            crate::ui::theme::DomainAccent::Primary
+        };
+        let label = if cancelling && self.pending_rebuild.is_some() {
+            if crate::ui::i18n::is_english() {
+                format!("Waiting to rebuild… {secs:.0}s")
+            } else {
+                format!("等待重建… {secs:.0} 秒")
+            }
+        } else if cancelling {
+            if crate::ui::i18n::is_english() {
+                format!("Cancelling… {secs:.0}s")
+            } else {
+                format!("正在取消… {secs:.0} 秒")
+            }
+        } else if crate::ui::i18n::is_english() {
+            format!("{phase}… {secs:.0}s")
+        } else {
+            format!("{phase}… {secs:.0} 秒")
+        };
+        egui::Frame::NONE
+            .fill(accent.soft_fill(p, dark))
+            .stroke(egui::Stroke::new(1.0_f32, accent.soft_border(p, dark)))
+            .corner_radius(egui::CornerRadius::same(7))
+            .inner_margin(egui::Margin::symmetric(7, 2))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.add(egui::Spinner::new().size(12.0).color(accent.color(p)));
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size(11.5)
+                            .color(crate::ui::theme::rgb(p.ink_primary)),
+                    );
+                    let cancel = crate::ui::theme::secondary_button(
+                        ui,
+                        true,
+                        crate::ui::i18n::tr("取消", "Cancel"),
+                    );
+                    cancel_rect = Some(cancel.rect);
+                    if cancel.clicked() || cancel.is_pointer_button_down_on() {
+                        cancel_requested = true;
+                    }
+                });
+            });
+        if cancel_requested {
+            self.trigger_pending_build_cancel(ui.ctx());
         }
         cancel_rect
     }
@@ -3584,6 +3684,12 @@ impl TemplateApp {
         }
     }
 
+    fn clear_pinned_selection(&mut self, ctx: &egui::Context) {
+        self.spherical_canvas_state.clear_pinned_probe();
+        self.dispatch_canvas_action(ctx, SphericalCanvasAction::SelectEntity(None));
+        self.dispatch_canvas_action(ctx, SphericalCanvasAction::SetPickDirection(None));
+    }
+
     fn show_active_canvas_after_actions(
         &mut self,
         ctx: &egui::Context,
@@ -3598,16 +3704,25 @@ impl TemplateApp {
             let elapsed = pending.started_at.elapsed();
             let cancelling = pending.cancellation.is_cancelled();
             if self.spherical_presentation.read_resource(Option::is_none) {
+                if cancelling {
+                    self.record_cancel_feedback();
+                }
+                let mut cancel_clicked = false;
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
-                        crate::ui::world_loading::show_world_loading(
+                        cancel_clicked = crate::ui::world_loading::show_world_loading(
                             ui,
                             elapsed,
                             self.reduce_loading_motion,
                             cancelling,
                         );
                     });
+                if cancel_clicked {
+                    self.trigger_pending_build_cancel(ctx);
+                    self.record_cancel_feedback();
+                    ctx.request_repaint();
+                }
                 return;
             }
         }
@@ -3658,7 +3773,7 @@ impl TemplateApp {
                     });
                 });
             if panel_outcome.unlock_pinned {
-                self.spherical_canvas_state.clear_pinned_probe();
+                self.clear_pinned_selection(ctx);
                 ctx.request_repaint();
             }
             if panel_outcome.toggle_follow_hover {
@@ -3720,9 +3835,12 @@ impl TemplateApp {
                     ui.centered_and_justified(|ui| {
                         crate::ui::theme::tinted_card(ui, |ui| {
                             ui.label(
-                                egui::RichText::new("球面世界尚未发布")
-                                    .size(14.0)
-                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
+                                egui::RichText::new(crate::ui::i18n::tr(
+                                    "球面世界尚未发布",
+                                    "Spherical world not published yet",
+                                ))
+                                .size(14.0)
+                                .color(crate::ui::theme::rgb(p.ink_secondary)),
                             );
                         });
                     });
@@ -3745,6 +3863,7 @@ impl TemplateApp {
                 {
                     ctx.request_repaint();
                 }
+                let dark_mineral_backdrop = self.mineral_composite_active();
                 let painted = self.spherical_presentation.read_resource(|current| {
                     current.as_ref().map(|presentation| {
                         queue_spherical_canvas_callback(
@@ -3770,7 +3889,7 @@ impl TemplateApp {
                                     &self.mineral_view,
                                 );
                             }
-                            paint_mineral_deposits(
+                            paint_mineral_deposit_markers(
                                 ui,
                                 &self.spherical_canvas_state,
                                 rect,
@@ -3778,22 +3897,7 @@ impl TemplateApp {
                                 &self.mineral_view,
                             );
                         }
-                        let placed_labels = paint_spherical_place_labels(
-                            ui,
-                            presentation,
-                            &self.spherical_canvas_state,
-                            rect,
-                            Some(&self.authoring.draft().cartography.name_overrides),
-                        );
-                        paint_cartography_canvas_overlay(
-                            ui,
-                            &self.spherical_canvas_state,
-                            rect,
-                            &mut self.cartography_ui,
-                            &self.authoring.draft().cartography,
-                        );
-                        paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
-                        if let Some(src) = presentation.document().atlas().and_then(|doc| {
+                        let wonder_src = presentation.document().atlas().and_then(|doc| {
                             wonder_source(
                                 doc,
                                 self.published_minerals.as_ref(),
@@ -3801,13 +3905,52 @@ impl TemplateApp {
                                 self.preview_minerals.is_some(),
                                 &self.authoring,
                             )
-                        }) {
+                        });
+                        let wonder_badge_obstacles =
+                            wonder_src.as_ref().map_or_else(Vec::new, |src| {
+                                self.wonders.visible_badge_obstacles(
+                                    &self.spherical_canvas_state,
+                                    rect,
+                                    src,
+                                )
+                            });
+                        let placed_labels = paint_spherical_place_labels(
+                            ui,
+                            presentation,
+                            &self.spherical_canvas_state,
+                            rect,
+                            Some(&self.authoring.draft().cartography.name_overrides),
+                            dark_mineral_backdrop,
+                            &wonder_badge_obstacles,
+                        );
+                        paint_cartography_canvas_overlay(
+                            ui,
+                            &self.spherical_canvas_state,
+                            rect,
+                            &mut self.cartography_ui,
+                            &self.authoring.draft().cartography,
+                            dark_mineral_backdrop,
+                        );
+                        paint_spherical_pinned_marker(ui, &self.spherical_canvas_state, rect);
+                        if let Some(src) = wonder_src {
+                            let label_obstacles = placed_label_screen_obstacles(
+                                presentation,
+                                &self.spherical_canvas_state,
+                                rect,
+                                &placed_labels,
+                                ui.ctx().pixels_per_point(),
+                            );
+                            let light_parchment_base =
+                                !self.spherical_canvas_state.thematic_fill_active()
+                                    && !dark_mineral_backdrop;
                             self.wonders.paint(
                                 ui,
                                 &self.spherical_canvas_state,
                                 rect,
                                 src,
                                 !self.terrain_sculpt.active,
+                                &label_obstacles,
+                                light_parchment_base,
                             );
                         }
                         paint_spherical_canvas_legend(
@@ -3816,6 +3959,15 @@ impl TemplateApp {
                             &self.spherical_canvas_state,
                             rect,
                         );
+                        if let Some(layer) = mineral_layer.as_deref() {
+                            paint_mineral_legend_card(
+                                ui,
+                                &self.spherical_canvas_state,
+                                rect,
+                                layer,
+                                &self.mineral_view,
+                            );
+                        }
                         paint_spherical_attribution_badge(ui, &self.spherical_canvas_state, rect);
                         (placed_labels, presentation.document().atlas().is_some())
                     })
@@ -3842,33 +3994,7 @@ impl TemplateApp {
                         sculpt_outcome.merge(overlay_outcome);
                     }
                 }
-                if is_atlas_pipeline {
-                    let mask_win_outcome = show_imported_mask_window(
-                        ctx,
-                        &mut self.terrain_sculpt,
-                        TerrainSculptContext {
-                            draft_edits: &self.authoring.draft().terrain_edits,
-                            published_edits: &self.published_terrain_edits,
-                            can_undo: self.authoring.can_undo(),
-                            can_redo: self.authoring.can_redo(),
-                            build_in_progress: self.world_build.is_some(),
-                            preview_summary: self.terrain_sculpt_preview.summary(),
-                            preview_coastline: self.terrain_sculpt_preview.coastline_segments(),
-                        },
-                    );
-                    sculpt_outcome.merge(mask_win_outcome);
-                }
                 self.handle_terrain_sculpt_outcome(ctx, sculpt_outcome);
-                if self.cartography_ui.open {
-                    let selected_entities = self.collect_selected_renameable_entities();
-                    let carto_outcome = show_cartography_window(
-                        ctx,
-                        &mut self.cartography_ui,
-                        &self.authoring.draft().cartography,
-                        &selected_entities,
-                    );
-                    self.handle_cartography_outcome(ctx, carto_outcome);
-                }
                 if self.sync_terrain_sculpt_preview() {
                     ctx.request_repaint();
                 }
@@ -3905,7 +4031,10 @@ impl TemplateApp {
                 }
                 if !queued {
                     ui.centered_and_justified(|ui| {
-                        ui.label("球面世界尚未发布");
+                        ui.label(crate::ui::i18n::tr(
+                            "球面世界尚未发布",
+                            "Spherical world not published yet",
+                        ));
                     });
                 }
                 self.paint_site_footprint(ui, rect);
@@ -4358,8 +4487,10 @@ impl TemplateApp {
         let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
         let painter = ui.painter_at(rect);
         let to_screen = |point: [f64; 2]| rect.min + egui::vec2(point[0] as f32, point[1] as f32);
-        let [red, green, blue] = crate::view::SITE_FOOTPRINT_SRGB;
-        let stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(red, green, blue));
+        let stroke = egui::Stroke::new(
+            2.0_f32,
+            crate::ui::theme::rgb(crate::view::SITE_FOOTPRINT_SRGB),
+        );
         for [start, end] in self
             .spherical_canvas_state
             .project_polyline_to_screen(effective, canvas_size)
@@ -4380,11 +4511,11 @@ impl TemplateApp {
                     _ => runs.push(vec![start, end]),
                 }
             }
-            let [red, green, blue] = crate::view::SITE_REQUESTED_FOOTPRINT_SRGB;
+            let requested_color = crate::ui::theme::rgb(crate::view::SITE_REQUESTED_FOOTPRINT_SRGB);
             for run in runs {
                 painter.extend(egui::Shape::dashed_line(
                     &run,
-                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(red, green, blue)),
+                    egui::Stroke::new(1.5_f32, requested_color),
                     4.0,
                     3.0,
                 ));
@@ -4438,6 +4569,20 @@ impl TemplateApp {
         }
         ctx.set_fonts(fonts);
     }
+}
+
+// Read modifiers on key-down. A quick chord may be released before the same frame ends.
+fn command_keys(input: &egui::InputState) -> impl Iterator<Item = (egui::Key, bool)> + '_ {
+    input.events.iter().filter_map(|event| match event {
+        egui::Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if modifiers.command && !modifiers.alt => Some((*key, modifiers.shift)),
+        _ => None,
+    })
 }
 
 impl eframe::App for TemplateApp {
@@ -4509,9 +4654,7 @@ impl eframe::App for TemplateApp {
             .is_some_and(|engine| engine.sent_serial != engine.answered_serial);
 
         let toggle_place_search = !ctx.wants_keyboard_input()
-            && ctx.input(|input| {
-                input.modifiers.command && !input.modifiers.alt && input.key_pressed(egui::Key::K)
-            });
+            && ctx.input(|input| command_keys(input).any(|(key, _)| key == egui::Key::K));
         if toggle_place_search && has_published_world {
             self.place_search.toggle();
         }
@@ -4568,7 +4711,7 @@ impl eframe::App for TemplateApp {
                     }
                     if !show_world_tab && self.world_build.is_some() {
                         ui.separator();
-                        let _ = self.show_pending_world_build_status(ui);
+                        let _ = self.show_pending_world_build_top_strip(ui);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
@@ -4804,7 +4947,6 @@ impl eframe::App for TemplateApp {
                 });
             });
 
-        let cancel_input_edit = ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut rebuild = false;
         let published_area_summary = self.spherical_presentation.read_resource(|current| {
             current
@@ -4812,11 +4954,7 @@ impl eframe::App for TemplateApp {
                 .map(|presentation| presentation.document().area_summary())
         });
         if self.show_left_panel {
-            let has_selection = self
-                .spherical_canvas_state
-                .field_state()
-                .selected_entity()
-                .is_some();
+            let has_site_anchor = self.site_climatology.has_anchor();
             let has_overlays = !self.spherical_canvas_state.composite_layers().is_empty();
             egui::SidePanel::left("control_panel")
                 .frame(crate::ui::theme::side_panel_frame(p))
@@ -4852,9 +4990,9 @@ impl eframe::App for TemplateApp {
                         if crate::ui::theme::segmented_tab(
                             ui,
                             self.sidebar_tab == StudioSidebarTab::Inspect,
-                            crate::ui::i18n::tr("选中站点", "Site"),
-                            crate::ui::theme::DomainAccent::Terrain,
-                            has_selection.then_some(crate::ui::theme::DomainAccent::Terrain),
+                            crate::ui::i18n::tr("站点导出", "Site Export"),
+                            crate::ui::theme::DomainAccent::Hydro,
+                            has_site_anchor.then_some(crate::ui::theme::DomainAccent::Hydro),
                         )
                         .clicked()
                         {
@@ -4868,6 +5006,7 @@ impl eframe::App for TemplateApp {
                         .show(ui, |ui| {
                             match self.sidebar_tab {
                                 StudioSidebarTab::World => {
+                                    let had_input_edit = self.input_edit.is_some();
                                     let mut editing = self
                                         .input_edit
                                         .take()
@@ -4883,19 +5022,29 @@ impl eframe::App for TemplateApp {
                                             if let Some(legacy_label) =
                                                 legacy_pipeline_label(editing.world_pipeline)
                                             {
+                                                let legacy_banner = if crate::ui::i18n::is_english()
+                                                {
+                                                    format!(
+                                                        "Legacy recipe compatibility: {legacy_label}"
+                                                    )
+                                                } else {
+                                                    format!("旧配方兼容：{legacy_label}")
+                                                };
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "旧配方兼容：{legacy_label}"
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(crate::ui::theme::DomainAccent::Warn.color(p)),
+                                                    egui::RichText::new(legacy_banner)
+                                                        .size(11.5)
+                                                        .color(
+                                                            crate::ui::theme::DomainAccent::Warn
+                                                                .color(p),
+                                                        ),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(CURRENT_SLICE_SUBTITLE)
-                                                        .size(11.5)
-                                                        .color(crate::ui::theme::rgb(
-                                                            p.ink_secondary,
-                                                        )),
+                                                    egui::RichText::new(crate::ui::i18n::tr(
+                                                        CURRENT_SLICE_SUBTITLE,
+                                                        "Pre-industrial Fantasy | Present-day Slice (Hydrology & Landforms)",
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(crate::ui::theme::rgb(p.ink_secondary)),
                                                 );
                                                 ui.add_space(4.0);
                                             }
@@ -4963,7 +5112,10 @@ impl eframe::App for TemplateApp {
                                             } else {
                                                 let previous_preset =
                                                     editing.formation_spec.preset;
-                                                egui::ComboBox::from_label("世界形态")
+                                                egui::ComboBox::from_label(crate::ui::i18n::tr(
+                                                    "世界形态",
+                                                    "World Shape",
+                                                ))
                                                     .selected_text(formation_preset_label(
                                                         editing.formation_spec.preset,
                                                     ))
@@ -5002,7 +5154,10 @@ impl eframe::App for TemplateApp {
                                                     );
                                                 }
                                                 ui.horizontal(|ui| {
-                                                    ui.label(INITIAL_PLATE_COUNT_LABEL);
+                                                    ui.label(crate::ui::i18n::tr(
+                                                        INITIAL_PLATE_COUNT_LABEL,
+                                                        "Initial Plates",
+                                                    ));
                                                     let rejected_plates = rejected_authoring_text(
                                                         &self.author_input_error,
                                                         INITIAL_PLATE_COUNT_LABEL,
@@ -5041,27 +5196,38 @@ impl eframe::App for TemplateApp {
                                                     == WorldPipeline::Formation
                                                 {
                                                     ui.horizontal(|ui| {
-                                                        ui.label("驱动");
+                                                        ui.label(crate::ui::i18n::tr(
+                                                            "驱动",
+                                                            "Driver",
+                                                        ));
                                                         ui.radio_value(
                                                             &mut editing
                                                                 .relief_spec
                                                                 .sea_level_policy,
                                                             SeaLevelPolicy::WaterInventory,
-                                                            "陆壳比例",
+                                                            crate::ui::i18n::tr(
+                                                                "陆壳比例",
+                                                                "Crust Fraction",
+                                                            ),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(crate::ui::i18n::tr(
                                                             "物理解：海平面由表层水量与地形共同决定",
-                                                        );
+                                                            "Physical solution: sea level is determined by water inventory and relief",
+                                                        ));
                                                         ui.radio_value(
                                                             &mut editing
                                                                 .relief_spec
                                                                 .sea_level_policy,
                                                             SeaLevelPolicy::TargetLandFraction,
-                                                            "陆地占比",
+                                                            crate::ui::i18n::tr(
+                                                                "陆地占比",
+                                                                "Land Fraction",
+                                                            ),
                                                         )
-                                                        .on_hover_text(
+                                                        .on_hover_text(crate::ui::i18n::tr(
                                                             "按目标陆地占比求解海平面，并推算所需海水量",
-                                                        );
+                                                            "Solve sea level for target land fraction and derive required ocean volume",
+                                                        ));
                                                     });
                                                 }
                                                 let controls = formation_authoring_control_state(
@@ -5087,7 +5253,10 @@ impl eframe::App for TemplateApp {
                                                             crate::world::natural::MIN_TARGET_LAND_FRACTION
                                                                 ..=crate::world::natural::MAX_TARGET_LAND_FRACTION,
                                                         )
-                                                        .text("陆地占比")
+                                                        .text(crate::ui::i18n::tr(
+                                                            "陆地占比",
+                                                            "Land Fraction",
+                                                        ))
                                                         .custom_parser(|text| {
                                                             parse_authoring_percentage(
                                                                 text,
@@ -5123,16 +5292,22 @@ impl eframe::App for TemplateApp {
                                                             &mut measured_land_fraction,
                                                             0.0..=1.0,
                                                         )
-                                                        .text("陆地占比（上次构建实测）")
+                                                        .text(crate::ui::i18n::tr(
+                                                            "陆地占比（上次构建实测）",
+                                                            "Land Fraction (last build)",
+                                                        ))
                                                         .custom_formatter(|value, _| {
                                                             format!("{:.1}%", value * 100.0)
                                                         }),
                                                     )
-                                                    .on_disabled_hover_text(
+                                                    .on_disabled_hover_text(crate::ui::i18n::tr(
                                                         "陆壳比例驱动时，陆地占比由物理水线推算",
-                                                    );
+                                                        "Driven by physical waterline under Crust Fraction mode",
+                                                    ));
                                                 }
-                                                ui.collapsing("高级", |ui| {
+                                                ui.collapsing(
+                                                    crate::ui::i18n::tr("高级", "Advanced"),
+                                                    |ui| {
                                                     let current_fraction = editing
                                                         .tectonic_spec
                                                         .continental_crust_fraction;
@@ -5157,9 +5332,15 @@ impl eframe::App for TemplateApp {
                                                                 if controls
                                                                     .continental_fraction_enabled
                                                                 {
-                                                                    "初始大陆地壳比例"
+                                                                    crate::ui::i18n::tr(
+                                                                        "初始大陆地壳比例",
+                                                                        "Initial Continental Crust",
+                                                                    )
                                                                 } else {
-                                                                    "初始大陆地壳比例（预设值）"
+                                                                    crate::ui::i18n::tr(
+                                                                        "初始大陆地壳比例（预设值）",
+                                                                        "Initial Continental Crust (preset)",
+                                                                    )
                                                                 },
                                                             )
                                                             .custom_parser(|text| {
@@ -5181,9 +5362,10 @@ impl eframe::App for TemplateApp {
                                                                     })
                                                             }),
                                                         )
-                                                        .on_disabled_hover_text(
+                                                        .on_disabled_hover_text(crate::ui::i18n::tr(
                                                             "陆地占比驱动时，陆壳比例锁定为当前作者值",
-                                                        );
+                                                            "Locked to current authored value under Land Fraction mode",
+                                                        ));
                                                     author_input_focused |=
                                                         authoring_number_stays_pending(
                                                             &response,
@@ -5192,7 +5374,10 @@ impl eframe::App for TemplateApp {
                                                             "初始大陆地壳比例",
                                                         );
                                                 });
-                                                egui::ComboBox::from_label("构造活动")
+                                                egui::ComboBox::from_label(crate::ui::i18n::tr(
+                                                    "构造活动",
+                                                    "Tectonic Activity",
+                                                ))
                                                     .selected_text(activity_label(
                                                         editing.tectonic_spec.activity,
                                                     ))
@@ -5214,7 +5399,12 @@ impl eframe::App for TemplateApp {
                                                 if editing.world_pipeline
                                                     == WorldPipeline::Formation
                                                 {
-                                                    egui::ComboBox::from_label("质量档位")
+                                                    egui::ComboBox::from_label(
+                                                        crate::ui::i18n::tr(
+                                                            "质量档位",
+                                                            "Quality Tier",
+                                                        ),
+                                                    )
                                                         .selected_text(quality_tier_label(
                                                             editing.formation_quality_profile,
                                                         ))
@@ -5233,9 +5423,10 @@ impl eframe::App for TemplateApp {
                                                             }
                                                         })
                                                         .response
-                                                        .on_hover_text(
+                                                        .on_hover_text(crate::ui::i18n::tr(
                                                             "草稿与标准共用气候工作尺度；标准档提供更细的地形与地图。",
-                                                        );
+                                                            "Draft and Standard share the climate working grid; Standard provides finer terrain and maps.",
+                                                        ));
                                                 }
                                             }
                                             ui.add_space(6.0);
@@ -5244,6 +5435,10 @@ impl eframe::App for TemplateApp {
                                                 editing.formation_spec.preset,
                                                 editing.world_pipeline,
                                                 editing.formation_quality_profile,
+                                            );
+                                            let procedural_coast_hint = crate::ui::i18n::tr(
+                                                PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
+                                                "Procedural coast (experimental) is currently supported only on the Formation Draft tier",
                                             );
                                             ui.horizontal_wrapped(|ui| {
                                                 if crate::ui::theme::primary_button(
@@ -5254,9 +5449,7 @@ impl eframe::App for TemplateApp {
                                                         "Random Seed & Rebuild",
                                                     ),
                                                 )
-                                                .on_disabled_hover_text(
-                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
-                                                )
+                                                .on_disabled_hover_text(procedural_coast_hint)
                                                 .clicked()
                                                 {
                                                     new_seed = true;
@@ -5269,9 +5462,7 @@ impl eframe::App for TemplateApp {
                                                         "Rebuild World",
                                                     ),
                                                 )
-                                                .on_disabled_hover_text(
-                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
-                                                )
+                                                .on_disabled_hover_text(procedural_coast_hint)
                                                 .clicked()
                                                 {
                                                     rebuild = true;
@@ -5280,7 +5471,7 @@ impl eframe::App for TemplateApp {
                                             if rebuild_blocked {
                                                 ui.colored_label(
                                                     crate::ui::theme::rgb(p.status_error),
-                                                    PROCEDURAL_COAST_DRAFT_ONLY_TEXT,
+                                                    procedural_coast_hint,
                                                 );
                                             }
                                         },
@@ -5326,21 +5517,40 @@ impl eframe::App for TemplateApp {
                                         }
                                     }
                                     // Settle this frame's edit before drawing its save/map status.
+                                    // Consume Escape ONLY when an authoring/mineral input is active
+                                    // or pending so Escape never leaks to or steals from dialogs.
+                                    let cancel_input_edit = (author_input_focused
+                                        || mineral_any_focused
+                                        || mineral_escape
+                                        || had_input_edit
+                                        || self.author_input_error.is_some())
+                                        && ctx.input_mut(|i| {
+                                            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                                        });
                                     let pointer_down = ctx.input(|input| input.pointer.any_down());
                                     self.finish_author_input(
                                         editing,
                                         author_input_focused || mineral_any_focused,
                                         pointer_down || mineral_any_dragged,
-                                        cancel_input_edit || mineral_escape,
+                                        cancel_input_edit,
                                     );
                                     if let Some(error) = &self.author_input_error {
                                         ui.add_space(6.0);
+                                        let field_label = localized_author_input_field(error.field);
+                                        let err_text = if crate::ui::i18n::is_english() {
+                                            format!(
+                                                "Invalid {field_label} \"{}\": enter a value within the control's range",
+                                                error.text
+                                            )
+                                        } else {
+                                            format!(
+                                                "无效{field_label} {}：请按控件单位输入范围内的数值",
+                                                error.text
+                                            )
+                                        };
                                         ui.colored_label(
                                             crate::ui::theme::rgb(p.status_error),
-                                            format!(
-                                                "无效{} {}：请按控件单位输入范围内的数值",
-                                                error.field, error.text
-                                            ),
+                                            err_text,
                                         );
                                     }
                                     if let Some(status) = self.spherical_runtime_error.as_deref() {
@@ -5375,33 +5585,42 @@ impl eframe::App for TemplateApp {
                                             )),
                                             |ui| {
                                                 if presentation.document().atlas().is_none() {
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            match presentation
-                                                                .document()
-                                                                .quality_profile()
-                                                            {
-                                                                Some(profile) => format!(
-                                                                    "{} 个球面单元｜{}",
-                                                                    presentation
-                                                                        .globe()
-                                                                        .cell_count(),
+                                                    let count = presentation.globe().cell_count();
+                                                    let cell_line = match presentation
+                                                        .document()
+                                                        .quality_profile()
+                                                    {
+                                                        Some(profile) => {
+                                                            if crate::ui::i18n::is_english() {
+                                                                format!(
+                                                                    "{count} spherical cells | {}",
                                                                     quality_tier_short_label(
-                                                                        profile,
+                                                                        profile
                                                                     ),
-                                                                ),
-                                                                None => format!(
-                                                                    "{} 个球面单元",
-                                                                    presentation
-                                                                        .globe()
-                                                                        .cell_count()
-                                                                ),
-                                                            },
-                                                        )
-                                                        .size(11.5)
-                                                        .color(crate::ui::theme::rgb(
-                                                            p.ink_secondary,
-                                                        )),
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{count} 个球面单元｜{}",
+                                                                    quality_tier_short_label(
+                                                                        profile
+                                                                    ),
+                                                                )
+                                                            }
+                                                        }
+                                                        None => {
+                                                            if crate::ui::i18n::is_english() {
+                                                                format!("{count} spherical cells")
+                                                            } else {
+                                                                format!("{count} 个球面单元")
+                                                            }
+                                                        }
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(cell_line)
+                                                            .size(11.5)
+                                                            .color(crate::ui::theme::rgb(
+                                                                p.ink_secondary,
+                                                            )),
                                                     );
                                                     ui.add_space(2.0);
                                                 }
@@ -5440,120 +5659,63 @@ impl eframe::App for TemplateApp {
                                     });
                                 }
                                 StudioSidebarTab::Inspect => {
-                                    let active_minerals = self.active_mineral_layer_arc();
-                                    let active_trade = self.active_resource_trade_arc();
-                                    let mineral_composite = self.mineral_composite_active();
-                                    let mut inspector_outcome = SphericalInspectorOutcome::default();
-                                    self.spherical_presentation.read_resource(|current| {
-                                        let Some(presentation) = current.as_ref() else {
-                                            crate::ui::theme::tinted_card(ui, |ui| {
-                                                ui.label(crate::ui::i18n::tr(
-                                                    "请先生成世界，然后在地图或球体上点击任意区域。",
-                                                    "Generate a world first, then click any point on the map or globe.",
-                                                ));
-                                            });
-                                            return;
-                                        };
-                                        let active_city_plan = presentation
-                                            .document()
-                                            .atlas()
-                                            .and_then(|doc| {
-                                                self.city_plan_viewer
-                                                    .active_settlement(doc.snapshot().fingerprint())
-                                            });
-                                        match self.spherical_inspector_cache.model(
-                                            presentation,
-                                            self.spherical_canvas_state.field_state(),
-                                            self.spherical_canvas_state.view_mode(),
-                                        ) {
-                                            Ok(model) => {
-                                                inspector_outcome =
-                                                    show_spherical_inspector_interactive(
-                                                        ui,
-                                                        model,
-                                                        active_city_plan,
+                                    let selected_entity = self
+                                        .spherical_canvas_state
+                                        .field_state()
+                                        .selected_entity();
+                                    let inspector_hidden =
+                                        !self.spherical_canvas_state.show_hover_panel();
+                                    let has_published =
+                                        self.spherical_presentation.read_resource(|current| {
+                                            let Some(presentation) = current.as_ref() else {
+                                                return false;
+                                            };
+                                            if inspector_hidden && selected_entity.is_some() {
+                                                crate::ui::theme::tinted_card(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(crate::ui::i18n::tr(
+                                                            "实体与区域详查已统一收口至右侧区域检视栏。",
+                                                            "Entity and region details live in the right-hand Region Inspector.",
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(crate::ui::theme::rgb(
+                                                            p.ink_secondary,
+                                                        )),
                                                     );
-                                                if let (
-                                                    Some(atlas_doc),
-                                                    Some(minerals),
-                                                    Some(trade),
-                                                ) = (
-                                                    presentation.document().atlas(),
-                                                    active_minerals.as_deref(),
-                                                    active_trade.as_deref(),
-                                                ) {
-                                                    show_resource_trade_inspector_section(
+                                                    ui.add_space(4.0);
+                                                    if crate::ui::theme::secondary_button(
                                                         ui,
-                                                        model.entity(),
-                                                        atlas_doc.civilization(),
-                                                        atlas_doc.settlement_routes(),
-                                                        atlas_doc.toponymy(),
-                                                        minerals,
-                                                        trade,
-                                                    );
-                                                }
-                                                if let Some(pick) = derived_pick(
-                                                    &self.spherical_canvas_state,
-                                                    InstalledDetailPick::from_mesh(
-                                                        self.amplified_context.as_deref(),
-                                                        self.amplified_pick_batches.as_deref(),
-                                                        self.amplified_mesh.as_deref(),
-                                                        mineral_composite,
-                                                    ),
-                                                    presentation,
-                                                ) {
-                                                    match derived_pick_rows(presentation, &pick) {
-                                                        Ok(rows) => {
-                                                            if presentation.state().fill_field()
-                                                                == Some(
-                                                                    &crate::world::natural::potential_biome_field_id(),
-                                                                )
-                                                            {
-                                                                if let Some(direction) =
-                                                                    self.spherical_canvas_state
-                                                                        .picked_direction()
-                                                                {
-                                                                    crate::ui::spherical::reveal_biome_pick(
-                                                                        ui, direction,
-                                                                    );
-                                                                }
-                                                            }
-                                                            show_spherical_derived_pick(ui, &rows);
-                                                        }
-                                                        Err(error) => {
-                                                            ui.colored_label(
-                                                                crate::ui::theme::rgb(
-                                                                    p.status_error,
-                                                                ),
-                                                                error.to_string(),
-                                                            );
-                                                        }
+                                                        true,
+                                                        crate::ui::i18n::tr(
+                                                            "打开右侧区域检视栏",
+                                                            "Open Region Inspector",
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        spherical_actions.push(
+                                                            SphericalCanvasAction::SetHoverPanelVisible(
+                                                                true,
+                                                            ),
+                                                        );
                                                     }
-                                                }
+                                                });
+                                                ui.add_space(5.0);
                                             }
-                                            Err(error) => {
-                                                ui.colored_label(
-                                                    crate::ui::theme::rgb(p.status_error),
-                                                    error.to_string(),
-                                                );
-                                            }
-                                        }
-                                        ui.add_space(5.0);
-                                        self.site_climatology.show(
-                                            ui,
-                                            presentation.document(),
-                                            self.spherical_canvas_state
-                                                .field_state()
-                                                .selected_entity(),
-                                        );
-                                    });
-                                    if let Some(sid) = inspector_outcome.select_settlement {
-                                        self.select_and_pin_settlement(sid);
-                                        ctx.request_repaint();
-                                    }
-                                    if let Some(sid) = inspector_outcome.open_city_plan {
-                                        self.open_city_plan_for_settlement(sid);
-                                        ctx.request_repaint();
+                                            self.site_climatology.show(
+                                                ui,
+                                                presentation.document(),
+                                                selected_entity,
+                                            );
+                                            true
+                                        });
+                                    if !has_published {
+                                        crate::ui::theme::tinted_card(ui, |ui| {
+                                            ui.label(crate::ui::i18n::tr(
+                                                "请先生成世界，然后在地图或球体上点击任意区域以设置采样锚点。",
+                                                "Generate a world first, then click any point on the map or globe to set a site anchor.",
+                                            ));
+                                        });
                                     }
                                 }
                             }
@@ -5590,9 +5752,18 @@ impl eframe::App for TemplateApp {
         self.try_start_open_build();
         self.try_start_pending_rebuild();
 
+        // Strict 9-level Escape focus stack (Spec §4.2):
+        // 1. Authoring inputs (above) -> 2. Project modals (above) -> 3. About ->
+        // 4. Place Search -> 5. City Plan -> 6. Imported Mask -> 7. Cartography ->
+        // 8. Wonders -> 9. Central Canvas (Sculpt stroke -> Sculpt mode -> Pinned selection).
         self.show_about_dialog(ctx, &mut spherical_actions);
-        self.show_place_dialogs(ctx, &mut spherical_actions);
+        self.show_place_search_dialog(ctx, &mut spherical_actions);
         self.show_city_plan_dialog(ctx);
+        if self.spherical_presentation.read_resource(Option::is_some) {
+            self.show_imported_mask_dialog(ctx);
+            self.show_cartography_dialog(ctx);
+        }
+        self.show_wonders_dialog(ctx, &mut spherical_actions);
         self.show_active_canvas_after_actions(ctx, std::mem::take(&mut spherical_actions));
     }
 }
@@ -5606,6 +5777,13 @@ impl TemplateApp {
         if !self.show_about_window {
             return;
         }
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.show_about_window = false;
+            self.about_attribution_copied = false;
+            return;
+        }
         use crate::ui::field::localization as text;
         use crate::ui::i18n::tr;
         let p = crate::ui::theme::palette_for_ctx(ctx);
@@ -5616,6 +5794,7 @@ impl TemplateApp {
             .resizable(false)
             .default_width(450.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .constrain_to(ctx.screen_rect().shrink(8.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     crate::ui::theme::paint_brand_mark(ui);
@@ -5832,7 +6011,87 @@ impl TemplateApp {
         }
     }
 
-    fn show_place_dialogs(
+    fn apply_place_jump(
+        &mut self,
+        ctx: &egui::Context,
+        target: crate::ui::place_search::PlaceJumpTarget,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        self.spherical_canvas_state
+            .set_pinned_probe(Some((target.cell, target.direction)));
+        let entity = target.settlement.map_or(
+            crate::view::SelectedSurfaceEntity::Cell(target.cell),
+            crate::view::SelectedSurfaceEntity::Settlement,
+        );
+        spherical_actions.push(SphericalCanvasAction::SelectEntity(Some(entity)));
+        spherical_actions.push(SphericalCanvasAction::SetPickDirection(Some(
+            target.direction,
+        )));
+        let canvas_size = self.build_canvas_size;
+        if canvas_size[0] > 0.0 && canvas_size[1] > 0.0 {
+            spherical_actions.push(SphericalCanvasAction::FocusDirection {
+                direction: target.direction,
+                canvas_size,
+                min_zoom: target.focus_min_zoom,
+            });
+        }
+        if target.open_city_plan {
+            if let Some(sid) = target.settlement {
+                self.open_city_plan_for_settlement(sid);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn show_place_search_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        let search = self.spherical_presentation.read_resource(|current| {
+            let doc = current.as_ref().map(|pres| pres.document());
+            self.place_search.show_window(ctx, doc)
+        });
+        if let Some(target) = search {
+            self.apply_place_jump(ctx, target, spherical_actions);
+        }
+    }
+
+    fn show_imported_mask_dialog(&mut self, ctx: &egui::Context) {
+        if self.authoring.draft().world_pipeline != WorldPipeline::SekaiAtlas {
+            return;
+        }
+        let mask_win_outcome = show_imported_mask_window(
+            ctx,
+            &mut self.terrain_sculpt,
+            TerrainSculptContext {
+                draft_edits: &self.authoring.draft().terrain_edits,
+                published_edits: &self.published_terrain_edits,
+                can_undo: self.authoring.can_undo(),
+                can_redo: self.authoring.can_redo(),
+                build_in_progress: self.world_build.is_some(),
+                preview_summary: self.terrain_sculpt_preview.summary(),
+                preview_coastline: self.terrain_sculpt_preview.coastline_segments(),
+            },
+        );
+        self.handle_terrain_sculpt_outcome(ctx, mask_win_outcome);
+    }
+
+    fn show_cartography_dialog(&mut self, ctx: &egui::Context) {
+        if !self.cartography_ui.open {
+            return;
+        }
+        let selected_entities = self.collect_selected_renameable_entities();
+        let carto_outcome = show_cartography_window(
+            ctx,
+            &mut self.cartography_ui,
+            &self.authoring.draft().cartography,
+            &selected_entities,
+        );
+        self.handle_cartography_outcome(ctx, carto_outcome);
+    }
+
+    fn show_wonders_dialog(
         &mut self,
         ctx: &egui::Context,
         spherical_actions: &mut Vec<SphericalCanvasAction>,
@@ -5841,9 +6100,8 @@ impl TemplateApp {
         if self.wonders.open {
             self.sync_mineral_layer();
         }
-        let (output, search) = self.spherical_presentation.read_resource(|current| {
+        let output = self.spherical_presentation.read_resource(|current| {
             let doc = current.as_ref().map(|pres| pres.document());
-            let search = self.place_search.show_window(ctx, doc);
             let atlas = doc.and_then(SphericalWorldFieldDocument::atlas);
             let source = atlas.and_then(|doc| {
                 wonder_source(
@@ -5854,7 +6112,7 @@ impl TemplateApp {
                     &self.authoring,
                 )
             });
-            (self.wonders.show(ctx, source), search)
+            self.wonders.show(ctx, source)
         });
         if let Some(edit) = output.rule_edit {
             let mut after = self.authoring.draft().clone();
@@ -5872,33 +6130,19 @@ impl TemplateApp {
                 Err(err) => self.wonders.set_error(err.to_string()),
             }
         }
-        let jump = output.jump.or(search);
-        if let Some(target) = jump {
-            self.spherical_canvas_state
-                .set_pinned_probe(Some((target.cell, target.direction)));
-            let entity = target.settlement.map_or(
-                crate::view::SelectedSurfaceEntity::Cell(target.cell),
-                crate::view::SelectedSurfaceEntity::Settlement,
-            );
-            spherical_actions.push(SphericalCanvasAction::SelectEntity(Some(entity)));
-            spherical_actions.push(SphericalCanvasAction::SetPickDirection(Some(
-                target.direction,
-            )));
-            let canvas_size = self.build_canvas_size;
-            if canvas_size[0] > 0.0 && canvas_size[1] > 0.0 {
-                spherical_actions.push(SphericalCanvasAction::FocusDirection {
-                    direction: target.direction,
-                    canvas_size,
-                    min_zoom: target.focus_min_zoom,
-                });
-            }
-            if target.open_city_plan {
-                if let Some(sid) = target.settlement {
-                    self.open_city_plan_for_settlement(sid);
-                }
-            }
-            ctx.request_repaint();
+        if let Some(target) = output.jump {
+            self.apply_place_jump(ctx, target, spherical_actions);
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn show_place_dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        spherical_actions: &mut Vec<SphericalCanvasAction>,
+    ) {
+        self.show_place_search_dialog(ctx, spherical_actions);
+        self.show_wonders_dialog(ctx, spherical_actions);
     }
 
     fn show_city_plan_dialog(&mut self, ctx: &egui::Context) {
@@ -6464,20 +6708,39 @@ fn authoring_number_stays_pending(
     response.has_focus()
 }
 
+fn localized_author_input_field(field: &'static str) -> &'static str {
+    use crate::ui::i18n::tr;
+    match field {
+        "根种子" => tr("根种子", "Seed"),
+        "初始板块数" => tr("初始板块数", "Initial Plates"),
+        "陆地占比" => tr("陆地占比", "Land Fraction"),
+        "初始大陆地壳比例" => tr("初始大陆地壳比例", "Initial Continental Crust"),
+        other => other,
+    }
+}
+
 fn activity_label(activity: TectonicActivity) -> &'static str {
+    use crate::ui::i18n::tr;
     match activity {
-        TectonicActivity::Quiet => "宁静",
-        TectonicActivity::Moderate => "适中",
-        TectonicActivity::Active => "活跃",
+        TectonicActivity::Quiet => tr("宁静", "Quiet"),
+        TectonicActivity::Moderate => tr("适中", "Moderate"),
+        TectonicActivity::Active => tr("活跃", "Active"),
     }
 }
 
 fn legacy_pipeline_label(pipeline: WorldPipeline) -> Option<&'static str> {
     use crate::ui::field::localization as text;
+    use crate::ui::i18n::tr;
     match pipeline {
         WorldPipeline::SekaiAtlas => None,
-        WorldPipeline::Formation => Some(text::FORMATION_SOURCE_LABEL),
-        WorldPipeline::LegacyFoundation => Some(text::FOUNDATION_SOURCE_LABEL),
+        WorldPipeline::Formation => Some(tr(
+            text::FORMATION_SOURCE_LABEL,
+            "Sekai Formation (Legacy Recipe)",
+        )),
+        WorldPipeline::LegacyFoundation => Some(tr(
+            text::FOUNDATION_SOURCE_LABEL,
+            "Sekai Natural Foundation (Legacy Recipe)",
+        )),
     }
 }
 
@@ -6658,14 +6921,17 @@ fn procedural_coast_unsupported(
 }
 
 fn formation_preset_label(preset: WorldFormationPreset) -> &'static str {
+    use crate::ui::i18n::tr;
     match preset {
-        WorldFormationPreset::Random => "随机（按种子）",
-        WorldFormationPreset::Continents => "多大陆",
-        WorldFormationPreset::ProceduralContinents => "程序化海岸（实验）",
-        WorldFormationPreset::Archipelago => "群岛",
-        WorldFormationPreset::Supercontinent => "超级大陆",
-        WorldFormationPreset::GreatIsland => "大岛与卫星岛",
-        WorldFormationPreset::VolcanicIslands => "火山群岛",
+        WorldFormationPreset::Random => tr("随机（按种子）", "Random (by Seed)"),
+        WorldFormationPreset::Continents => tr("多大陆", "Continents"),
+        WorldFormationPreset::ProceduralContinents => {
+            tr("程序化海岸（实验）", "Procedural Coast (Experimental)")
+        }
+        WorldFormationPreset::Archipelago => tr("群岛", "Archipelago"),
+        WorldFormationPreset::Supercontinent => tr("超级大陆", "Supercontinent"),
+        WorldFormationPreset::GreatIsland => tr("大岛与卫星岛", "Great Island"),
+        WorldFormationPreset::VolcanicIslands => tr("火山群岛", "Volcanic Islands"),
     }
 }
 
@@ -7122,6 +7388,9 @@ mod natural_app_tests {
 
     #[test]
     fn procedural_rebuild_buttons_follow_quality_changes_in_the_same_pass() {
+        let _lang_lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::world::natural::NaturalQualityProfile::{Draft, Standard};
 
         // Headless egui input exercises actual control ordering without a GPU or OS input.
@@ -7390,6 +7659,9 @@ mod natural_app_tests {
     }
 
     fn final_fix_focus_percentage(app: &mut TemplateApp, ctx: &egui::Context, continental: bool) {
+        let _lang_lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let output = authoring_keyboard_frame(app, ctx, Vec::new());
         let mut visible = Vec::new();
         for shape in &output.shapes {
@@ -7400,7 +7672,7 @@ mod natural_app_tests {
                 .iter()
                 .any(|text| text.ends_with('%') && text != "31%")
         {
-            focus_authoring_number(app, ctx, "高级");
+            focus_authoring_number(app, ctx, crate::ui::i18n::tr("高级", "Advanced"));
         }
         let output = authoring_keyboard_frame(app, ctx, Vec::new());
         let mut text = Vec::new();
@@ -7563,6 +7835,9 @@ mod natural_app_tests {
 
     #[test]
     fn final_fix_pending_status_renders_actual_surface_phase_without_observation() {
+        let _lang_lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut app = TemplateApp::default();
         let (_sender, receiver) = std::sync::mpsc::channel();
         let (_, pending) = super::prepare_pending_world_build(
@@ -7670,6 +7945,9 @@ mod natural_app_tests {
     // a renderer-only fixture cannot prove that production advances its state.
     #[test]
     fn final_fix_actual_worker_phase_is_request_owned_and_never_persisted() {
+        let _lang_lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut inputs = super::AuthorInputs {
             world_pipeline: WorldPipeline::LegacyFoundation,
             ..Default::default()
@@ -9109,6 +9387,8 @@ mod natural_app_tests {
                                 )
                                 .unwrap(),
                                 true,
+                                &[],
+                                false,
                             );
                         });
                     });
@@ -11413,6 +11693,633 @@ mod natural_app_tests {
             .unwrap();
         assert!(!app.spherical_canvas_state.thematic_fill_active());
         assert_eq!(read_summary(&app).as_deref(), Some(base_summary.as_str()));
+    }
+
+    fn create_min_atlas_app() -> TemplateApp {
+        let render_state = request_test_render_state();
+        let mut app = TemplateApp::default();
+        edit_inputs(&mut app, |inputs| {
+            inputs.world_pipeline = WorldPipeline::SekaiAtlas;
+            inputs.world_seed = 42;
+            inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
+            inputs.atlas_shape.cells = *civ_atlas_terrain::TerrainShape::CELLS_RANGE.start();
+        });
+        let candidate = app.build_atlas_candidate_sync().expect("min Draft atlas");
+        app.install_initial_spherical_candidate(
+            candidate,
+            &render_state,
+            None,
+            super::MigrationFailurePoint::None,
+        )
+        .expect("install atlas presentation");
+        app.render_state = Some(render_state);
+        app.sync_mineral_layer();
+        app
+    }
+
+    fn find_accesskit_bounds(
+        output: &egui::FullOutput,
+        zh_label: &str,
+        en_label: &str,
+    ) -> Option<egui::accesskit::Rect> {
+        output
+            .platform_output
+            .accesskit_update
+            .as_ref()?
+            .nodes
+            .iter()
+            .find(
+                |(_, node)| matches!(node.label(), Some(lbl) if lbl == zh_label || lbl == en_label),
+            )
+            .and_then(|(_, node)| node.bounds())
+    }
+
+    fn click_bounds(bounds: egui::accesskit::Rect) -> Vec<egui::Event> {
+        let pos = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    #[test]
+    fn top_bar_build_strip_at_720p_keeps_right_controls_inside_viewport() {
+        let mut app = create_cpu_published_app();
+        app.show_left_panel = false;
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let (_, pending) = super::prepare_pending_world_build(
+            WorldPipeline::LegacyFoundation,
+            MemoryStageCache::default(),
+            receiver,
+            (
+                app.authoring.begin_build(),
+                crate::engine::BuildCancellation::new(),
+            ),
+            false,
+        );
+        app.world_build = Some(pending);
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::App::update(&mut app, ctx, &mut eframe::Frame::_new_kittest());
+            },
+        );
+
+        for (zh, en) in [
+            ("取消", "Cancel"),
+            ("参数栏", "Controls"),
+            ("检视栏", "Inspector"),
+            ("搜索地名", "Search"),
+            ("浅色", "Light"),
+            ("深色", "Dark"),
+        ] {
+            let bounds = find_accesskit_bounds(&output, zh, en)
+                .unwrap_or_else(|| panic!("top-bar control {zh}/{en} must exist in accesskit"));
+            assert!(
+                bounds.x0 >= 0.0 && bounds.x1 <= 1280.0,
+                "top-bar control {zh}/{en} overflowed 1280px viewport: {bounds:?}"
+            );
+        }
+
+        // Fullscreen world-loading view must also wire its Cancel button to cancel the build.
+        let mut loading_app = TemplateApp::default();
+        let (_s2, r2) = std::sync::mpsc::channel();
+        let (_, pending2) = super::prepare_pending_world_build(
+            WorldPipeline::SekaiAtlas,
+            MemoryStageCache::default(),
+            r2,
+            (
+                loading_app.authoring.begin_build(),
+                crate::engine::BuildCancellation::new(),
+            ),
+            false,
+        );
+        loading_app.world_build = Some(pending2);
+        let load_ctx = egui::Context::default();
+        load_ctx.enable_accesskit();
+        crate::ui::theme::install_studio_theme(&load_ctx);
+        let first = load_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::App::update(&mut loading_app, ctx, &mut eframe::Frame::_new_kittest());
+            },
+        );
+        let cancel_bounds = find_accesskit_bounds(&first, "取消生成", "Cancel Build")
+            .expect("fullscreen loading cancel button must be exposed");
+        let _ = load_ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: click_bounds(cancel_bounds),
+                ..Default::default()
+            },
+            |ctx| {
+                eframe::App::update(&mut loading_app, ctx, &mut eframe::Frame::_new_kittest());
+            },
+        );
+        assert!(
+            loading_app
+                .world_build
+                .as_ref()
+                .expect("pending build slot remains until worker exits")
+                .cancellation
+                .is_cancelled(),
+            "clicking fullscreen loading Cancel Build must immediately cancel pending build"
+        );
+    }
+
+    #[test]
+    fn tier1_toolbar_state_machine_is_orthogonal_for_polities_base_and_minerals() {
+        use crate::view::CompositeOverlayLayer;
+        use crate::world::natural::circulation_mean_air_temperature_c_field_id;
+
+        let mut app = create_min_atlas_app();
+        app.show_left_panel = false;
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetHoverPanelVisible(false));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetThematicFillActive(false));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::ClearCompositeLayers);
+        app.mineral_view = crate::ui::spherical::MineralViewState::default();
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        TemplateApp::setup_fonts(&ctx);
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0));
+        let run_frame = |app: &mut TemplateApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+                },
+            )
+        };
+        let click_chip = |app: &mut TemplateApp, out: &egui::FullOutput, zh: &str, en: &str| {
+            let bounds = find_accesskit_bounds(out, zh, en)
+                .unwrap_or_else(|| panic!("Tier-1 chip {zh}/{en} must be visible"));
+            let _ = run_frame(app, click_bounds(bounds));
+            run_frame(app, Vec::new())
+        };
+
+        let mut out = run_frame(&mut app, Vec::new());
+        assert!(
+            find_accesskit_bounds(&out, "表层风", "Surface Wind").is_none(),
+            "Tier-2 flow subribbon must collapse on clean BaseMap"
+        );
+        assert!(
+            find_accesskit_bounds(&out, "陆路阻力", "Land Cost").is_none(),
+            "Tier-2 human subribbon must collapse on clean BaseMap"
+        );
+
+        // 1. Toggling Polities ON/OFF on BaseMap leaves thematic_fill_active == false
+        //    and keeps Tier-2 flow/human subribbon collapsed.
+        out = click_chip(&mut app, &out, "政权", "Polities");
+        assert!(
+            app.spherical_canvas_state
+                .composite_layers()
+                .contains(&CompositeOverlayLayer::Polities),
+            "Polities overlay must turn ON"
+        );
+        assert!(
+            !app.spherical_canvas_state.thematic_fill_active(),
+            "Polities must NOT override clean BaseMap with thematic elevation"
+        );
+        assert!(
+            find_accesskit_bounds(&out, "表层风", "Surface Wind").is_none()
+                && find_accesskit_bounds(&out, "陆路阻力", "Land Cost").is_none(),
+            "Polities overlay on BaseMap must NOT expand unrelated flow or land-cost subribbons"
+        );
+
+        // Clicking Base (素图) clears active composite overlays even when thematic fill is off.
+        out = click_chip(&mut app, &out, "素图", "Base");
+        assert!(
+            app.spherical_canvas_state.composite_layers().is_empty(),
+            "Base chip must clear residual Polities overlay"
+        );
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+
+        // 2. Toggling Polities ON while Temp is active preserves Temp thematic fill
+        //    and contextually discloses flow controls on climate views.
+        out = click_chip(&mut app, &out, "气温", "Temp");
+        assert!(app.spherical_canvas_state.thematic_fill_active());
+        assert!(
+            find_accesskit_bounds(&out, "表层风", "Surface Wind").is_some(),
+            "Climate Temp view must disclose contextual flow subribbon"
+        );
+        assert_eq!(
+            app.spherical_canvas_state.field_state().fill_field(),
+            Some(&circulation_mean_air_temperature_c_field_id())
+        );
+        out = click_chip(&mut app, &out, "政权", "Polities");
+        assert!(app
+            .spherical_canvas_state
+            .composite_layers()
+            .contains(&CompositeOverlayLayer::Polities));
+        assert!(app.spherical_canvas_state.thematic_fill_active());
+        assert_eq!(
+            app.spherical_canvas_state.field_state().fill_field(),
+            Some(&circulation_mean_air_temperature_c_field_id()),
+            "Polities toggle must preserve active Temp thematic fill"
+        );
+
+        // Clicking Base clears both Temp fill and Polities overlay in one click.
+        out = click_chip(&mut app, &out, "素图", "Base");
+        assert!(!app.spherical_canvas_state.thematic_fill_active());
+        assert!(app.spherical_canvas_state.composite_layers().is_empty());
+
+        // 3. Toggling Minerals ON then OFF restores show_deposits = false symmetrically.
+        assert!(!app.mineral_view.show_deposits);
+        out = click_chip(&mut app, &out, "矿藏", "Minerals");
+        assert!(app.mineral_view.mineral_mode);
+        assert!(app.mineral_view.show_deposits);
+        assert!(app.mineral_view.show_heatmap);
+
+        out = click_chip(&mut app, &out, "矿藏", "Minerals");
+        assert!(!app.mineral_view.mineral_mode);
+        assert!(!app.mineral_view.show_heatmap);
+        assert!(
+            !app.mineral_view.show_deposits,
+            "leaving Minerals mode must symmetrically restore show_deposits = false"
+        );
+
+        // Switching from Minerals to another thematic view (Relief) also restores show_deposits.
+        out = click_chip(&mut app, &out, "矿藏", "Minerals");
+        assert!(app.mineral_view.show_deposits);
+        let _ = click_chip(&mut app, &out, "高程", "Relief");
+        assert!(!app.mineral_view.mineral_mode);
+        assert!(
+            !app.mineral_view.show_deposits,
+            "switching from Minerals to Relief must restore show_deposits = false"
+        );
+    }
+
+    #[test]
+    fn unified_clear_and_escape_stack_prevent_cross_layer_leakage() {
+        let mut app = create_min_atlas_app();
+        let (cell, dir) = app.spherical_presentation.read_resource(|current| {
+            let surface = current.as_ref().unwrap().document().surface_for_ui();
+            (
+                crate::world::CellId::from_raw(0),
+                surface.cells()[0].centroid,
+            )
+        });
+        let pin = |app: &mut TemplateApp| {
+            app.spherical_canvas_state
+                .set_pinned_probe(Some((cell, dir)));
+            app.apply_spherical_action(SphericalCanvasAction::SelectEntity(Some(
+                crate::view::SelectedSurfaceEntity::Cell(cell),
+            )));
+            app.apply_spherical_action(SphericalCanvasAction::SetPickDirection(Some(dir)));
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        TemplateApp::setup_fonts(&ctx);
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let escape_event = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let run_frame = |app: &mut TemplateApp, events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+                },
+            )
+        };
+
+        // 1. Clicking right inspector Clear (清除) atomically clears pinned_probe + selected_entity + picked_direction.
+        pin(&mut app);
+        let out = run_frame(&mut app, Vec::new());
+        let clear_bounds = find_accesskit_bounds(&out, "清除", "Clear")
+            .expect("right inspector Clear button must be visible when pinned");
+        let _ = run_frame(&mut app, click_bounds(clear_bounds));
+        assert!(app.spherical_canvas_state.pinned_probe().is_none());
+        assert!(app
+            .spherical_canvas_state
+            .field_state()
+            .selected_entity()
+            .is_none());
+        assert!(app.spherical_canvas_state.picked_direction().is_none());
+
+        // 2. Layered Escape consumption: About -> Place Search -> Imported Mask ->
+        //    Cartography -> Wonders -> Sculpt -> Pinned selection.
+        pin(&mut app);
+        app.terrain_sculpt.active = true;
+        app.wonders.open = true;
+        app.cartography_ui.open = true;
+        app.cartography_ui.placing_points = false;
+        app.terrain_sculpt.mask_panel_open = true;
+        app.terrain_sculpt.mask_status_message = Some((false, "ready".to_owned()));
+        app.place_search.toggle();
+        app.show_about_window = true;
+        let _ = run_frame(&mut app, Vec::new());
+        assert!(app.show_about_window);
+        assert!(app.place_search.is_open());
+        assert!(app.terrain_sculpt.mask_panel_open);
+        assert!(app.cartography_ui.open);
+        assert!(app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        // Escape 1 closes About without touching lower layers.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.show_about_window);
+        assert!(app.place_search.is_open());
+        assert!(app.terrain_sculpt.mask_panel_open);
+        assert!(app.cartography_ui.open);
+        assert!(app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        // Escape 2 closes Place Search without touching Imported Mask, Cartography, Wonders, Sculpt, or pinned selection.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.place_search.is_open());
+        assert!(app.terrain_sculpt.mask_panel_open);
+        assert!(app.cartography_ui.open);
+        assert!(app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        // Escape 3 closes Imported Mask without touching Cartography, Wonders, Sculpt, or pinned selection.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.terrain_sculpt.mask_panel_open);
+        assert!(app.terrain_sculpt.mask_status_message.is_none());
+        assert!(app.cartography_ui.open);
+        assert!(app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        // Escape 4 closes Cartography window without touching Wonders, Sculpt, or pinned selection.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.cartography_ui.open);
+        assert!(app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        // Escape 5 closes Wonders without exiting Sculpt or clearing pinned selection.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.wonders.open);
+        assert!(app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+        assert!(app
+            .spherical_canvas_state
+            .field_state()
+            .selected_entity()
+            .is_some());
+
+        // Escape 6 exits Sculpt mode without clearing pinned selection.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.terrain_sculpt.active);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+        assert!(app
+            .spherical_canvas_state
+            .field_state()
+            .selected_entity()
+            .is_some());
+
+        // Escape 7 atomically clears pinned_probe, selected_entity, and picked_direction.
+        let _ = run_frame(&mut app, escape_event());
+        assert!(app.spherical_canvas_state.pinned_probe().is_none());
+        assert!(app
+            .spherical_canvas_state
+            .field_state()
+            .selected_entity()
+            .is_none());
+        assert!(app.spherical_canvas_state.picked_direction().is_none());
+
+        // 3. Cartography two-step Escape (point-placement sub-mode -> window close) preserves pinned selection until cleared.
+        pin(&mut app);
+        app.cartography_ui.open = true;
+        app.cartography_ui.placing_points = true;
+        let _ = run_frame(&mut app, Vec::new());
+        assert!(app.cartography_ui.open && app.cartography_ui.placing_points);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        let _ = run_frame(&mut app, escape_event());
+        assert!(app.cartography_ui.open && !app.cartography_ui.placing_points);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        let _ = run_frame(&mut app, escape_event());
+        assert!(!app.cartography_ui.open);
+        assert!(app.spherical_canvas_state.pinned_probe().is_some());
+
+        let _ = run_frame(&mut app, escape_event());
+        assert!(app.spherical_canvas_state.pinned_probe().is_none());
+        assert!(app
+            .spherical_canvas_state
+            .field_state()
+            .selected_entity()
+            .is_none());
+        assert!(app.spherical_canvas_state.picked_direction().is_none());
+    }
+
+    #[test]
+    fn en_us_canvas_legend_and_mineral_subribbon_emit_english_without_cjk_leak() {
+        use crate::ui::i18n::{current_language, set_language, UiLanguage};
+        use crate::view::CompositeOverlayLayer;
+        use crate::world::natural::circulation_mean_air_temperature_c_field_id;
+
+        struct LangGuard {
+            previous: UiLanguage,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl LangGuard {
+            fn set(lang: UiLanguage) -> Self {
+                let lock = crate::ui::spherical::attribution_badge_tests::UI_LANGUAGE_TEST_LOCK
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let previous = current_language();
+                set_language(lang);
+                Self {
+                    previous,
+                    _lock: lock,
+                }
+            }
+        }
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                set_language(self.previous);
+            }
+        }
+
+        let mut app = TemplateApp::default();
+        edit_inputs(&mut app, |inputs| {
+            inputs.world_pipeline = WorldPipeline::SekaiAtlas;
+            inputs.world_seed = 42;
+            inputs.formation_quality_profile = crate::world::natural::NaturalQualityProfile::Draft;
+            inputs.atlas_shape.cells = *civ_atlas_terrain::TerrainShape::CELLS_RANGE.start();
+        });
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetThematicFillActive(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SelectFill(
+                circulation_mean_air_temperature_c_field_id(),
+            ));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetFillVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetSelectedMonth(Some(6)));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::ToggleCompositeLayer(
+                CompositeOverlayLayer::Polities,
+            ));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetIsolinesVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetBordersVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetRoadsVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetWaterwaysVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetSettlementsVisible(true));
+        let _ = app
+            .spherical_canvas_state
+            .apply(SphericalCanvasAction::SetPassesVisible(true));
+        let candidate = app.build_atlas_candidate_sync().expect("min Draft atlas");
+        let published = PublishedSphericalPresentation::try_new_without_gpu_for_test(candidate)
+            .expect("publish CPU atlas");
+        app.spherical_presentation
+            .with_resource(|current| *current = Some(published));
+        app.sync_mineral_layer();
+        let mineral_layer = app
+            .active_mineral_layer_arc()
+            .expect("published atlas mineral layer");
+        let mut mineral_view = crate::ui::spherical::MineralViewState {
+            mineral_mode: true,
+            show_deposits: true,
+            show_heatmap: true,
+            show_resource_trade: true,
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        TemplateApp::setup_fonts(&ctx);
+        crate::ui::theme::install_studio_theme(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let output = {
+            let _guard = LangGuard::set(UiLanguage::EnUs);
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        crate::ui::spherical::show_mineral_subribbon(
+                            ui,
+                            &mut app.spherical_canvas_state,
+                            mineral_layer.as_ref(),
+                            &mut mineral_view,
+                        );
+                        let (rect, _) =
+                            ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                        app.spherical_presentation.read_resource(|current| {
+                            let pres = current.as_ref().unwrap();
+                            crate::ui::spherical::paint_spherical_canvas_legend(
+                                ui,
+                                pres,
+                                &app.spherical_canvas_state,
+                                rect,
+                            );
+                        });
+                        crate::ui::spherical::paint_mineral_deposits(
+                            ui,
+                            &app.spherical_canvas_state,
+                            rect,
+                            mineral_layer.as_ref(),
+                            &mineral_view,
+                        );
+                    });
+                },
+            )
+        };
+
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Monthly Air Temp · Month 7")),
+            "expected English seasonal legend title, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("0 °C Frost Line")),
+            "expected English frost line legend item, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Deposits"),
+            "expected English mineral subribbon Deposits toggle, got: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Potential Heatmap"),
+            "expected English mineral subribbon Potential Heatmap toggle, got: {texts:?}"
+        );
+        let cjk_leaks: Vec<&String> = texts
+            .iter()
+            .filter(|t| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)))
+            .collect();
+        assert!(
+            cjk_leaks.is_empty(),
+            "found leaked CJK UI strings under UiLanguage::EnUs: {cjk_leaks:?}"
+        );
     }
 }
 

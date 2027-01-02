@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::ui::i18n::{is_english, tr};
+use crate::ui::i18n::{current_language, is_english, tr, UiLanguage};
 use crate::view::PaletteId;
 use crate::world::fields::{EntityKind, FieldDomain, FieldSchema, FieldValueType, StableIdKind};
 
@@ -362,7 +362,13 @@ pub(crate) fn site_capability_reason_label(
 }
 
 pub(crate) fn localized_field_key(key: &str) -> Cow<'_, str> {
-    if is_english() {
+    localized_field_key_for_lang(current_language(), key)
+}
+
+/// Resolves a field or category localization key for an explicit [`UiLanguage`] without reading
+/// or mutating global UI language state.
+pub(crate) fn localized_field_key_for_lang(lang: UiLanguage, key: &str) -> Cow<'_, str> {
+    if lang.is_english() {
         return localized_field_key_en(key);
     }
     if let Some(tail) = key.strip_prefix(HUMAN_FIELD_PREFIX) {
@@ -506,7 +512,7 @@ pub(crate) fn localized_field_key(key: &str) -> Cow<'_, str> {
         "surface_water_kind.ocean" => "海洋",
         "surface_water_kind.lake" => "湖泊",
         "strahler_stream_order.none" => "无河道",
-        _ => return dynamic_or_fallback(key, tail),
+        _ => return dynamic_or_fallback(UiLanguage::ZhCn, key, tail),
     };
     Cow::Borrowed(label)
 }
@@ -667,15 +673,15 @@ fn localized_field_key_en(key: &str) -> Cow<'_, str> {
         "surface_water_kind.ocean" => "Ocean",
         "surface_water_kind.lake" => "Lake",
         "strahler_stream_order.none" => "No Channel",
-        _ => return dynamic_or_fallback(key, tail),
+        _ => return dynamic_or_fallback(UiLanguage::EnUs, key, tail),
     };
     Cow::Borrowed(label)
 }
 
-fn dynamic_or_fallback<'a>(key: &'a str, tail: &str) -> Cow<'a, str> {
+fn dynamic_or_fallback<'a>(lang: UiLanguage, key: &'a str, tail: &str) -> Cow<'a, str> {
     if let Some(number) = tail.strip_prefix("plate_id.plate-") {
         if exact_ascii_digits(number, 2) {
-            return Cow::Owned(if is_english() {
+            return Cow::Owned(if lang.is_english() {
                 format!("Plate {number}")
             } else {
                 format!("板块 {number}")
@@ -687,7 +693,7 @@ fn dynamic_or_fallback<'a>(key: &'a str, tail: &str) -> Cow<'a, str> {
             let order = number
                 .parse::<u16>()
                 .expect("three ASCII digits always fit in u16");
-            return Cow::Owned(if is_english() {
+            return Cow::Owned(if lang.is_english() {
                 format!("Order-{order} River")
             } else {
                 format!("{order} 级河流")
@@ -701,6 +707,7 @@ fn exact_ascii_digits(value: &str, expected_len: usize) -> bool {
     value.len() == expected_len && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn localized_domain(domain: FieldDomain) -> &'static str {
     match domain {
         FieldDomain::Global => tr("全局", "Global"),
@@ -713,6 +720,7 @@ pub(super) fn localized_domain(domain: FieldDomain) -> &'static str {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn localized_value_type(value_type: FieldValueType) -> &'static str {
     match value_type {
         FieldValueType::ScalarF32 => tr("标量", "Scalar"),
@@ -728,6 +736,7 @@ pub(super) fn localized_value_type(value_type: FieldValueType) -> &'static str {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn localized_palette(palette: PaletteId) -> &'static str {
     match palette {
         PaletteId::Sequential => tr("顺序", "Sequential"),
@@ -964,5 +973,150 @@ mod quality_advisory_tests {
         .unwrap();
         let text = climate_quality_advisory_text(&metric);
         assert!(text.contains("7.500") && text.contains("≤ 3.250"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        localized_domain, localized_field_key_for_lang, localized_palette, localized_value_type,
+    };
+    use crate::ui::i18n::UiLanguage;
+    use crate::view::PaletteId;
+    use crate::world::fields::{FieldDomain, FieldRegistry, FieldRegistryBuilder, FieldValueType};
+    use crate::world::human::register_human_habitat_schemas;
+    use crate::world::natural::{
+        natural_field_registry, register_atlas_natural_schemas, spherical_formation_field_registry,
+    };
+
+    fn all_formal_registries() -> [FieldRegistry; 3] {
+        let mut atlas_and_human = FieldRegistryBuilder::new();
+        register_atlas_natural_schemas(&mut atlas_and_human, 12).unwrap();
+        register_human_habitat_schemas(&mut atlas_and_human).unwrap();
+
+        [
+            natural_field_registry(12).unwrap(),
+            spherical_formation_field_registry(
+                12,
+                4.0 * std::f64::consts::PI * 6_371_000.0_f64.powi(2),
+            )
+            .unwrap(),
+            atlas_and_human.build().unwrap(),
+        ]
+    }
+
+    #[test]
+    fn formal_natural_field_and_category_keys_have_chinese_labels() {
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::ZhCn,
+                "field.sekai.core.natural.surface_elevation_m"
+            ),
+            "当前地表高程"
+        );
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::ZhCn,
+                "field.sekai.core.natural.boundary_kind.subduction"
+            ),
+            "俯冲"
+        );
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::ZhCn,
+                "field.sekai.core.natural.plate_id.plate-03"
+            ),
+            "板块 03"
+        );
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::ZhCn,
+                "field.sekai.core.natural.strahler_stream_order.order-004"
+            ),
+            "4 级河流"
+        );
+    }
+
+    #[test]
+    fn unknown_extension_label_keys_remain_inspectable() {
+        for lang in [UiLanguage::ZhCn, UiLanguage::EnUs] {
+            assert_eq!(
+                localized_field_key_for_lang(lang, "field.example.magic_flux"),
+                "field.example.magic_flux"
+            );
+            assert_eq!(
+                localized_field_key_for_lang(lang, "field.sekai.core.natural.plate_id.plate-bad"),
+                "field.sekai.core.natural.plate_id.plate-bad"
+            );
+        }
+    }
+
+    #[test]
+    fn every_formal_natural_field_and_category_has_a_chinese_label() {
+        for registry in all_formal_registries() {
+            for (_, schema) in registry.iter() {
+                let key = schema.display.label_key();
+                assert_ne!(
+                    localized_field_key_for_lang(UiLanguage::ZhCn, key),
+                    key,
+                    "missing Chinese label for {key}"
+                );
+                for category_key in schema.category_labels.values() {
+                    assert_ne!(
+                        localized_field_key_for_lang(UiLanguage::ZhCn, category_key),
+                        category_key.as_str(),
+                        "missing Chinese label for {category_key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_formal_natural_field_and_category_has_an_english_label() {
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::EnUs,
+                "field.sekai.core.natural.plate_id.plate-03"
+            ),
+            "Plate 03"
+        );
+        assert_eq!(
+            localized_field_key_for_lang(
+                UiLanguage::EnUs,
+                "field.sekai.core.natural.strahler_stream_order.order-004"
+            ),
+            "Order-4 River"
+        );
+        for registry in all_formal_registries() {
+            for (_, schema) in registry.iter() {
+                let key = schema.display.label_key();
+                assert_ne!(
+                    localized_field_key_for_lang(UiLanguage::EnUs, key),
+                    key,
+                    "missing English label for {key}"
+                );
+                for category_key in schema.category_labels.values() {
+                    assert_ne!(
+                        localized_field_key_for_lang(UiLanguage::EnUs, category_key),
+                        category_key.as_str(),
+                        "missing English label for {category_key}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn schema_shape_and_palette_labels_are_chinese() {
+        assert_eq!(localized_domain(FieldDomain::Global), "全局");
+        assert_eq!(localized_domain(FieldDomain::Cells), "单元格");
+        assert_eq!(localized_domain(FieldDomain::Edges), "边");
+        assert_eq!(localized_value_type(FieldValueType::ScalarF32), "标量");
+        assert_eq!(localized_value_type(FieldValueType::CategoryU32), "分类");
+        assert_eq!(localized_value_type(FieldValueType::Vector2F32), "二维向量");
+        assert_eq!(localized_palette(PaletteId::Sequential), "顺序");
+        assert_eq!(localized_palette(PaletteId::Diverging), "发散");
+        assert_eq!(localized_palette(PaletteId::Categorical), "分类");
     }
 }

@@ -597,6 +597,11 @@ impl PreparedMapLabels {
         self.candidates.get(index)
     }
 
+    /// Returns the settlement label candidates in priority order.
+    pub fn settlement_candidates(&self) -> &[MapLabelCandidate] {
+        &self.candidates[self.settlements.clone()]
+    }
+
     /// Returns a cloned label set with matching author entity name overrides applied cleanly,
     /// preserving original capitalization rules for uppercase cartographic classes.
     pub fn with_name_overrides(
@@ -877,6 +882,35 @@ impl PlacedMapLabels {
                 point[0] >= b[0] && point[0] <= b[2] && point[1] >= b[1] && point[1] <= b[3]
             })
         })
+    }
+
+    /// Returns tight canvas-local obstacle boxes `[x0, y0, x1, y1]` for every placed label
+    /// (one union box per single-line horizontal run, and per-glyph boxes for multi-line or
+    /// curved labels) so downstream map symbol layers avoid overprinting placed names.
+    pub fn obstacle_boxes(&self) -> Vec<[f64; 4]> {
+        let mut out = Vec::with_capacity(self.labels.len() * 2);
+        for label in &self.labels {
+            let glyphs = &self.glyphs[label.glyphs.clone()];
+            if glyphs.is_empty() {
+                continue;
+            }
+            if label.lines.len() == 1 {
+                let mut bounds = glyphs[0].bounds(label.font_px);
+                for g in &glyphs[1..] {
+                    let b = g.bounds(label.font_px);
+                    bounds[0] = bounds[0].min(b[0]);
+                    bounds[1] = bounds[1].min(b[1]);
+                    bounds[2] = bounds[2].max(b[2]);
+                    bounds[3] = bounds[3].max(b[3]);
+                }
+                out.push(bounds);
+            } else {
+                for g in glyphs {
+                    out.push(g.bounds(label.font_px));
+                }
+            }
+        }
+        out
     }
 
     fn push(
@@ -1207,7 +1241,8 @@ fn area_layouts(
 /// Order: capital/metropolis markers (obstacles) → territory names → seas and oceans →
 /// ranges → remaining markers (obstacles) → settlement names → river names. Settlement names
 /// are tiered by zoom: capitals and metropolises always, regional centers and towns only when
-/// `request` enables them.
+/// Places M5 labels in priority order (`polities/cultures → oceans/seas → mountain ranges →
+/// settlements → rivers`) when `request` enables them.
 ///
 /// # Arguments
 ///
@@ -1227,6 +1262,36 @@ pub fn place_map_labels(
     cell_at: impl Fn([f64; 2]) -> Option<CellId>,
     advance: impl Fn(MapLabelFont, char, f64) -> f64,
 ) -> PlacedMapLabels {
+    place_map_labels_with_obstacles(labels, request, &[], project, cell_at, advance)
+}
+
+/// Places M5 labels in priority order while avoiding pre-seeded canvas-local point-symbol
+/// `obstacles` (`[x0, y0, x1, y1]`, e.g. visible wonder emblems).
+///
+/// When a settlement marker coincides with an external obstacle (such as a city-pair portal
+/// emblem), its point-label offset radius automatically expands outside the obstacle box so
+/// neither the emblem nor the city name is occluded.
+///
+/// # Arguments
+///
+/// * `labels` - Candidates of the published world
+/// * `request` - Canvas size, scale, and visible label layers
+/// * `obstacles` - Pre-reserved canvas-local axis-aligned obstacle boxes `[x0, y0, x1, y1]`
+/// * `project` - Maps a direction to canvas-local logical px, `None` when not visible
+/// * `cell_at` - Truth-layer cell under a canvas-local point, `None` off the visible surface
+/// * `advance` - Horizontal advance (logical px) of a character in a cartographic font role
+///
+/// # Returns
+///
+/// Placed labels with their glyphs and horizontal text lines.
+pub fn place_map_labels_with_obstacles(
+    labels: &PreparedMapLabels,
+    request: &LabelPlacementRequest,
+    obstacles: &[[f64; 4]],
+    project: impl Fn(UnitVector3) -> Option<[f64; 2]>,
+    cell_at: impl Fn([f64; 2]) -> Option<CellId>,
+    advance: impl Fn(MapLabelFont, char, f64) -> f64,
+) -> PlacedMapLabels {
     let [width, height] = request.canvas_size;
     if !(width > 0.0 && height > 0.0 && request.logical_px_per_rad > 0.0) {
         return PlacedMapLabels::default();
@@ -1239,6 +1304,16 @@ pub fn place_map_labels(
         grid: CollisionGrid::new(request.canvas_size),
         out: PlacedMapLabels::default(),
     };
+
+    for &[x0, y0, x1, y1] in obstacles {
+        let cx0 = x0.max(0.0);
+        let cy0 = y0.max(0.0);
+        let cx1 = x1.min(width);
+        let cy1 = y1.min(height);
+        if cx0 < cx1 && cy0 < cy1 {
+            placer.grid.insert([cx0, cy0, cx1, cy1]);
+        }
+    }
 
     // Visible settlement symbols are obstacles (towns only once fully opaque). Area and line
     // names may overprint minor dots but not capital or metropolis emblems; settlement and
@@ -1322,6 +1397,14 @@ pub fn place_map_labels(
         if style == MapLabelStyle::RegionalCenter && !request.regional_centers {
             continue;
         }
+        let mut label_r = r;
+        for &[ox0, oy0, ox1, oy1] in obstacles {
+            if p[0] + r > ox0 && p[0] - r < ox1 && p[1] + r > oy0 && p[1] - r < oy1 {
+                let clear_rx = (ox1 - p[0]).abs().max((p[0] - ox0).abs());
+                let clear_ry = (oy1 - p[1]).abs().max((p[1] - oy0).abs());
+                label_r = label_r.max(clear_rx.max(clear_ry) + 1.0);
+            }
+        }
         let font_px = style.point_font_px();
         let tracking = font_px * style.tracking_em();
         let advances = placer.advances(index, font_px);
@@ -1329,7 +1412,14 @@ pub fn place_map_labels(
             index,
             font_px,
             AreaFit::Inside,
-            point_layouts(p, r, candidate.text.len(), &advances, font_px, tracking),
+            point_layouts(
+                p,
+                label_r,
+                candidate.text.len(),
+                &advances,
+                font_px,
+                tracking,
+            ),
         );
     }
 
@@ -1915,5 +2005,53 @@ mod tests {
         assert!(path
             .iter()
             .any(|p| central_angle(*p, centers[0]) < 3.0_f64.to_radians()));
+    }
+
+    #[test]
+    fn place_map_labels_with_obstacles_clears_colocated_wonder_badge_and_exports_boxes() {
+        let city = MapLabelCandidate {
+            target: MapLabelTarget::Settlement(SettlementId::new(7)),
+            anchor_cell: CellId::from_raw(0),
+            style: MapLabelStyle::Metropolis,
+            text: "Murini".to_owned(),
+            direction: dir(0.0, 0.0),
+            path: Vec::new(),
+            extent_rad: 0.0,
+            marker_radius_px: 4.0,
+        };
+        let prepared = PreparedMapLabels::from_groups([
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![city],
+            Vec::new(),
+        ]);
+        // Co-located 24x24 wonder badge centered right on the city at (400, 300).
+        let wonder_badge = [388.0, 288.0, 412.0, 312.0];
+        let placed = place_map_labels_with_obstacles(
+            &prepared,
+            &request(),
+            &[wonder_badge],
+            project,
+            |_| Some(CellId::from_raw(0)),
+            advance,
+        );
+        assert_eq!(
+            placed.labels.len(),
+            1,
+            "co-located city name must still place"
+        );
+        let boxes = placed.obstacle_boxes();
+        assert_eq!(boxes.len(), 1);
+        let b = boxes[0];
+        let overlaps_badge = b[0] < wonder_badge[2]
+            && wonder_badge[0] < b[2]
+            && b[1] < wonder_badge[3]
+            && wonder_badge[1] < b[3];
+        assert!(
+            !overlaps_badge,
+            "city label box {b:?} must step outside co-located wonder badge {wonder_badge:?}"
+        );
     }
 }

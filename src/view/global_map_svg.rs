@@ -26,14 +26,13 @@ use super::map_labels::{
     PreparedMapLabels, REGIONAL_LABEL_MIN_PX_PER_RAD,
 };
 use super::palette::{
-    mineral_category_rgb, mineral_category_shape, mineral_grade_marker_scale, place_label_colors,
-    terrain_water_color, MineralMarkerShape, GLOBAL_MAP_EXPORT_PALETTE,
-    HYPSOMETRIC_DISPLAY_RADIUS_M, MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA,
-    MINERAL_MARKER_SHADOW_RGBA, POLITY_BORDER_CORE_LINEAR, RESOURCE_CHOKEPOINT_RING_RGBA,
-    RESOURCE_MINING_SPUR_RGBA, RESOURCE_TRADE_CORRIDOR_CASING_RGBA,
-    RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA, RESOURCE_TRADE_CORRIDOR_INTL_RGBA,
-    ROAD_TRUNK_CORE_LINEAR, SETTLEMENT_CAPITAL_FILL_LINEAR, SETTLEMENT_CAPITAL_OUTLINE_LINEAR,
-    WATERWAY_SEA_MAJOR_LINEAR,
+    mineral_category_rgb, mineral_category_shape, mineral_grade_marker_scale, terrain_water_color,
+    MineralMarkerShape, GLOBAL_MAP_EXPORT_PALETTE, HYPSOMETRIC_DISPLAY_RADIUS_M,
+    MINERAL_MARKER_BONANZA_RING_RGBA, MINERAL_MARKER_RIM_RGBA, MINERAL_MARKER_SHADOW_RGBA,
+    POLITY_BORDER_CORE_LINEAR, RESOURCE_CHOKEPOINT_RING_RGBA, RESOURCE_MINING_SPUR_RGBA,
+    RESOURCE_TRADE_CORRIDOR_CASING_RGBA, RESOURCE_TRADE_CORRIDOR_DOMESTIC_RGBA,
+    RESOURCE_TRADE_CORRIDOR_INTL_RGBA, ROAD_TRUNK_CORE_LINEAR, SETTLEMENT_CAPITAL_FILL_LINEAR,
+    SETTLEMENT_CAPITAL_OUTLINE_LINEAR, WATERWAY_SEA_MAJOR_LINEAR,
 };
 use super::spherical_mesh::RiverPolylineSegment;
 use super::spherical_picking::SphericalEntityLocator;
@@ -486,6 +485,7 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
         }
     }
 
+    let light_parchment_base = is_light_parchment_backdrop(input);
     if opts.show_place_labels {
         if let Some(labels) = input.map_labels {
             let overridden = input
@@ -493,11 +493,18 @@ pub fn render_global_map_svg(input: &GlobalMapSvgInput<'_>, opts: &GlobalMapSvgO
                 .filter(|c| !c.name_overrides.is_empty())
                 .map(|c| labels.with_name_overrides(&c.name_overrides));
             let active_labels = overridden.as_ref().unwrap_or(labels);
-            write_place_labels(&mut out, active_labels, input.locator, opts, &layout);
+            write_place_labels(
+                &mut out,
+                active_labels,
+                input.locator,
+                opts,
+                &layout,
+                light_parchment_base,
+            );
         }
     }
     if let Some(cartography) = input.cartography.filter(|c| !c.inscriptions.is_empty()) {
-        write_custom_inscriptions(&mut out, cartography, opts, &layout);
+        write_custom_inscriptions(&mut out, cartography, opts, &layout, light_parchment_base);
     }
     let _ = writeln!(out, "</g>");
     if layout.is_viewport {
@@ -1523,12 +1530,36 @@ fn write_mineral_deposits(
     let _ = writeln!(out, "</g>");
 }
 
+/// Detects whether `input` renders an opaque light-parchment Base Map backdrop rather than dark
+/// shaded hypsometric relief or a dark thematic heatmap, matching live-canvas label contrast.
+fn is_light_parchment_backdrop(input: &GlobalMapSvgInput<'_>) -> bool {
+    let Some(overlay) = input.composite_overlay else {
+        return false;
+    };
+    let cell_count = overlay.len() / COMPOSITE_SLOTS_PER_CELL;
+    if cell_count == 0 {
+        return false;
+    }
+    let mut land_luma_sum = 0.0_f64;
+    for cell in 0..cell_count {
+        let land = overlay[cell * COMPOSITE_SLOTS_PER_CELL];
+        let ocean = overlay[cell * COMPOSITE_SLOTS_PER_CELL + 1];
+        if land[3] < 0.999 || ocean[3] < 0.999 {
+            return false;
+        }
+        land_luma_sum +=
+            0.2126 * f64::from(land[0]) + 0.7152 * f64::from(land[1]) + 0.0722 * f64::from(land[2]);
+    }
+    (land_luma_sum / (cell_count as f64)) >= 0.40
+}
+
 fn write_place_labels(
     out: &mut String,
     labels: &PreparedMapLabels,
     locator: &SphericalEntityLocator,
     opts: &GlobalMapSvgOptions,
     layout: &MapLayout,
+    light_parchment_base: bool,
 ) {
     let request = LabelPlacementRequest {
         canvas_size: [layout.map_w, layout.map_h],
@@ -1568,7 +1599,7 @@ fn write_place_labels(
         let Some(candidate) = labels.candidate(label.candidate) else {
             continue;
         };
-        let colors = place_label_colors(label.style);
+        let colors = super::place_label_colors_for_backdrop(label.style, light_parchment_base);
         let ink = rgba_css(colors.ink);
         let halo = rgba_css(colors.halo);
         let (family, italic, weight) = svg_font_attrs(label.style.font());
@@ -1616,6 +1647,7 @@ fn write_custom_inscriptions(
     cartography: &AuthorCartographyEdits,
     opts: &GlobalMapSvgOptions,
     layout: &MapLayout,
+    light_parchment_base: bool,
 ) {
     let tier = super::cartography::zoom_tier_from_px_per_rad(layout.px_per_rad);
     let font_scale = f64::from(layout.stroke_scale()).max(0.85);
@@ -1644,8 +1676,10 @@ fn write_custom_inscriptions(
         ) else {
             continue;
         };
-        let ink = rgba_css(placed.colors.ink);
-        let halo = rgba_css(placed.colors.halo);
+        let colors =
+            super::inscription_colors_for_backdrop(ins.preset, ins.color_rgb, light_parchment_base);
+        let ink = rgba_css(colors.ink);
+        let halo = rgba_css(colors.halo);
         let (family, italic, weight) = svg_font_attrs(placed.font);
         let halo_w = (placed.font_px * 0.22).clamp(1.5, 3.2);
         for glyph in &placed.glyphs {

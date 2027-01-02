@@ -7,7 +7,7 @@
 
 use crate::view::human_overlay::anchored_spherical_chaikin;
 use crate::view::map_labels::{MapLabelFont, MapLabelStyle};
-use crate::view::palette::{place_label_colors, PlaceLabelColors};
+use crate::view::palette::{place_label_colors_for_backdrop, PlaceLabelColors};
 use crate::world::human::{InscriptionPreset, MapInscription};
 use crate::world::spatial::UnitVector3;
 
@@ -55,13 +55,24 @@ pub const fn inscription_preset_font(preset: InscriptionPreset) -> MapLabelFont 
     inscription_preset_style(preset).font()
 }
 
-/// Returns the ink, halo, and drop-shadow colors for an inscription (honoring `color_rgb` override
-/// while preserving palette-consistent halo and shadow).
+/// Returns the dark-relief ink, halo, and drop-shadow colors for an inscription (honoring
+/// `color_rgb` override while preserving palette-consistent halo and shadow).
 pub(crate) fn inscription_colors(
     preset: InscriptionPreset,
     color_rgb: Option<[u8; 3]>,
 ) -> PlaceLabelColors {
-    let mut colors = place_label_colors(inscription_preset_style(preset));
+    inscription_colors_for_backdrop(preset, color_rgb, false)
+}
+
+/// Returns backdrop-adaptive ink, halo, and drop-shadow colors for an inscription (honoring
+/// `color_rgb` override while adapting default ink and micro-halo to `light_parchment_base`).
+pub(crate) fn inscription_colors_for_backdrop(
+    preset: InscriptionPreset,
+    color_rgb: Option<[u8; 3]>,
+    light_parchment_base: bool,
+) -> PlaceLabelColors {
+    let mut colors =
+        place_label_colors_for_backdrop(inscription_preset_style(preset), light_parchment_base);
     if let Some([r, g, b]) = color_rgb {
         colors.ink = [r, g, b, 245];
     }

@@ -28,8 +28,8 @@
     <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
     <link rel="manifest" href="manifest.json">
     <link rel="apple-touch-icon" href="assets/icon_ios_touch_192.png">
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4F2ED">
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#12151B">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ECF2F8">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0E1621">
 
     <style>
         html {
@@ -38,14 +38,14 @@
         }
 
         body {
-            background: #F4F2ED;
-            color: #1B2028;
+            background: #ECF2F8;
+            color: #182636;
         }
 
         @media (prefers-color-scheme: dark) {
             body {
-                background: #12151B;
-                color: #ECEFF4;
+                background: #0E1621;
+                color: #ECF2FA;
             }
         }
 
@@ -99,6 +99,16 @@
             line-height: 1.6;
         }
 
+        .centered > p {
+            margin: 0 0 4px 0;
+            font-size: 15px;
+        }
+
+        .centered > .sub {
+            margin: 0 0 12px 0;
+        }
+
+        .centered .sub,
         .web-notice .sub {
             opacity: 0.72;
             font-size: 12px;
@@ -143,9 +153,8 @@
 
     <!-- the loading spinner will be removed in main.rs -->
     <div class="centered" id="loading_text">
-        <p style="font-size:15px; margin-bottom:12px;">
-            正在加载 Sekai…
-        </p>
+        <p>正在加载 Sekai…</p>
+        <p class="sub">Loading Sekai…</p>
         <div class="lds-dual-ring"></div>
     </div>
 
@@ -164,7 +173,8 @@
             var loading = document.getElementById('loading_text');
             if (loading) {
                 loading.innerHTML =
-                    '<p style="font-size:15px; margin-bottom:12px;">正在启用多线程运行环境…</p>' +
+                    '<p>正在启用多线程运行环境…</p>' +
+                    '<p class="sub">Enabling multithreaded runtime…</p>' +
                     '<div class="lds-dual-ring"></div>';
             }
         }

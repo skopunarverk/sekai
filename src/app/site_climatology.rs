@@ -232,6 +232,11 @@ impl SiteClimatologyPanel {
         Some((&site.effective_outline, site.requested_outline.as_deref()))
     }
 
+    /// Returns whether a site climatology anchor cell is currently set.
+    pub(crate) const fn has_anchor(&self) -> bool {
+        self.anchor.is_some()
+    }
+
     /// Draws the panel for the published world and the current selection.
     pub(crate) fn show(
         &mut self,
@@ -453,8 +458,9 @@ impl SiteClimatologyPanel {
         let p = crate::ui::theme::palette(ui);
         ui.label(
             egui::RichText::new(format!(
-                "{}：{}",
+                "{}{}{}",
                 tr(SITE_FINGERPRINT_LABEL, "Fingerprint"),
+                tr("：", ": "),
                 site.fingerprint_hex
             ))
             .monospace()
@@ -544,7 +550,11 @@ fn write_export(
         Ok(None) => return None,
         Err(err) => {
             return Some((
-                format!("{}：{err}", tr("无法分配导出路径", "Export path error")),
+                format!(
+                    "{}{}{err}",
+                    tr("无法分配导出路径", "Export path error"),
+                    tr("：", ": "),
+                ),
                 None,
             ));
         }
@@ -561,7 +571,11 @@ fn write_export(
                 )
             }
             Err(error) => (
-                format!("{}：{error}", tr("写入失败", "Export failed")),
+                format!(
+                    "{}{}{error}",
+                    tr("写入失败", "Export failed"),
+                    tr("：", ": ")
+                ),
                 None,
             ),
         },

@@ -420,8 +420,8 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
         |ui| {
             ui.label(
                 egui::RichText::new(format!(
-                    "{}：{}",
-                    tr("求解器", "Solver"),
+                    "{}{}",
+                    tr("求解器：", "Solver: "),
                     text::atlas_climate_quality_label(
                         document.quality_profile(),
                         document.climate_face_resolution(),
@@ -536,10 +536,12 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                 tr("水热收支账本", "Water & Energy Budget"),
                 |ui| {
                     let budget = snapshot.climate().budget_report();
+                    let colon = tr("：", ": ");
+                    let sep = tr("｜", " · ");
                     ui.label(format!(
-                        "{}：{} {:.3} {}｜{} {:.3} {}",
-                        text::P4_PRECIPITATION_REFERENCE_LABEL,
-                        text::P4_GLOBAL_DAILY_MEAN_LABEL,
+                        "{}{colon}{} {:.3} {}{sep}{} {:.3} {}",
+                        tr(text::P4_PRECIPITATION_REFERENCE_LABEL, "Precipitation"),
+                        tr(text::P4_GLOBAL_DAILY_MEAN_LABEL, "Global mean"),
                         budget.precipitation_global_mean_mm_day(),
                         text::P4_WATER_FLUX_UNIT,
                         text::P4_EVAPORATION_MINUS_PRECIPITATION_LABEL,
@@ -548,8 +550,8 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                         text::P4_WATER_FLUX_UNIT,
                     ));
                     ui.label(format!(
-                        "{}：{:.2e}｜{} {:.1} {}｜{} {:.1} {}",
-                        text::P4_RELATIVE_CLOSURE_ERROR_LABEL,
+                        "{}{colon}{:.2e}{sep}{} {:.1} {}{sep}{} {:.1} {}",
+                        tr(text::P4_RELATIVE_CLOSURE_ERROR_LABEL, "Closure error"),
                         budget.evaporation_precipitation_relative_imbalance(),
                         text::P4_ASR_LABEL,
                         budget.absorbed_shortwave_global_mean_w_m2(),
@@ -559,11 +561,11 @@ pub(super) fn show_summary(ui: &mut egui::Ui, document: &AtlasFieldDocument) {
                         text::P4_RADIATIVE_FLUX_UNIT,
                     ));
                     ui.label(format!(
-                        "{}：{:+.3} {}｜{}：{:.3}",
+                        "{}{colon}{:+.3} {}{sep}{}{colon}{:.3}",
                         text::P4_TOA_NET_LABEL,
                         budget.toa_net_radiation_global_mean_w_m2(),
                         text::P4_RADIATIVE_FLUX_UNIT,
-                        text::P4_PLANETARY_ALBEDO_LABEL,
+                        tr(text::P4_PLANETARY_ALBEDO_LABEL, "Planetary albedo"),
                         budget.planetary_albedo_global_mean(),
                     ));
                 },

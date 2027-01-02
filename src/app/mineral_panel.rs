@@ -235,10 +235,12 @@ fn show_mineral_editor_body(
                 view.show_deposits = false;
                 view.mineral_mode = false;
                 view.show_heatmap = false;
+                view.pins_before_mineral_mode = None;
             } else {
                 view.show_deposits = true;
                 view.mineral_mode = true;
                 view.show_heatmap = true;
+                view.pins_before_mineral_mode = None;
             }
             outcome.overlay_dirty = true;
         }
@@ -259,12 +261,20 @@ fn show_mineral_editor_body(
             .id_salt("mineral_json_scroll")
             .max_height(130.0)
             .show(ui, |ui| {
-                ui.add(
+                let json_resp = ui.add(
                     egui::TextEdit::multiline(&mut editor.json_buffer)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY)
                         .desired_rows(6),
                 );
+                if json_resp.has_focus() {
+                    outcome.any_focused = true;
+                }
+                if (json_resp.has_focus() || json_resp.lost_focus())
+                    && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    outcome.escape_pressed = true;
+                }
             });
         ui.horizontal(|ui| {
             if ui.small_button(tr("从当前刷新", "Refresh")).clicked() {
@@ -280,8 +290,9 @@ fn show_mineral_editor_body(
                         editor.status_message = Some((
                             true,
                             format!(
-                                "{}：{err}",
-                                tr("当前配置未通过校验", "Catalog validation failed")
+                                "{}{}{err}",
+                                tr("当前配置未通过校验", "Catalog validation failed"),
+                                tr("：", ": "),
                             ),
                         ));
                     }
@@ -314,8 +325,10 @@ fn show_mineral_editor_body(
                         ));
                     }
                     Err(err) => {
-                        editor.status_message =
-                            Some((true, format!("{}：{err}", tr("导入失败", "Import failed"))));
+                        editor.status_message = Some((
+                            true,
+                            format!("{}{}{err}", tr("导入失败", "Import failed"), tr("：", ": "),),
+                        ));
                     }
                 }
             }
@@ -336,8 +349,9 @@ fn show_mineral_editor_body(
             ui.colored_label(
                 theme::rgb(p.status_error),
                 egui::RichText::new(format!(
-                    "{}：{err}",
-                    tr("配置校验未通过", "Catalog validation failed")
+                    "{}{}{err}",
+                    tr("配置校验未通过", "Catalog validation failed"),
+                    tr("：", ": "),
                 ))
                 .size(10.5),
             );
@@ -371,8 +385,7 @@ fn show_mineral_editor_body(
                     outcome.overlay_dirty = true;
                 }
             }
-            let swatch_color =
-                egui::Color32::from_rgb(spec.color_srgb[0], spec.color_srgb[1], spec.color_srgb[2]);
+            let swatch_color = theme::rgb(spec.color_srgb);
             let (swatch_rect, _) =
                 ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
             ui.painter().rect_filled(swatch_rect, 2.5, swatch_color);
@@ -503,9 +516,9 @@ fn track_widget_response(
     }
     if resp.has_focus() {
         outcome.any_focused = true;
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            outcome.escape_pressed = true;
-        }
+    }
+    if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        outcome.escape_pressed = true;
     }
     if resp.dragged() {
         outcome.any_dragged = true;

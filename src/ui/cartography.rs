@@ -13,7 +13,12 @@ use crate::{
         spherical::SphericalCanvasState,
         theme::{self, DomainAccent},
     },
-    view::{layout_map_inscription, zoom_tier_from_px_per_rad, PlacedInscription},
+    view::{
+        inscription_colors, inscription_colors_for_backdrop, layout_map_inscription,
+        zoom_tier_from_px_per_rad, PlacedInscription, CARTOGRAPHY_GUIDE_CURVE_RGBA,
+        CARTOGRAPHY_HANDLE_FILL_SRGB, CARTOGRAPHY_HINT_PILL_BG_RGBA,
+        CARTOGRAPHY_HINT_PILL_BORDER_SRGB,
+    },
     world::{
         human::{
             AuthorCartographyEdits, InscriptionPreset, MapInscription, INSCRIPTION_ANGLE_DEG_RANGE,
@@ -127,6 +132,7 @@ pub(crate) fn paint_cartography_canvas_overlay(
     rect: Rect,
     ui_state: &mut CartographyUiState,
     edits: &AuthorCartographyEdits,
+    dark_mineral_backdrop: bool,
 ) -> CartographyOutcome {
     let outcome = CartographyOutcome::default();
     let canvas_size = [f64::from(rect.width()), f64::from(rect.height())];
@@ -134,6 +140,7 @@ pub(crate) fn paint_cartography_canvas_overlay(
     let logical_px_per_rad =
         state.current_view_px_per_rad(canvas_size, pixels_per_point) / pixels_per_point;
     let current_tier = zoom_tier_from_px_per_rad(logical_px_per_rad);
+    let light_parchment = !state.thematic_fill_active() && !dark_mineral_backdrop;
     let project = |dir| state.project_direction_to_screen(dir, canvas_size);
     let painter = ui.painter_at(rect);
 
@@ -162,7 +169,9 @@ pub(crate) fn paint_cartography_canvas_overlay(
                 },
             )
         });
-        if let Some(placed) = placed {
+        if let Some(mut placed) = placed {
+            placed.colors =
+                inscription_colors_for_backdrop(ins.preset, ins.color_rgb, light_parchment);
             if is_selected {
                 paint_guide_curve(&painter, rect, &placed.guide_points, &ins.points, project);
             }
@@ -200,7 +209,9 @@ pub(crate) fn paint_cartography_canvas_overlay(
                 },
             )
         });
-        if let Some(placed) = placed {
+        if let Some(mut placed) = placed {
+            placed.colors =
+                inscription_colors_for_backdrop(draft_ins.preset, None, light_parchment);
             paint_guide_curve(
                 &painter,
                 rect,
@@ -216,6 +227,7 @@ pub(crate) fn paint_cartography_canvas_overlay(
 
     // 3. Top-center floating hint pill while point-placement mode is active (click capture lives
     //    inside `interact_spherical_canvas_with_sculpt` so panning/orbiting keeps working smoothly).
+    let hint_offset_id = egui::Id::new("sekai_cartography_hint_offset_y");
     if ui_state.open && ui_state.placing_points {
         let hint = if is_english() {
             format!(
@@ -229,15 +241,16 @@ pub(crate) fn paint_cartography_canvas_overlay(
             )
         };
         let galley = painter.layout_no_wrap(hint, FontId::proportional(11.5), Color32::WHITE);
-        let pill_rect = Rect::from_center_size(
-            Pos2::new(rect.center().x, rect.min.y + 24.0),
-            galley.size() + egui::vec2(20.0, 10.0),
+        let pill_size = galley.size() + egui::vec2(20.0, 10.0);
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(rect.center().x - pill_size.x * 0.5, rect.min.y + 12.0),
+            pill_size,
         );
         painter.rect(
             pill_rect,
             CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(18, 28, 38, 224),
-            Stroke::new(1.0_f32, Color32::from_rgb(104, 178, 224)),
+            theme::rgba(CARTOGRAPHY_HINT_PILL_BG_RGBA),
+            Stroke::new(1.0_f32, theme::rgb(CARTOGRAPHY_HINT_PILL_BORDER_SRGB)),
             egui::StrokeKind::Inside,
         );
         painter.galley(
@@ -245,6 +258,13 @@ pub(crate) fn paint_cartography_canvas_overlay(
             galley,
             Color32::WHITE,
         );
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(hint_offset_id, pill_rect.height() + 12.0);
+        });
+    } else {
+        ui.ctx().data_mut(|d| {
+            d.remove_temp::<f32>(hint_offset_id);
+        });
     }
 
     outcome
@@ -258,14 +278,13 @@ fn paint_placed_inscription(painter: &egui::Painter, rect: Rect, placed: &Placed
         egui::vec2(0.6, 0.6),
     ];
     const DROP_SHADOW_OFFSET: egui::Vec2 = egui::vec2(0.0, 0.9);
-    let rgba = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
     let font = FontId::new(
         placed.font_px as f32,
         egui::FontFamily::Name(std::sync::Arc::from(placed.font.family_name())),
     );
-    let ink = rgba(placed.colors.ink);
-    let halo = rgba(placed.colors.halo);
-    let shadow = rgba(placed.colors.shadow);
+    let ink = theme::rgba(placed.colors.ink);
+    let halo = theme::rgba(placed.colors.halo);
+    let shadow = theme::rgba(placed.colors.shadow);
 
     for glyph in &placed.glyphs {
         if glyph.ch.is_whitespace() {
@@ -307,7 +326,7 @@ fn paint_guide_curve<P: Fn(UnitVector3) -> Option<[f64; 2]>>(
             .collect();
         painter.add(egui::Shape::line(
             pts,
-            Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(64, 168, 224, 175)),
+            Stroke::new(1.25_f32, theme::rgba(CARTOGRAPHY_GUIDE_CURVE_RGBA)),
         ));
     }
     paint_control_handles(painter, rect, control_points, project);
@@ -319,6 +338,7 @@ fn paint_control_handles<P: Fn(UnitVector3) -> Option<[f64; 2]>>(
     control_points: &[[f32; 3]],
     project: P,
 ) {
+    let handle_fill = theme::rgb(CARTOGRAPHY_HANDLE_FILL_SRGB);
     for (idx, p) in control_points.iter().enumerate() {
         let Ok(dir) = UnitVector3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) else {
             continue;
@@ -330,7 +350,7 @@ fn paint_control_handles<P: Fn(UnitVector3) -> Option<[f64; 2]>>(
         painter.circle(
             center,
             5.0,
-            Color32::from_rgb(38, 128, 196),
+            handle_fill,
             Stroke::new(1.5_f32, Color32::WHITE),
         );
         painter.text(
@@ -338,7 +358,7 @@ fn paint_control_handles<P: Fn(UnitVector3) -> Option<[f64; 2]>>(
             egui::Align2::LEFT_BOTTOM,
             format!("{}", idx + 1),
             FontId::proportional(10.0),
-            Color32::from_rgb(38, 128, 196),
+            handle_fill,
         );
     }
 }
@@ -356,62 +376,87 @@ pub(crate) fn show_cartography_window(
     }
 
     let mut open = ui_state.open;
-    egui::Window::new(tr("地名改名与曲线嵌字", "Map Labels & Renames"))
-        .id(egui::Id::new("sekai_author_cartography_window"))
-        .open(&mut open)
-        .collapsible(true)
-        .resizable(true)
-        .default_pos([1270.0, 116.0])
-        .default_width(356.0)
-        .default_height(460.0)
-        .show(ctx, |ui| {
-            let p = theme::palette(ui);
-            theme::segmented_group(ui, |ui| {
-                let ins_label = if is_english() {
-                    format!("Curved Labels ({})", edits.inscriptions.len())
-                } else {
-                    format!("曲线嵌字 ({})", edits.inscriptions.len())
-                };
-                if theme::segmented_tab(
-                    ui,
-                    ui_state.tab == CartographyTab::Inscriptions,
-                    &ins_label,
-                    DomainAccent::Primary,
-                    None,
-                )
-                .clicked()
-                {
-                    ui_state.tab = CartographyTab::Inscriptions;
-                }
-                let ren_label = if is_english() {
-                    format!("Entity Renames ({})", edits.name_overrides.len())
-                } else {
-                    format!("实体改名 ({})", edits.name_overrides.len())
-                };
-                if theme::segmented_tab(
-                    ui,
-                    ui_state.tab == CartographyTab::Renames,
-                    &ren_label,
-                    DomainAccent::Terrain,
-                    None,
-                )
-                .clicked()
-                {
-                    ui_state.tab = CartographyTab::Renames;
-                    ui_state.placing_points = false;
+    if !ctx.wants_keyboard_input()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        if ui_state.placing_points {
+            ui_state.placing_points = false;
+        } else {
+            open = false;
+        }
+    }
+    if open {
+        let screen = ctx.screen_rect();
+        let raw_avail = ctx.available_rect();
+        let avail = if raw_avail.width() >= 320.0 && raw_avail.height() >= 240.0 {
+            raw_avail
+        } else {
+            screen.shrink(12.0)
+        };
+        let win_w = 356.0_f32;
+        let win_h = 440.0_f32.min((screen.height() - 96.0).max(300.0));
+        let default_x = (avail.right() - win_w - 14.0).max(avail.left() + 12.0);
+        let default_y = (avail.top() + 56.0).max(64.0);
+        egui::Window::new(tr("地名改名与曲线嵌字", "Map Labels & Renames"))
+            .id(egui::Id::new("sekai_author_cartography_window"))
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_pos([default_x, default_y])
+            .default_width(win_w)
+            .default_height(win_h)
+            .max_height((screen.height() - 64.0).max(300.0))
+            .vscroll(true)
+            .constrain_to(screen.shrink(8.0))
+            .show(ctx, |ui| {
+                let p = theme::palette(ui);
+                theme::segmented_group(ui, |ui| {
+                    let ins_label = if is_english() {
+                        format!("Curved Labels ({})", edits.inscriptions.len())
+                    } else {
+                        format!("曲线嵌字 ({})", edits.inscriptions.len())
+                    };
+                    if theme::segmented_tab(
+                        ui,
+                        ui_state.tab == CartographyTab::Inscriptions,
+                        &ins_label,
+                        DomainAccent::Primary,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        ui_state.tab = CartographyTab::Inscriptions;
+                    }
+                    let ren_label = if is_english() {
+                        format!("Entity Renames ({})", edits.name_overrides.len())
+                    } else {
+                        format!("实体改名 ({})", edits.name_overrides.len())
+                    };
+                    if theme::segmented_tab(
+                        ui,
+                        ui_state.tab == CartographyTab::Renames,
+                        &ren_label,
+                        DomainAccent::Terrain,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        ui_state.tab = CartographyTab::Renames;
+                        ui_state.placing_points = false;
+                    }
+                });
+                ui.add_space(6.0);
+
+                match ui_state.tab {
+                    CartographyTab::Inscriptions => {
+                        show_inscriptions_tab(ui, ui_state, edits, &mut outcome, p);
+                    }
+                    CartographyTab::Renames => {
+                        show_renames_tab(ui, ui_state, edits, selected_entities, &mut outcome, p);
+                    }
                 }
             });
-            ui.add_space(6.0);
-
-            match ui_state.tab {
-                CartographyTab::Inscriptions => {
-                    show_inscriptions_tab(ui, ui_state, edits, &mut outcome, p);
-                }
-                CartographyTab::Renames => {
-                    show_renames_tab(ui, ui_state, edits, selected_entities, &mut outcome, p);
-                }
-            }
-        });
+    }
 
     if !open {
         ui_state.open = false;
@@ -522,7 +567,8 @@ fn show_inscriptions_tab(
                             ui_state.draft_points.clear();
                             ui_state.draft_text.clear();
                             ui_state.placing_points = false;
-                            outcome.commit_edits = Some(("添加地图嵌字".to_owned(), next));
+                            outcome.commit_edits =
+                                Some((tr("添加地图嵌字", "Add map label").to_owned(), next));
                         }
                         Err(err) => outcome.error_message = Some(err.to_string()),
                     }
@@ -549,7 +595,8 @@ fn show_inscriptions_tab(
                                 let mut next = edits.clone();
                                 next.remove_inscription(&selected_id);
                                 ui_state.selected_inscription_id = None;
-                                outcome.commit_edits = Some(("删除地图嵌字".to_owned(), next));
+                                outcome.commit_edits =
+                                    Some((tr("删除地图嵌字", "Delete map label").to_owned(), next));
                             }
                             if let Some(dir) = working.anchor_direction() {
                                 if ui.small_button(tr("定位", "Locate")).clicked() {
@@ -685,9 +732,7 @@ fn show_inscriptions_tab(
                                     .changed()
                                 {
                                     working.color_rgb = if custom_on {
-                                        let base =
-                                            crate::view::inscription_colors(working.preset, None)
-                                                .ink;
+                                        let base = inscription_colors(working.preset, None).ink;
                                         Some([base[0], base[1], base[2]])
                                     } else {
                                         None
@@ -706,7 +751,8 @@ fn show_inscriptions_tab(
                 let mut next = edits.clone();
                 next.upsert_inscription(working);
                 if next.validate().is_ok() {
-                    outcome.commit_edits = Some(("调整地图嵌字".to_owned(), next));
+                    outcome.commit_edits =
+                        Some((tr("调整地图嵌字", "Edit map label").to_owned(), next));
                 }
             }
             ui.add_space(6.0);
@@ -733,6 +779,7 @@ fn show_inscriptions_tab(
         );
     } else {
         egui::ScrollArea::vertical()
+            .id_salt("sekai_saved_inscriptions_scroll")
             .max_height(160.0)
             .show(ui, |ui| {
                 for ins in &edits.inscriptions {
@@ -830,7 +877,10 @@ fn show_renames_tab(
                                 next.set_override(ent.key.clone(), trimmed);
                             }
                             if next.validate().is_ok() {
-                                outcome.commit_edits = Some(("覆盖实体地名".to_owned(), next));
+                                outcome.commit_edits = Some((
+                                    tr("覆盖实体地名", "Rename map entity").to_owned(),
+                                    next,
+                                ));
                             }
                         }
                         if current_applied.is_some()
@@ -839,7 +889,8 @@ fn show_renames_tab(
                             *buf = ent.original_name.clone();
                             let mut next = edits.clone();
                             next.remove_override(&ent.key);
-                            outcome.commit_edits = Some(("恢复默认地名".to_owned(), next));
+                            outcome.commit_edits =
+                                Some((tr("恢复默认地名", "Reset entity name").to_owned(), next));
                         }
                     });
                     ui.label(
@@ -870,7 +921,10 @@ fn show_renames_tab(
                 let mut next = edits.clone();
                 next.name_overrides.clear();
                 ui_state.rename_buffers.clear();
-                outcome.commit_edits = Some(("清空全部自定义地名".to_owned(), next));
+                outcome.commit_edits = Some((
+                    tr("清空全部自定义地名", "Clear all entity renames").to_owned(),
+                    next,
+                ));
             }
         });
     });
@@ -884,6 +938,7 @@ fn show_renames_tab(
         ui.add_space(4.0);
         let q = ui_state.override_filter.trim().to_lowercase();
         egui::ScrollArea::vertical()
+            .id_salt("sekai_name_overrides_scroll")
             .max_height(160.0)
             .show(ui, |ui| {
                 for (key, name) in &edits.name_overrides {
@@ -905,7 +960,10 @@ fn show_renames_tab(
                                 let mut next = edits.clone();
                                 next.remove_override(key);
                                 ui_state.rename_buffers.remove(key);
-                                outcome.commit_edits = Some(("移除自定义地名".to_owned(), next));
+                                outcome.commit_edits = Some((
+                                    tr("移除自定义地名", "Remove entity rename").to_owned(),
+                                    next,
+                                ));
                             }
                         });
                     });
@@ -956,5 +1014,100 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             show_cartography_window(ctx, &mut ui_state, &edits, &selected);
         });
+    }
+
+    #[test]
+    fn cartography_window_consumes_escape_in_two_layers() {
+        let ctx = egui::Context::default();
+        let mut ui_state = CartographyUiState {
+            open: true,
+            placing_points: true,
+            ..CartographyUiState::default()
+        };
+        let edits = AuthorCartographyEdits::default();
+        let escape_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // 1st Escape exits point-placement sub-mode, keeps window open, and consumes Escape.
+        let mut leaked = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let _ = show_cartography_window(ctx, &mut ui_state, &edits, &[]);
+            leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!leaked, "first Escape must be consumed by placing_points");
+        assert!(ui_state.open, "window must stay open on first Escape");
+        assert!(
+            !ui_state.placing_points,
+            "placing_points must exit on first Escape"
+        );
+
+        // 2nd Escape closes the window and consumes Escape.
+        let mut leaked = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let _ = show_cartography_window(ctx, &mut ui_state, &edits, &[]);
+            leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(
+            !leaked,
+            "second Escape must be consumed by window dismissal"
+        );
+        assert!(!ui_state.open, "window must close on second Escape");
+    }
+
+    #[test]
+    fn cartography_window_stays_inside_720p_screen_rect_and_respects_sidebars() {
+        let ctx = egui::Context::default();
+        let mut ui_state = CartographyUiState {
+            open: true,
+            ..CartographyUiState::default()
+        };
+        let mut edits = AuthorCartographyEdits::default();
+        edits.upsert_inscription(MapInscription::from_preset(
+            "ins_1".to_owned(),
+            "Endless Sea".to_owned(),
+            InscriptionPreset::Ocean,
+            vec![[1.0, 0.0, 0.0], [0.866_025_4, 0.5, 0.0]],
+        ));
+        ui_state.selected_inscription_id = Some("ins_1".to_owned());
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::left("test_left_sidebar")
+                        .exact_width(284.0)
+                        .show(ctx, |_| {});
+                    egui::SidePanel::right("test_right_inspector")
+                        .exact_width(300.0)
+                        .show(ctx, |_| {});
+                    let _ = show_cartography_window(ctx, &mut ui_state, &edits, &[]);
+                },
+            );
+        }
+
+        let area_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("sekai_author_cartography_window")))
+            .expect("cartography window area rect");
+        let bounds = screen.shrink(8.0);
+        assert!(
+            bounds.contains_rect(area_rect),
+            "cartography window exceeded 720p constrained bounds: {area_rect:?} vs {bounds:?}"
+        );
+        assert!(
+            area_rect.left() >= 284.0 && area_rect.right() <= 980.0,
+            "cartography window overlapped open side panels on 720p: {area_rect:?}"
+        );
     }
 }

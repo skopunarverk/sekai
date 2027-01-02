@@ -79,11 +79,64 @@ pub(crate) const SITE_REQUESTED_FOOTPRINT_SRGB: [u8; 3] = [255, 255, 255];
 
 /// Linear-space color for the 0 °C freezing isotherm edge overlay (muted glacial ice-blue).
 pub const FROST_ISOLINE_LINEAR: [f32; 4] = [0.74, 0.84, 0.90, 0.86];
+/// Backdrop shadow sRGBA for the 0 °C freezing isotherm swatch in floating UI legends.
+pub const FROST_ISOLINE_SHADOW_RGBA: [u8; 4] = [44, 62, 78, 125];
 /// Linear-space color for 1,500 m / 3,000 m highland elevation contours (subtle warm sepia).
 pub const ELEVATION_CONTOUR_LINEAR: [f32; 4] = [0.16, 0.13, 0.10, 0.46];
 pub(crate) const FROST_ISOLINE_WIDTH_PX: f32 = 1.75;
 pub(crate) const ELEVATION_CONTOUR_WIDTH_PX: f32 = 1.05;
 pub(crate) const ELEVATION_CONTOUR_LEVELS_M: [f32; 2] = [1_500.0, 3_000.0];
+
+/// Translucent sRGBA stroke for regular latitude/longitude graticule lines on the live canvas.
+pub const GRATICULE_GRID_RGBA: [u8; 4] = [220, 224, 226, 48];
+/// Translucent sRGBA stroke for the equator on the live canvas.
+pub const GRATICULE_EQUATOR_RGBA: [u8; 4] = [228, 218, 190, 112];
+/// Translucent sRGBA stroke for the Tropics of Cancer and Capricorn on the live canvas.
+pub const GRATICULE_TROPIC_RGBA: [u8; 4] = [216, 198, 162, 82];
+/// Translucent sRGBA stroke for the Arctic and Antarctic polar circles on the live canvas.
+pub const GRATICULE_POLAR_RGBA: [u8; 4] = [186, 208, 220, 88];
+
+/// Returns the canonical sRGB accent triple for each interactive terrain sculpting brush mode.
+///
+/// # Arguments
+///
+/// * `op` - Author terrain brush operation
+///
+/// # Returns
+///
+/// Opaque 8-bit sRGB `[r, g, b]` color used by brush cursors, chips, and stroke badges.
+pub const fn terrain_brush_op_srgb(op: crate::world::natural::TerrainBrushOp) -> [u8; 3] {
+    use crate::world::natural::TerrainBrushOp;
+    match op {
+        TerrainBrushOp::RaiseLand => [208, 106, 52],
+        TerrainBrushOp::LowerSea => [42, 128, 185],
+        TerrainBrushOp::MountainRidge => [142, 86, 186],
+        TerrainBrushOp::FlattenPlateau => [46, 150, 130],
+        TerrainBrushOp::SmoothRelief => [104, 120, 142],
+    }
+}
+
+/// Dark casing sRGBA beneath the live unapplied shoreline preview contour during terrain sculpting.
+pub const SCULPT_PREVIEW_SHORE_SHADOW_RGBA: [u8; 4] = [18, 24, 34, 175];
+/// Luminous amber-gold sRGBA stroke for the live unapplied shoreline preview contour.
+pub const SCULPT_PREVIEW_SHORE_RGBA: [u8; 4] = [245, 198, 84, 235];
+/// Warm amber sRGBA outline for an imported terrain mask before rebuild application.
+pub const SCULPT_MASK_OUTLINE_UNAPPLIED_RGBA: [u8; 4] = [240, 178, 56, 215];
+/// Soft seafoam-jade sRGBA outline for an imported terrain mask already baked into the world.
+pub const SCULPT_MASK_OUTLINE_APPLIED_RGBA: [u8; 4] = [110, 195, 165, 130];
+/// Warm parchment-sand sRGB land swatch in imported terrain mask preview thumbnails.
+pub const SCULPT_MASK_THUMB_LAND_SRGB: [u8; 3] = [203, 178, 134];
+/// Deep marine-slate sRGB sea swatch in imported terrain mask preview thumbnails.
+pub const SCULPT_MASK_THUMB_SEA_SRGB: [u8; 3] = [35, 74, 109];
+
+/// Translucent dark slate sRGBA fill for the floating point-placement hint pill in cartography mode.
+pub const CARTOGRAPHY_HINT_PILL_BG_RGBA: [u8; 4] = [18, 28, 38, 224];
+/// Crisp sky-blue sRGB border stroke for the floating point-placement hint pill in cartography mode.
+pub const CARTOGRAPHY_HINT_PILL_BORDER_SRGB: [u8; 3] = [104, 178, 224];
+/// Translucent cerulean sRGBA stroke for active curved-inscription editor guide splines.
+pub const CARTOGRAPHY_GUIDE_CURVE_RGBA: [u8; 4] = [64, 168, 224, 175];
+/// Opaque azure sRGB fill for interactive control-point handles on curved map inscriptions.
+pub const CARTOGRAPHY_HANDLE_FILL_SRGB: [u8; 3] = [38, 128, 196];
 
 /// Linear-space fill color for M1 mountain-pass flat diamond markers (neutral warm stone).
 pub const PASS_MARKER_FILL_LINEAR: [f32; 4] = [0.76, 0.72, 0.64, 0.92];
@@ -370,6 +423,13 @@ pub(crate) struct UiThemePalette {
     pub(crate) legend_bg: [u8; 4],
     pub(crate) legend_border: [u8; 4],
     pub(crate) legend_zero_tick: [u8; 3],
+    /// Soft elevation shadow color for floating studio windows.
+    pub window_shadow_rgba: [u8; 4],
+    /// Soft elevation shadow color for menus and popovers.
+    pub popup_shadow_rgba: [u8; 4],
+    /// Translucent warm surface fill for floating unapplied-edit banners.
+    #[allow(dead_code)]
+    pub draft_banner_bg_rgba: [u8; 4],
 }
 
 /// Light, airy sunlit cartographic studio palette (product default).
@@ -389,8 +449,8 @@ pub(crate) const UI_THEME_LIGHT: UiThemePalette = UiThemePalette {
     ink_secondary: [71, 91, 114],
     ink_muted: [118, 138, 160],
     ink_on_accent: [255, 255, 255],
-    accent_primary: [18, 122, 226],
-    accent_primary_hover: [12, 106, 204],
+    accent_primary: [14, 114, 214],
+    accent_primary_hover: [10, 98, 192],
     accent_primary_soft: [230, 243, 255],
     status_ok: [18, 148, 102],
     status_ok_soft: [228, 248, 240],
@@ -409,6 +469,9 @@ pub(crate) const UI_THEME_LIGHT: UiThemePalette = UiThemePalette {
     legend_bg: [255, 255, 255, 236],
     legend_border: [195, 212, 228, 210],
     legend_zero_tick: [24, 38, 54],
+    window_shadow_rgba: [24, 52, 86, 22],
+    popup_shadow_rgba: [24, 52, 86, 20],
+    draft_banner_bg_rgba: [255, 250, 242, 244],
 };
 
 /// Refined twilight dark palette with vivid domain accents.
@@ -427,7 +490,7 @@ pub(crate) const UI_THEME_DARK: UiThemePalette = UiThemePalette {
     ink_primary: [236, 243, 250],
     ink_secondary: [182, 198, 216],
     ink_muted: [128, 149, 173],
-    ink_on_accent: [255, 255, 255],
+    ink_on_accent: [8, 16, 28],
     accent_primary: [58, 158, 252],
     accent_primary_hover: [84, 174, 255],
     accent_primary_soft: [28, 56, 88],
@@ -448,6 +511,9 @@ pub(crate) const UI_THEME_DARK: UiThemePalette = UiThemePalette {
     legend_bg: [20, 30, 44, 232],
     legend_border: [86, 114, 148, 140],
     legend_zero_tick: [255, 255, 255],
+    window_shadow_rgba: [0, 6, 14, 100],
+    popup_shadow_rgba: [0, 6, 14, 96],
+    draft_banner_bg_rgba: [30, 26, 22, 238],
 };
 
 /// Dark-plate brand icon colors from the Sköpunarverk standard brand palette
@@ -1636,19 +1702,164 @@ const PLACE_LABEL_RANGE_COLORS: PlaceLabelColors = PlaceLabelColors {
     shadow: [10, 7, 5, 152],
 };
 
-/// Returns the sRGBA ink, micro-halo, and drop-shadow colors for a place-name style.
+const PLACE_LABEL_PARCHMENT_POLITY_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [40, 20, 28, 248],
+    halo: [232, 220, 198, 82],
+    shadow: [238, 228, 208, 46],
+};
+const PLACE_LABEL_PARCHMENT_CULTURE_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [62, 38, 18, 242],
+    halo: [232, 220, 198, 78],
+    shadow: [238, 228, 208, 44],
+};
+const PLACE_LABEL_PARCHMENT_CAPITAL_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [22, 16, 14, 252],
+    halo: [234, 223, 202, 92],
+    shadow: [240, 230, 212, 52],
+};
+const PLACE_LABEL_PARCHMENT_METROPOLIS_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [30, 24, 20, 246],
+    halo: [232, 221, 200, 84],
+    shadow: [238, 228, 210, 48],
+};
+const PLACE_LABEL_PARCHMENT_REGIONAL_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [44, 36, 30, 236],
+    halo: [232, 221, 200, 76],
+    shadow: [238, 228, 210, 42],
+};
+const PLACE_LABEL_PARCHMENT_TOWN_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [56, 48, 40, 224],
+    halo: [232, 221, 200, 68],
+    shadow: [238, 228, 210, 38],
+};
+const PLACE_LABEL_PARCHMENT_RANGE_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [58, 40, 26, 236],
+    halo: [232, 220, 198, 76],
+    shadow: [238, 228, 208, 42],
+};
+const PLACE_LABEL_PARCHMENT_RIVER_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [16, 62, 96, 240],
+    halo: [226, 226, 214, 78],
+    shadow: [234, 234, 224, 44],
+};
+const PLACE_LABEL_PARCHMENT_SEA_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [14, 46, 74, 234],
+    halo: [137, 172, 200, 76],
+    shadow: [148, 182, 208, 42],
+};
+const PLACE_LABEL_PARCHMENT_OCEAN_COLORS: PlaceLabelColors = PlaceLabelColors {
+    ink: [12, 40, 66, 224],
+    halo: [137, 172, 200, 72],
+    shadow: [148, 182, 208, 40],
+};
+
+/// Returns the dark-relief sRGBA ink, micro-halo, and drop-shadow colors for a place-name style.
 pub(crate) const fn place_label_colors(style: MapLabelStyle) -> PlaceLabelColors {
-    match style {
-        MapLabelStyle::Polity => PLACE_LABEL_POLITY_COLORS,
-        MapLabelStyle::Culture => PLACE_LABEL_CULTURE_COLORS,
-        MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_COLORS,
-        MapLabelStyle::Metropolis => PLACE_LABEL_METROPOLIS_COLORS,
-        MapLabelStyle::RegionalCenter => PLACE_LABEL_REGIONAL_COLORS,
-        MapLabelStyle::Town => PLACE_LABEL_TOWN_COLORS,
-        MapLabelStyle::Sea => PLACE_LABEL_SEA_COLORS,
-        MapLabelStyle::Ocean => PLACE_LABEL_OCEAN_COLORS,
-        MapLabelStyle::River => PLACE_LABEL_RIVER_COLORS,
-        MapLabelStyle::Range => PLACE_LABEL_RANGE_COLORS,
+    place_label_colors_for_backdrop(style, false)
+}
+
+/// Returns backdrop-adaptive sRGBA ink, micro-halo, and drop-shadow colors for a place-name style
+/// (Imhof 1975; Brewer 2016 figure-ground lettering contrast).
+///
+/// When `light_parchment_base` is `true` (warm-parchment Base Map without dark thematic relief),
+/// returns editorial dark espresso, sepia, and abyssal-blue inks with subtle warm-ivory/pale-sea
+/// micro-halos; otherwise returns luminous ivory and mist-cerulean inks for dark shaded relief.
+pub(crate) const fn place_label_colors_for_backdrop(
+    style: MapLabelStyle,
+    light_parchment_base: bool,
+) -> PlaceLabelColors {
+    if light_parchment_base {
+        match style {
+            MapLabelStyle::Polity => PLACE_LABEL_PARCHMENT_POLITY_COLORS,
+            MapLabelStyle::Culture => PLACE_LABEL_PARCHMENT_CULTURE_COLORS,
+            MapLabelStyle::Capital => PLACE_LABEL_PARCHMENT_CAPITAL_COLORS,
+            MapLabelStyle::Metropolis => PLACE_LABEL_PARCHMENT_METROPOLIS_COLORS,
+            MapLabelStyle::RegionalCenter => PLACE_LABEL_PARCHMENT_REGIONAL_COLORS,
+            MapLabelStyle::Town => PLACE_LABEL_PARCHMENT_TOWN_COLORS,
+            MapLabelStyle::Sea => PLACE_LABEL_PARCHMENT_SEA_COLORS,
+            MapLabelStyle::Ocean => PLACE_LABEL_PARCHMENT_OCEAN_COLORS,
+            MapLabelStyle::River => PLACE_LABEL_PARCHMENT_RIVER_COLORS,
+            MapLabelStyle::Range => PLACE_LABEL_PARCHMENT_RANGE_COLORS,
+        }
+    } else {
+        match style {
+            MapLabelStyle::Polity => PLACE_LABEL_POLITY_COLORS,
+            MapLabelStyle::Culture => PLACE_LABEL_CULTURE_COLORS,
+            MapLabelStyle::Capital => PLACE_LABEL_CAPITAL_COLORS,
+            MapLabelStyle::Metropolis => PLACE_LABEL_METROPOLIS_COLORS,
+            MapLabelStyle::RegionalCenter => PLACE_LABEL_REGIONAL_COLORS,
+            MapLabelStyle::Town => PLACE_LABEL_TOWN_COLORS,
+            MapLabelStyle::Sea => PLACE_LABEL_SEA_COLORS,
+            MapLabelStyle::Ocean => PLACE_LABEL_OCEAN_COLORS,
+            MapLabelStyle::River => PLACE_LABEL_RIVER_COLORS,
+            MapLabelStyle::Range => PLACE_LABEL_RANGE_COLORS,
+        }
+    }
+}
+
+#[cfg(test)]
+mod place_label_backdrop_tests {
+    use super::*;
+
+    fn srgb_relative_luminance([r, g, b]: [u8; 3]) -> f64 {
+        let to_lin = |c: u8| {
+            let s = f64::from(c) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * to_lin(r) + 0.7152 * to_lin(g) + 0.0722 * to_lin(b)
+    }
+
+    fn contrast_ratio(l1: f64, l2: f64) -> f64 {
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn parchment_place_label_inks_achieve_strong_contrast_on_base_map_land_and_sea() {
+        let land_luma = 0.2126 * f64::from(BASE_MAP_LAND_LINEAR[0])
+            + 0.7152 * f64::from(BASE_MAP_LAND_LINEAR[1])
+            + 0.0722 * f64::from(BASE_MAP_LAND_LINEAR[2]);
+        let ocean_luma = 0.2126 * f64::from(BASE_MAP_OCEAN_LINEAR[0])
+            + 0.7152 * f64::from(BASE_MAP_OCEAN_LINEAR[1])
+            + 0.0722 * f64::from(BASE_MAP_OCEAN_LINEAR[2]);
+
+        for style in [
+            MapLabelStyle::Polity,
+            MapLabelStyle::Culture,
+            MapLabelStyle::Capital,
+            MapLabelStyle::Metropolis,
+            MapLabelStyle::RegionalCenter,
+            MapLabelStyle::Town,
+            MapLabelStyle::Range,
+            MapLabelStyle::River,
+        ] {
+            assert_eq!(
+                place_label_colors(style),
+                place_label_colors_for_backdrop(style, false)
+            );
+            let [r, g, b, _] = place_label_colors_for_backdrop(style, true).ink;
+            let cr = contrast_ratio(srgb_relative_luminance([r, g, b]), land_luma);
+            assert!(
+                cr >= 6.5,
+                "parchment land label {style:?} contrast {cr:.2} fell below 6.5:1"
+            );
+        }
+
+        for style in [MapLabelStyle::Sea, MapLabelStyle::Ocean] {
+            assert_eq!(
+                place_label_colors(style),
+                place_label_colors_for_backdrop(style, false)
+            );
+            let [r, g, b, _] = place_label_colors_for_backdrop(style, true).ink;
+            let cr = contrast_ratio(srgb_relative_luminance([r, g, b]), ocean_luma);
+            assert!(
+                cr >= 6.0,
+                "parchment marine label {style:?} contrast {cr:.2} fell below 6.0:1"
+            );
+        }
     }
 }
 

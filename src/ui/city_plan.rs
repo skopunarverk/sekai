@@ -143,10 +143,14 @@ impl CityPlanViewerState {
             settlement_id,
             anchor_override,
         ) else {
-            self.last_error = Some(format!(
-                "无法读取聚落 #{} 周边的地形和道路",
-                settlement_id.raw()
-            ));
+            self.last_error = Some(if is_english() {
+                format!(
+                    "Could not read terrain and roads around settlement #{}",
+                    settlement_id.raw()
+                )
+            } else {
+                format!("无法读取聚落 #{} 周边的地形和道路", settlement_id.raw())
+            });
             self.plan = None;
             self.open = true;
             return;
@@ -198,6 +202,12 @@ impl CityPlanViewerState {
         if !self.open {
             return;
         }
+        if !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.open = false;
+            return;
+        }
 
         let title = match &self.plan {
             Some(p) => {
@@ -216,14 +226,30 @@ impl CityPlanViewerState {
             None => tr("局部城图", "Local City Plan").to_owned(),
         };
 
+        let bounds = ctx.screen_rect().shrink(8.0);
+        let style = ctx.style();
+        let frame = egui::Frame::window(&style);
+        let title_height = style
+            .spacing
+            .interact_size
+            .y
+            .max(egui::TextStyle::Heading.resolve(&style).size)
+            + frame.inner_margin.sum().y
+            + frame.stroke.width;
+        let max_size =
+            (bounds.size() - frame.total_margin().sum() - vec2(0.0, title_height)).max(Vec2::ZERO);
+        let default_size = vec2(1020.0, 680.0).min(max_size);
         let mut open = self.open;
         egui::Window::new(title)
             .id(egui::Id::new("sekai_m6_city_plan_window"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(vec2(1020.0, 680.0))
-            .min_size(vec2(640.0, 480.0))
+            .default_pos(bounds.center() - (default_size + bounds.size() - max_size) * 0.5)
+            .default_size(default_size)
+            .min_size(vec2(640.0, 480.0).min(default_size))
+            .max_size(max_size)
+            .constrain_to(bounds)
             .show(ctx, |ui| {
                 self.show_window_contents(ctx, ui);
             });
@@ -237,8 +263,9 @@ impl CityPlanViewerState {
             ui.colored_label(
                 theme::rgb(ui_palette.status_error),
                 format!(
-                    "{}：{err}",
-                    tr("城图生成失败", "City plan generation failed")
+                    "{}{}{err}",
+                    tr("城图生成失败", "City plan generation failed"),
+                    tr("：", ": ")
                 ),
             );
             return;
@@ -790,9 +817,8 @@ fn show_city_dossier_panel(
                         ""
                     };
                     ui.label(
-                        egui::RichText::new(format!(
-                            "· {}（{tier_tag}{border_tag}）",
-                            road.label_zh()
+                        egui::RichText::new(localized_incoming_road_line(
+                            road, tier_tag, border_tag, en,
                         ))
                         .size(10.8)
                         .color(theme::rgb(ui_palette.ink_primary)),
@@ -874,8 +900,9 @@ fn show_city_dossier_panel(
                 ui.add_space(3.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}：{}",
+                        "{}{}{}",
                         tr("主要地标", "Landmarks"),
+                        tr("：", ": "),
                         lm_names.join(" · ")
                     ))
                     .size(10.6)
@@ -925,7 +952,7 @@ fn ward_links(
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
+    theme::rgb(c)
 }
 
 fn rgba(c: [u8; 4]) -> Color32 {
@@ -946,7 +973,7 @@ fn rasterize_terrain_image(
         rasterize_city_plan_terrain_rgb(plan, show_hillshade, show_unbuildable_slope, show_zones);
     let pixels = rgb_bytes
         .chunks_exact(3)
-        .map(|c| Color32::from_rgb(c[0], c[1], c[2]))
+        .map(|c| theme::rgb([c[0], c[1], c[2]]))
         .collect();
     ColorImage {
         size: [plan.grid_width, plan.grid_height],
@@ -1243,7 +1270,11 @@ fn export_city_plan_svg(
         Ok(None) => return None,
         Err(err) => {
             return Some((
-                format!("{}：{err}", tr("无法分配导出路径", "Export path error")),
+                format!(
+                    "{}{}{err}",
+                    tr("无法分配导出路径", "Export path error"),
+                    tr("：", ": ")
+                ),
                 None,
             ));
         }
@@ -1254,12 +1285,21 @@ fn export_city_plan_svg(
             Ok(()) => {
                 let abs = std::path::absolute(&path).unwrap_or(path);
                 (
-                    format!("{}：{}", tr("已导出 SVG", "Exported SVG"), abs.display()),
+                    format!(
+                        "{}{}{}",
+                        tr("已导出 SVG", "Exported SVG"),
+                        tr("：", ": "),
+                        abs.display()
+                    ),
                     Some(abs),
                 )
             }
             Err(err) => (
-                format!("{}：{err}", tr("SVG 导出失败", "SVG export failed")),
+                format!(
+                    "{}{}{err}",
+                    tr("SVG 导出失败", "SVG export failed"),
+                    tr("：", ": ")
+                ),
                 None,
             ),
         },
@@ -1301,7 +1341,11 @@ fn export_city_plan_png(
         Ok(None) => return None,
         Err(err) => {
             return Some((
-                format!("{}：{err}", tr("无法分配导出路径", "Export path error")),
+                format!(
+                    "{}{}{err}",
+                    tr("无法分配导出路径", "Export path error"),
+                    tr("：", ": ")
+                ),
                 None,
             ));
         }
@@ -1313,12 +1357,21 @@ fn export_city_plan_png(
             Ok(()) => {
                 let abs = std::path::absolute(&path).unwrap_or(path);
                 (
-                    format!("{}：{}", tr("已导出 PNG", "Exported PNG"), abs.display()),
+                    format!(
+                        "{}{}{}",
+                        tr("已导出 PNG", "Exported PNG"),
+                        tr("：", ": "),
+                        abs.display()
+                    ),
                     Some(abs),
                 )
             }
             Err(err) => (
-                format!("{}：{err}", tr("PNG 导出失败", "PNG export failed")),
+                format!(
+                    "{}{}{err}",
+                    tr("PNG 导出失败", "PNG export failed"),
+                    tr("：", ": ")
+                ),
                 None,
             ),
         },
@@ -1410,6 +1463,44 @@ fn localized_culture_archetype(a: crate::world::human::CultureArchetype) -> &'st
         CultureArchetype::Maritime => "Maritime",
         CultureArchetype::Woodland => "Woodland",
     }
+}
+
+fn localized_incoming_road_line(
+    road: &crate::world::human::IncomingMacroRoad,
+    tier_tag: &str,
+    border_tag: &str,
+    english: bool,
+) -> String {
+    if !english {
+        return format!("· {}（{tier_tag}{border_tag}）", road.label_zh());
+    }
+    if let Some(dest) = &road.destination_name_zh {
+        return format!("· To {dest} ({tier_tag}{border_tag})");
+    }
+    let deg = road.bearing_rad.to_degrees().rem_euclid(360.0);
+    let dir = if !(22.5..337.5).contains(&deg) {
+        "East"
+    } else if deg < 67.5 {
+        "Southeast"
+    } else if deg < 112.5 {
+        "South"
+    } else if deg < 157.5 {
+        "Southwest"
+    } else if deg < 202.5 {
+        "West"
+    } else if deg < 247.5 {
+        "Northwest"
+    } else if deg < 292.5 {
+        "North"
+    } else {
+        "Northeast"
+    };
+    let kind = match road.tier {
+        crate::world::human::RouteTier::Trunk => "Highway",
+        crate::world::human::RouteTier::Regional => "Trade Road",
+        _ => "Local Road",
+    };
+    format!("· {dir} {kind} ({tier_tag}{border_tag})")
 }
 
 fn localized_city_zone_label(zone_zh: &str) -> &str {
@@ -1543,5 +1634,58 @@ mod tests {
             localized_city_zone_label_for_lang(CityBuildingZone::Merchant.label_zh(), false),
             "商肆街区"
         );
+    }
+
+    #[test]
+    fn city_plan_window_fits_inside_720p_and_escape_dismisses_and_consumes() {
+        let mut viewer = super::CityPlanViewerState::new();
+        viewer.open = true;
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    viewer.show_window(ctx);
+                },
+            );
+        }
+
+        let area_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("sekai_m6_city_plan_window")))
+            .expect("city plan window area rect");
+        let bounds = screen.shrink(8.0);
+        assert!(
+            bounds.contains_rect(area_rect),
+            "city plan window exceeded 720p constrained bounds: {area_rect:?} vs {bounds:?}"
+        );
+
+        let mut leaked = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                viewer.show_window(ctx);
+                leaked = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            },
+        );
+        assert!(
+            !leaked,
+            "Escape must be consumed when closing city plan window"
+        );
+        assert!(!viewer.open, "city plan window must close on Escape");
     }
 }

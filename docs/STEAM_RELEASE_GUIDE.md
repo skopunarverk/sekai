@@ -91,10 +91,11 @@ Sekai 链接了 `crates/civ-atlas-terrain`（移植自 `guaner-334/civ-atlas`，
 > Free, open-source spherical world & atlas generator for worldbuilders, tabletop RPG GMs, and indie devs. Generate physically grounded terrain, 12-month climates, ocean currents, civilizations, languages, and local city plans in seconds—exportable as HD PNG, vector SVG, and 16-bit heightmaps.
 
 **About This Software:**
-> **Sekai** is a free, open-source (AGPL-3.0) procedural fantasy world and atlas generator built in Rust with `wgpu`. Instead of painting continents by hand, Sekai generates an entire coherent planet from a single verified spherical model—complete with climate, hydrology, mineral geology, civilizations, procedural languages, and on-demand local city plans.
+> **Sekai** is a free, open-source (AGPL-3.0) procedural fantasy world and atlas studio built in Rust with `wgpu`. Generate an entire coherent planet from a seed—or sculpt continents on the 2D map and 3D globe and import PNG/JPEG contour or heightmap masks—backed by a single verified spherical model with climate, hydrology, mineral geology, civilizations, procedural languages, and on-demand local city plans.
 >
 > **Key Features**
 > - **2D Equal Earth & 3D Globe from One Source of Truth**: Switch seamlessly between Equal Earth, Equirectangular, and an interactive 3D globe with continuous coastline LOD refinement as you zoom in.
+> - **Interactive Spherical Sculpting, Mask Import & Cartographic Lettering**: Sculpt land, sea straits, mountain ridges, and plateaus directly in 2D/3D, import PNG/JPEG contour or heightmap masks that trigger full climate/hydrology/civilization recalculation, rename entities in place, and draw curved map inscriptions—complete with Undo/Redo and desktop shortcuts (`Ctrl+N/O/S/Shift+S`, `Ctrl+Z/Y`, `Ctrl+K` place search, `[` / `]` brush radius, layered `Esc`).
 > - **Fast Physical Climate & Hydrology**: Wind-driven ocean gyres (warm/cold currents), 12-month seasonal temperature/precipitation/snowpack, monsoon reversal, orographic rain shadows, Peel Köppen climate zones, Whittaker biomes, rivers, and lakes.
 > - **Living Human Geography (M1–M6)**: Habitability & mountain passes, tiered settlements, overland roads, maritime & inland river trade lanes, sovereign polities & culture spheres, mineral deposits & strategic resource trade corridors, plus procedural bilingual place names.
 > - **On-Demand Local City Plans**: Click any settlement to generate a terrain-adaptive medieval/fantasy city map with walls, waterfront quays, curved blocks, parks, landmarks, and named districts.
@@ -105,7 +106,7 @@ Sekai 链接了 `crates/civ-atlas-terrain`（移植自 `guaner-334/civ-atlas`，
 >   - **V4 Site Climatology JSON**: Monthly meteorology, radiation, and coastal ocean tables for game worlds.
 > - **100% Free & Open Source**: No subscriptions, no DRM, no restrictions on commercial use of your generated maps. Full source code available on GitHub under GNU AGPL-3.0.
 >
-> *Note: Sekai is a procedural world & atlas generator rather than a manual brush painting editor.*
+> *Note: Sekai is a worldbuilding & cartographic atlas studio (terrain sculpting and imported masks feed directly into spherical physical and human-geography recalculation) rather than a real-time 3D first-person game engine, predictive weather simulator, or freehand political-border paint program.*
 
 ### 中文版（简体中文商店文案）
 
@@ -117,6 +118,7 @@ Sekai 链接了 `crates/civ-atlas-terrain`（移植自 `guaner-334/civ-atlas`，
 >
 > **核心特色**
 > - **2D / 3D 同源呈现与连续海岸细化**：在 Equal Earth 等面积投影、等距圆柱与 3D 球体间无缝切换，缩放时按真实地形床面连续细化海岸、岛链与河口。
+> - **交互式球面地形塑形、轮廓导入与曲线嵌字**：支持在 2D 地图与 3D 球体上直接用笔刷造陆、开凿海峡、刻画山脊，或导入 PNG/JPEG 黑白轮廓与灰度高度图（注入真值层重算完整气候、水系与文明疆界），支持原地改名、贝塞尔曲线嵌字以及桌面生产力快捷键（`Ctrl+N/O/S/Shift+S`、`Ctrl+Z/Y` 撤销重做、`Ctrl+K` 地名搜索、`[` / `]` 调节笔刷半径、`Esc` 逐层退出）。
 > - **物理驱动的 12 个月季节气候与水文**：涵盖 Stommel 暖/寒洋流、1–12 月季节动画、季风反转、地形雨与背风雨影、Peel 柯本气候、Whittaker 植被带与完整流域河网。
 > - **从自然延伸到文明的人文地理**：宜居度与山脉关隘、分级聚落、陆/河/海多式联运航道、国家疆域与生态文化圈、矿藏分布与跨国资源商路，以及按文化音系生成的双语地名注记。
 > - **按需生成局部地形城图**：点击任意聚落即可按真实周边地形与水岸实时推演城墙、驳岸、街区建筑、林地与实名坊区。
@@ -127,7 +129,7 @@ Sekai 链接了 `crates/civ-atlas-terrain`（移植自 `guaner-334/civ-atlas`，
 >   - **V4 站点气候 JSON**：为独立游戏提供精确的 12 个月气象、辐射与沿海海洋表。
 > - **永久免费、完全开源、产物自由商用**：无订阅、无 DRM，你用 Sekai 生成的地图、城图、高度图与数据可自由用于小说、跑团与商业游戏。
 >
-> *说明：Sekai 定位为程序化世界与制图生成器，并非手动画笔绘图软件。*
+> *说明：Sekai 定位为物理自洽的世界观与制图集创作工具（交互式地形笔刷与导入轮廓均注入真值层重算气候、水文与文明因果），并非实时第一人称 3D 游戏引擎、预测级气象模拟器或脱离地理因果的手绘国界涂鸦软件。*
 
 ---
 

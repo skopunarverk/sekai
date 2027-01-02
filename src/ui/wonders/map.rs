@@ -36,6 +36,30 @@ fn arc(a: UnitVector3, b: UnitVector3) -> [UnitVector3; ARC_SAMPLES] {
     points
 }
 
+fn route_midpoint_on_canvas(
+    state: &SphericalCanvasState,
+    rect: Rect,
+    size: [f64; 2],
+    points: &[UnitVector3],
+) -> (Vec<[[f64; 2]; 2]>, Option<Pos2>) {
+    let to_pos = |p: [f64; 2]| rect.min + vec2(p[0] as f32, p[1] as f32);
+    let mut segments = state.project_polyline_to_screen(points, size);
+    segments.retain(|s| Rect::from_two_pos(to_pos(s[0]), to_pos(s[1])).intersects(rect));
+    let mut center = None;
+    for (i, segment) in segments.iter().enumerate() {
+        let [a, b] = segment.map(to_pos);
+        if i <= segments.len() / 2 || center.is_none() {
+            if let Some(point) = [a.lerp(b, 0.5), a, b]
+                .into_iter()
+                .find(|p| rect.contains(*p))
+            {
+                center = Some(point);
+            }
+        }
+    }
+    (segments, center)
+}
+
 struct Overlay<'a> {
     painter: Painter,
     state: &'a SphericalCanvasState,
@@ -51,10 +75,7 @@ impl Overlay<'_> {
     }
 
     fn trace(&self, points: &[UnitVector3], stroke: Stroke, portal: bool) -> Option<Pos2> {
-        let mut segments = self.state.project_polyline_to_screen(points, self.size);
-        segments
-            .retain(|s| Rect::from_two_pos(self.pos(s[0]), self.pos(s[1])).intersects(self.rect));
-        let mut center = None;
+        let (segments, center) = route_midpoint_on_canvas(self.state, self.rect, self.size, points);
         for (i, segment) in segments.iter().enumerate() {
             let [a, b] = segment.map(|p| self.pos(p));
             if portal {
@@ -69,17 +90,13 @@ impl Overlay<'_> {
                 self.painter
                     .line_segment([a, b], Stroke::new(stroke.width + 2.5, self.shadow));
                 self.painter.line_segment([a, b], stroke);
-                if i <= segments.len() / 2 || center.is_none() {
-                    if let Some(point) = [a.lerp(b, 0.5), a, b]
-                        .into_iter()
-                        .find(|p| self.rect.contains(*p))
-                    {
-                        center = Some(point);
-                    }
-                }
             }
         }
-        center
+        if portal {
+            None
+        } else {
+            center
+        }
     }
 
     fn badge(&self, center: Pos2, site: &WonderSite, color: Color32, selected: bool) {
@@ -159,44 +176,171 @@ impl Overlay<'_> {
         anchor: Pos2,
         occupied: &mut Vec<Rect>,
         selected: bool,
-        ui: &Ui,
+        hovered: bool,
+        light_parchment_base: bool,
     ) -> Option<Rect> {
-        let ink = theme::rgb(theme::palette(ui).ink_primary);
-        let halo = if ui.visuals().dark_mode {
-            self.shadow
-        } else {
-            self.rim
+        use crate::view::{
+            place_label_colors, place_label_colors_for_backdrop, MapLabelStyle,
+            PLACE_LABEL_HOVER_BORDER_RGBA, PLACE_LABEL_HOVER_PLATE_RGBA,
         };
-        let font = FontId::proportional(if selected { 15. } else { 13. });
+
+        let font = FontId::proportional(if selected { 14.5 } else { 12.5 });
         let galley = self
             .painter
             .layout(text, font, Color32::PLACEHOLDER, self.rect.width());
         let size = galley.size();
-        let dx = Vec2::X * (size.x * 0.5 + 17.);
-        let dy = Vec2::Y * (size.y * 0.5 + 17.);
-        let bounds = [dx, -dx, -dy, dy].map(|offset| Rect::from_center_size(anchor + offset, size));
-        let bounds = bounds
+        // Eight-position Imhof / Christensen-Marks-Shieber point-feature candidate offsets.
+        let dx = size.x * 0.5 + 15.0;
+        let dy = size.y * 0.5 + 14.0;
+        let diag_x = size.x * 0.5 + 10.5;
+        let diag_y = size.y * 0.5 + 10.5;
+        let candidates = [
+            vec2(dx, 0.0),
+            vec2(-dx, 0.0),
+            vec2(0.0, -dy),
+            vec2(0.0, dy),
+            vec2(diag_x, -diag_y),
+            vec2(-diag_x, -diag_y),
+            vec2(diag_x, diag_y),
+            vec2(-diag_x, diag_y),
+        ]
+        .map(|offset| Rect::from_center_size(anchor + offset, size));
+
+        let mut forced_plate = false;
+        let bounds = candidates
             .into_iter()
             .find(|r| self.rect.contains_rect(*r) && !occupied.iter().any(|o| o.intersects(*r)))
             .or_else(|| {
-                selected.then(|| {
-                    let min = bounds[0]
+                (selected || hovered).then(|| {
+                    forced_plate = true;
+                    let min = candidates[0]
                         .min
                         .clamp(self.rect.min, (self.rect.max - size).max(self.rect.min));
                     Rect::from_min_size(min, size)
                 })
             })?;
-        occupied.push(bounds.expand(3.));
-        for offset in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+        occupied.push(bounds.expand(3.0));
+
+        if hovered || forced_plate {
+            let dark_colors = place_label_colors(MapLabelStyle::Capital);
+            let plate = bounds.expand2(vec2(5.0, 2.0));
+            self.painter.rect(
+                plate,
+                egui::CornerRadius::same(4),
+                theme::rgba(PLACE_LABEL_HOVER_PLATE_RGBA),
+                Stroke::new(0.8_f32, theme::rgba(PLACE_LABEL_HOVER_BORDER_RGBA)),
+                egui::StrokeKind::Outside,
+            );
             self.painter
-                .galley(bounds.min + offset, galley.clone(), halo);
+                .galley(bounds.min, galley, theme::rgba(dark_colors.ink));
+        } else {
+            let colors =
+                place_label_colors_for_backdrop(MapLabelStyle::Capital, light_parchment_base);
+            let ink = theme::rgba(colors.ink);
+            let halo = theme::rgba(colors.halo);
+            let shadow = theme::rgba(colors.shadow);
+            self.painter
+                .galley(bounds.min + vec2(0.0, 0.85), galley.clone(), shadow);
+            for offset in [
+                vec2(-0.65, -0.65),
+                vec2(0.65, -0.65),
+                vec2(-0.65, 0.65),
+                vec2(0.65, 0.65),
+            ] {
+                self.painter
+                    .galley(bounds.min + offset, galley.clone(), halo);
+            }
+            self.painter.galley(bounds.min, galley, ink);
         }
-        self.painter.galley(bounds.min, galley, ink);
         Some(bounds)
     }
 }
 
 impl WonderWindow {
+    /// Returns canvas-local `[x0, y0, x1, y1]` obstacle boxes for all currently visible wonder
+    /// emblems so M5 place-label placement routes around them without overlapping badges.
+    pub(crate) fn visible_badge_obstacles(
+        &mut self,
+        state: &SphericalCanvasState,
+        rect: Rect,
+        src: &Source<'_>,
+    ) -> Vec<[f64; 4]> {
+        if !(self.open || self.show_on_map) || rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return Vec::new();
+        }
+        self.refresh(src);
+        let Some(book) = &self.book else {
+            return Vec::new();
+        };
+        let size = [f64::from(rect.width()), f64::from(rect.height())];
+        let to_pos = |p: [f64; 2]| rect.min + vec2(p[0] as f32, p[1] as f32);
+        let project = |ends: [Option<super::PlaceJumpTarget>; 2]| {
+            ends.map(|end| {
+                let point = to_pos(state.project_direction_to_screen(end?.direction, size)?);
+                rect.contains(point).then_some(point)
+            })
+        };
+        let road = |id: crate::world::human::RouteSegmentId| {
+            src.doc.human_geometry().routes().get(id.raw() as usize)
+        };
+        let push_local_box = |out: &mut Vec<[f64; 4]>, center: Pos2, half: f32| {
+            let lx = f64::from(center.x - rect.min.x);
+            let ly = f64::from(center.y - rect.min.y);
+            let r = f64::from(half);
+            out.push([lx - r, ly - r, lx + r, ly + r]);
+        };
+
+        let entries = book.atlas.entries();
+        let selected = book.selected.filter(|_| self.open);
+        let mut out = Vec::with_capacity(entries.len() * 2);
+        for entry in entries {
+            let centers = match entry.site {
+                WonderSite::Route { route_id, .. } => {
+                    let Some(route) = road(route_id) else {
+                        continue;
+                    };
+                    let (_, mid) = route_midpoint_on_canvas(state, rect, size, &route.points);
+                    [mid, None]
+                }
+                WonderSite::Cell { .. } | WonderSite::CityPair { .. } => {
+                    project(destinations(src.doc, &entry.site))
+                }
+            };
+            for center in centers.into_iter().flatten() {
+                push_local_box(&mut out, center, 12.0);
+            }
+        }
+        if let Some(index) = selected {
+            let mut terminals = Vec::new();
+            if let Some(path) = book.active_path() {
+                for link in &path.links {
+                    if let Link::Gate(i) = *link {
+                        if i != index {
+                            terminals.push(i);
+                        }
+                    }
+                }
+            }
+            terminals.push(index);
+            for i in terminals {
+                for point in project(destinations(src.doc, &entries[i].site))
+                    .into_iter()
+                    .flatten()
+                {
+                    let center = point
+                        + Vec2::Y
+                            * if point.y - rect.top() > 32.0 {
+                                -22.0
+                            } else {
+                                22.0
+                            };
+                    push_local_box(&mut out, center, 11.0);
+                }
+            }
+        }
+        out
+    }
+
     /// Paints all published sites on either projection. Disable picking while sculpting.
     pub(crate) fn paint(
         &mut self,
@@ -205,6 +349,8 @@ impl WonderWindow {
         rect: Rect,
         src: Source<'_>,
         interactive: bool,
+        external_obstacles: &[Rect],
+        light_parchment_base: bool,
     ) {
         if !(self.open || self.show_on_map) {
             return;
@@ -223,21 +369,26 @@ impl WonderWindow {
         let selected = book.selected.filter(|_| self.open);
         let entries = book.atlas.entries();
         let mut pins = Vec::with_capacity(entries.len());
-        let mut occupied = Vec::with_capacity(entries.len() * 3);
+        let mut occupied = Vec::with_capacity(external_obstacles.len() + entries.len() * 3);
+        occupied.extend_from_slice(external_obstacles);
         let mut terminals = Vec::new();
         let mut picked = None;
-        let mut hit = |i: usize, part: usize, bounds: Rect| {
-            if interactive
-                && ui
+        let mut hovered_entries = vec![false; entries.len()];
+        let mut hit = |i: usize, part: usize, bounds: Rect, hovered_flags: &mut [bool]| {
+            if interactive {
+                let resp = ui
                     .interact(
                         bounds.intersect(rect),
                         ui.id().with(("wonder", &entries[i].instance_key, part)),
                         Sense::click(),
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-            {
-                picked = Some(i);
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if resp.hovered() {
+                    hovered_flags[i] = true;
+                }
+                if resp.clicked() {
+                    picked = Some(i);
+                }
             }
         };
         let road = |id: crate::world::human::RouteSegmentId| {
@@ -315,7 +466,7 @@ impl WonderWindow {
                 map.badge(center, &entries[i].site, color, Some(i) == selected);
                 let bounds = Rect::from_center_size(center, Vec2::splat(24.));
                 occupied.push(bounds);
-                hit(i, part, bounds);
+                hit(i, part, bounds, &mut hovered_entries);
             }
         }
         for i in terminals {
@@ -354,9 +505,10 @@ impl WonderWindow {
                 anchor,
                 &mut occupied,
                 Some(i) == selected,
-                ui,
+                hovered_entries[i],
+                light_parchment_base,
             ) {
-                hit(i, 2, bounds);
+                hit(i, 2, bounds, &mut hovered_entries);
             }
         }
         if let Some(i) = picked {

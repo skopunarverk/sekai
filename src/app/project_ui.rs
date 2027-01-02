@@ -17,11 +17,13 @@ use super::{
 use crate::ui::i18n::tr;
 
 /// Native project commands; input history stays in the authoring session.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ProjectAction {
     New,
+    OpenDialog,
     Open(PathBuf),
     Save,
+    SaveAsDialog,
     SaveAs(PathBuf),
     Undo,
     Redo,
@@ -154,6 +156,13 @@ impl TemplateApp {
                     self.request_spherical_world_build();
                 }
             }
+            ProjectAction::OpenDialog => {
+                let mut next = Vec::new();
+                self.request_open_dialog(&mut next);
+                for next_action in next {
+                    self.dispatch_project_action(next_action, ctx);
+                }
+            }
             ProjectAction::Save => {
                 if self.input_edit.is_some() {
                     self.project_ui.status = Some(
@@ -172,6 +181,7 @@ impl TemplateApp {
                     self.request_save_as_dialog(ctx);
                 }
             }
+            ProjectAction::SaveAsDialog => self.request_save_as_dialog(ctx),
             ProjectAction::SaveAs(path) => self.start_project_save(path, None, ctx),
             action @ (ProjectAction::New | ProjectAction::Open(_) | ProjectAction::Exit) => {
                 if self.project_is_dirty() {
@@ -274,8 +284,11 @@ impl TemplateApp {
         let mut file = match ProjectFile::new(self.authoring.draft().clone()) {
             Ok(file) => file,
             Err(error) => {
-                self.project_ui.status =
-                    Some(format!("{}：{error}", tr("保存失败", "Save failed")));
+                self.project_ui.status = Some(format!(
+                    "{}{}{error}",
+                    tr("保存失败", "Save failed"),
+                    tr("：", ": "),
+                ));
                 self.project_ui.after_save = None;
                 return;
             }
@@ -568,7 +581,8 @@ impl TemplateApp {
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>();
                 self.project_ui.status = Some(format!(
-                    "{operation}：{error}{}",
+                    "{operation}{}{error}{}",
+                    tr("：", ": "),
                     if paths.is_empty() {
                         String::new()
                     } else if crate::ui::i18n::is_english() {
@@ -607,8 +621,11 @@ impl TemplateApp {
         let current = match current_generator_identity(&loaded.file.inputs) {
             Ok(current) => current,
             Err(error) => {
-                self.project_ui.status =
-                    Some(format!("{}：{error}", tr("打开失败", "Open failed")));
+                self.project_ui.status = Some(format!(
+                    "{}{}{error}",
+                    tr("打开失败", "Open failed"),
+                    tr("：", ": "),
+                ));
                 return;
             }
         };
@@ -645,8 +662,11 @@ impl TemplateApp {
         let (canvas, reduce_motion) = match loaded.file.view.clone().try_into_state() {
             Ok(view) => view,
             Err(error) => {
-                self.project_ui.status =
-                    Some(format!("{}：{error}", tr("打开失败", "Open failed")));
+                self.project_ui.status = Some(format!(
+                    "{}{}{error}",
+                    tr("打开失败", "Open failed"),
+                    tr("：", ": "),
+                ));
                 return;
             }
         };
@@ -654,7 +674,11 @@ impl TemplateApp {
         // the new project's one-shot request while its old worker is still exiting.
         self.cancel_world_build();
         if let Err(error) = self.authoring.reset_project(loaded.file.inputs, !upgraded) {
-            self.project_ui.status = Some(format!("{}：{error}", tr("打开失败", "Open failed")));
+            self.project_ui.status = Some(format!(
+                "{}{}{error}",
+                tr("打开失败", "Open failed"),
+                tr("：", ": "),
+            ));
             return;
         }
         self.terrain_sculpt.cancel_active_stroke();
@@ -852,19 +876,23 @@ impl TemplateApp {
         actions: &mut Vec<ProjectAction>,
     ) {
         ui.menu_button(tr("文件", "File"), |ui| {
-            if ui.button(tr("新建", "New")).clicked() {
+            let new_label = tr("新建  Ctrl+N", "New  Ctrl+N");
+            if ui.button(new_label).clicked() {
                 actions.push(ProjectAction::New);
                 ui.close_menu();
             }
-            if ui.button(tr("打开…", "Open…")).clicked() {
+            let open_label = tr("打开…  Ctrl+O", "Open…  Ctrl+O");
+            if ui.button(open_label).clicked() {
                 ui.close_menu();
                 self.request_open_dialog(actions);
             }
-            if ui.button(tr("保存", "Save")).clicked() {
+            let save_label = tr("保存  Ctrl+S", "Save  Ctrl+S");
+            if ui.button(save_label).clicked() {
                 actions.push(ProjectAction::Save);
                 ui.close_menu();
             }
-            if ui.button(tr("另存为…", "Save As…")).clicked() {
+            let save_as_label = tr("另存为…  Ctrl+Shift+S", "Save As…  Ctrl+Shift+S");
+            if ui.button(save_as_label).clicked() {
                 ui.close_menu();
                 self.request_save_as_dialog(ui.ctx());
             }
@@ -875,17 +903,13 @@ impl TemplateApp {
             }
         });
         ui.menu_button(tr("编辑", "Edit"), |ui| {
-            if ui.button(tr("撤销  Ctrl+Z", "Undo  Ctrl+Z")).clicked() {
+            let undo_label = tr("撤销  Ctrl+Z", "Undo  Ctrl+Z");
+            if ui.button(undo_label).clicked() {
                 actions.push(ProjectAction::Undo);
                 ui.close_menu();
             }
-            if ui
-                .button(tr(
-                    "重做  Ctrl+Shift+Z / Ctrl+Y",
-                    "Redo  Ctrl+Shift+Z / Ctrl+Y",
-                ))
-                .clicked()
-            {
+            let redo_label = tr("重做  Ctrl+Shift+Z / Ctrl+Y", "Redo  Ctrl+Shift+Z / Ctrl+Y");
+            if ui.button(redo_label).clicked() {
                 actions.push(ProjectAction::Redo);
                 ui.close_menu();
             }
@@ -897,26 +921,21 @@ impl TemplateApp {
         });
     }
 
-    /// Returns history shortcuts only when a text widget does not own keyboard input.
+    /// Returns file and history shortcuts only when a text widget does not own keyboard input.
     pub(super) fn project_shortcut(&self, ctx: &egui::Context) -> Option<ProjectAction> {
         if ctx.wants_keyboard_input() {
             return None;
         }
         ctx.input(|input| {
-            if !input.modifiers.command {
-                return None;
-            }
-            if input.key_pressed(egui::Key::Z) {
-                Some(if input.modifiers.shift {
-                    ProjectAction::Redo
-                } else {
-                    ProjectAction::Undo
-                })
-            } else if input.key_pressed(egui::Key::Y) {
-                Some(ProjectAction::Redo)
-            } else {
-                None
-            }
+            super::command_keys(input).find_map(|command| match command {
+                (egui::Key::N, false) => Some(ProjectAction::New),
+                (egui::Key::O, false) => Some(ProjectAction::OpenDialog),
+                (egui::Key::S, false) => Some(ProjectAction::Save),
+                (egui::Key::S, true) => Some(ProjectAction::SaveAsDialog),
+                (egui::Key::Z, false) => Some(ProjectAction::Undo),
+                (egui::Key::Z, true) | (egui::Key::Y, _) => Some(ProjectAction::Redo),
+                _ => None,
+            })
         })
     }
 
@@ -926,6 +945,24 @@ impl TemplateApp {
         ctx: &egui::Context,
         actions: &mut Vec<ProjectAction>,
     ) {
+        if self
+            .project_ui
+            .confirmation
+            .as_ref()
+            .is_some_and(|pending| pending.epoch != self.authoring.capture_save().epoch)
+        {
+            self.project_ui.confirmation = None;
+        }
+        if self.project_ui.path_dialog.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.project_ui.path_dialog = None;
+                self.project_ui.after_save = None;
+            }
+        } else if self.project_ui.confirmation.is_some()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.resolve_project_confirmation(ConfirmationChoice::Cancel, ctx);
+        }
         if let Some(kind) = self.project_ui.path_dialog {
             let title = match kind {
                 PathDialog::Open => tr("打开项目", "Open Recipe"),
@@ -936,13 +973,15 @@ impl TemplateApp {
             egui::Window::new(title)
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .constrain_to(ctx.screen_rect().shrink(8.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     let p = crate::ui::theme::palette(ui);
                     ui.label(
                         egui::RichText::new(tr(
-                            "粘贴完整的绝对文件路径（支持中文与空格）",
-                            "Paste a full absolute file path",
+                            "完整的绝对文件路径（支持中文与空格）",
+                            "Full absolute file path",
                         ))
                         .color(crate::ui::theme::rgb(p.ink_secondary)),
                     );
@@ -953,8 +992,9 @@ impl TemplateApp {
                     );
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}：{}",
+                            "{}{}{}",
                             tr("目标", "Target"),
+                            tr("：", ": "),
                             self.project_ui.path_text
                         ))
                         .size(11.5)
@@ -995,20 +1035,14 @@ impl TemplateApp {
                 });
             }
         }
-        if self
-            .project_ui
-            .confirmation
-            .as_ref()
-            .is_some_and(|pending| pending.epoch != self.authoring.capture_save().epoch)
-        {
-            self.project_ui.confirmation = None;
-        }
         if let Some(pending) = &self.project_ui.confirmation {
             let mut choice = None;
             let mut open = true;
             egui::Window::new(tr("确认项目操作", "Confirm Project Action"))
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .constrain_to(ctx.screen_rect().shrink(8.0))
                 .open(&mut open)
                 .show(ctx, |ui| {
                     match &pending.kind {
@@ -1017,12 +1051,34 @@ impl TemplateApp {
                                 "当前配方或参数文本尚未保存。",
                                 "Current recipe or pending edits are unsaved.",
                             ));
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if ui.button(tr("保存", "Save")).clicked() {
+                                if crate::ui::theme::primary_button(
+                                    ui,
+                                    true,
+                                    tr("保存", "Save"),
+                                )
+                                .clicked()
+                                {
                                     choice = Some(ConfirmationChoice::Save);
                                 }
-                                if ui.button(tr("放弃", "Discard")).clicked() {
+                                if crate::ui::theme::secondary_button(
+                                    ui,
+                                    true,
+                                    tr("放弃", "Discard"),
+                                )
+                                .clicked()
+                                {
                                     choice = Some(ConfirmationChoice::Discard);
+                                }
+                                if crate::ui::theme::secondary_button(
+                                    ui,
+                                    true,
+                                    tr("取消", "Cancel"),
+                                )
+                                .clicked()
+                                {
+                                    choice = Some(ConfirmationChoice::Cancel);
                                 }
                             });
                         }
@@ -1045,30 +1101,60 @@ impl TemplateApp {
                                             compatibility_label(difference)
                                         ));
                                     }
-                                    if ui
-                                        .button(tr(
-                                            "用当前生成器升级为副本",
-                                            "Upgrade as a New Copy",
-                                        ))
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if crate::ui::theme::primary_button(
+                                            ui,
+                                            true,
+                                            tr(
+                                                "用当前生成器升级为副本",
+                                                "Upgrade as a New Copy",
+                                            ),
+                                        )
                                         .clicked()
-                                    {
-                                        choice = Some(ConfirmationChoice::Continue);
-                                    }
+                                        {
+                                            choice = Some(ConfirmationChoice::Continue);
+                                        }
+                                        if crate::ui::theme::secondary_button(
+                                            ui,
+                                            true,
+                                            tr("取消", "Cancel"),
+                                        )
+                                        .clicked()
+                                        {
+                                            choice = Some(ConfirmationChoice::Cancel);
+                                        }
+                                    });
                                 }
                                 _ => {
                                     ui.label(tr(
                                         "此项目的浮点平台与当前平台不同，重新生成不保证逐位恢复。",
                                         "Floating-point platform differs; rebuild may not be bit-identical.",
                                     ));
-                                    if ui
-                                        .button(tr(
-                                            "确认跨平台重新生成",
-                                            "Rebuild on This Platform",
-                                        ))
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if crate::ui::theme::primary_button(
+                                            ui,
+                                            true,
+                                            tr(
+                                                "确认跨平台重新生成",
+                                                "Rebuild on This Platform",
+                                            ),
+                                        )
                                         .clicked()
-                                    {
-                                        choice = Some(ConfirmationChoice::Continue);
-                                    }
+                                        {
+                                            choice = Some(ConfirmationChoice::Continue);
+                                        }
+                                        if crate::ui::theme::secondary_button(
+                                            ui,
+                                            true,
+                                            tr("取消", "Cancel"),
+                                        )
+                                        .clicked()
+                                        {
+                                            choice = Some(ConfirmationChoice::Cancel);
+                                        }
+                                    });
                                 }
                             }
                         }
@@ -1082,13 +1168,28 @@ impl TemplateApp {
                                 "保存时会再次检查磁盘版本并保留旧配方备份。",
                                 "The disk version will be re-checked and a backup of the previous file kept.",
                             ));
-                            if ui.button(tr("确认覆盖", "Overwrite")).clicked() {
-                                choice = Some(ConfirmationChoice::Continue);
-                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if crate::ui::theme::primary_button(
+                                    ui,
+                                    true,
+                                    tr("确认覆盖", "Overwrite"),
+                                )
+                                .clicked()
+                                {
+                                    choice = Some(ConfirmationChoice::Continue);
+                                }
+                                if crate::ui::theme::secondary_button(
+                                    ui,
+                                    true,
+                                    tr("取消", "Cancel"),
+                                )
+                                .clicked()
+                                {
+                                    choice = Some(ConfirmationChoice::Cancel);
+                                }
+                            });
                         }
-                    }
-                    if ui.button(tr("取消", "Cancel")).clicked() {
-                        choice = Some(ConfirmationChoice::Cancel);
                     }
                 });
             if !open {
@@ -1767,6 +1868,129 @@ mod tests {
         }
         assert!(!app.try_start_open_build());
         assert!(app.spherical_presentation.read_resource(Option::is_none));
+    }
+
+    #[test]
+    fn file_shortcuts_emit_expected_actions_and_yield_to_focused_text_edit() {
+        let mut app = TemplateApp::default();
+        let cmd = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        let cmd_shift = egui::Modifiers { shift: true, ..cmd };
+        let cmd_alt = egui::Modifiers { alt: true, ..cmd };
+        let cases = [
+            (cmd, egui::Key::N, Some(ProjectAction::New)),
+            (cmd, egui::Key::O, Some(ProjectAction::OpenDialog)),
+            (cmd, egui::Key::S, Some(ProjectAction::Save)),
+            (cmd_shift, egui::Key::S, Some(ProjectAction::SaveAsDialog)),
+            (cmd_alt, egui::Key::N, None),
+            (cmd_alt, egui::Key::O, None),
+            (cmd_alt, egui::Key::S, None),
+        ];
+
+        // A whole shortcut, including Ctrl release, can fit in one frame. Pair the
+        // key events so a subsequent Save As is not interpreted as a held S key.
+        let chord = |key, modifiers| egui::RawInput {
+            events: [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for (modifiers, key, expected) in &cases {
+            let mut got = None;
+            let _ = ctx.run(chord(*key, *modifiers), |ctx| {
+                got = app.project_shortcut(ctx);
+            });
+            assert_eq!(&got, expected, "unexpected shortcut result for {key:?}");
+        }
+
+        // Focus a TextEdit widget and confirm file shortcuts are suppressed.
+        let mut text = String::from("seed");
+        let text_id = egui::Id::new("shortcut_focus_probe");
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+                resp.request_focus();
+            });
+        });
+        for (modifiers, key, _) in &cases[..4] {
+            let mut got = None;
+            let _ = ctx.run(chord(*key, *modifiers), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut text).id(text_id));
+                });
+                assert!(ctx.wants_keyboard_input());
+                got = app.project_shortcut(ctx);
+            });
+            assert_eq!(got, None, "focused TextEdit must suppress shortcut {key:?}");
+        }
+
+        app.dispatch_project_action(ProjectAction::OpenDialog, &ctx);
+        assert!(matches!(app.project_ui.path_dialog, Some(PathDialog::Open)));
+        app.dispatch_project_action(ProjectAction::SaveAsDialog, &ctx);
+        assert!(matches!(
+            app.project_ui.path_dialog,
+            Some(PathDialog::SaveAs)
+        ));
+    }
+
+    #[test]
+    fn escape_cancels_project_dialogs_one_layer_at_a_time_and_consumes_key() {
+        let mut app = TemplateApp::default();
+        assert!(app.project_is_dirty());
+        let ctx = egui::Context::default();
+        app.dispatch_project_action(ProjectAction::New, &ctx);
+        assert!(app.project_ui.confirmation.is_some());
+
+        let epoch = app.authoring.capture_save().epoch;
+        app.project_ui.path_dialog = Some(PathDialog::SaveAs);
+        app.project_ui.after_save = Some((epoch, ProjectAction::New));
+
+        let escape_input = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..egui::RawInput::default()
+        };
+
+        // First Escape dismisses path_dialog without cancelling confirmation.
+        let mut leaked_after_path = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let mut actions = Vec::new();
+            app.show_project_dialogs(ctx, &mut actions);
+            leaked_after_path = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(!leaked_after_path, "Escape must be consumed by path_dialog");
+        assert!(app.project_ui.path_dialog.is_none());
+        assert!(app.project_ui.after_save.is_none());
+        assert!(app.project_ui.confirmation.is_some());
+
+        // Second Escape cancels the confirmation dialog and consumes Escape.
+        let mut leaked_after_confirm = true;
+        let _ = ctx.run(escape_input(), |ctx| {
+            let mut actions = Vec::new();
+            app.show_project_dialogs(ctx, &mut actions);
+            leaked_after_confirm = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        });
+        assert!(
+            !leaked_after_confirm,
+            "Escape must be consumed by confirmation dialog"
+        );
+        assert!(app.project_ui.confirmation.is_none());
     }
 }
 

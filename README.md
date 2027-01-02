@@ -101,8 +101,9 @@
 
 ### 作者工作流、双语界面与多格式导出
 
+- **交互式球面地形塑形、轮廓导入与制图注记**：支持在 2D 地图与 3D 球体上直接用笔刷造陆、压低海域、刻画山脊、整平高原或平滑地势（`src/ui/terrain_sculpt.rs`），支持导入 PNG / JPEG 等距圆柱黑白轮廓图或灰度高度图并注入真值层重算完整气候、水系与人文疆界，以及支持政权／聚落／山河原地改名与贝塞尔曲线地图嵌字（`src/ui/cartography.rs`）。
 - 支持显式重建、生成中随时取消与原子发布（旧有效世界保留到新产物发布完成，不发布过时或半成品状态），以及**简体中文 / English 双语界面一键切换**（首次启动自动识别系统语言并持久化记忆）。
-- 原生桌面端支持编辑撤销／重做，以及通过系统原生文件对话框打开／保存 `.sekai.json` 配方；若显卡环境初始化失败会弹出可见的系统排查提示。
+- 支持标准桌面生产力快捷键与逐层焦点控制：`Ctrl+N` 新建、`Ctrl+O` 打开、`Ctrl+S` 保存、`Ctrl+Shift+S` 另存为（原生桌面系统文件对话框读写 `.sekai.json` 配方）、`Ctrl+Z` / `Ctrl+Y`（`Ctrl+Shift+Z`）撤销与重做、`Ctrl+K` 地名与名录搜索、塑形模式 `[` / `]` 缩放笔刷半径、`Esc` 逐层退出当前浮窗或交互态；若显卡环境初始化失败会弹出可见的系统排查提示。
 - **主地图顶栏「导出地图 / Export」**支持原生保存框与一键打开导出文件夹：
   - **高清成图 PNG**：全图 `3072 px` / 当前视野 `2400 px` 高清栅格成图（含细床浮雕山影、活跃叠加层、河网、国界、道路与聚落）；
   - **印刷级矢量 SVG**：全图与当前视野 `2048 px` 分层矢量 SVG（含 M5 防碰撞地名与图名框）；
@@ -112,7 +113,7 @@
 ## 当前边界与未包含范围
 
 - 全球物理在已声明的真值层求解与发布，更细水岸由当前床面与连通规则派生；窄于支持尺度的海峡、小岛与小湖仍受支持尺度限制并标为未解析细节。湖泊初始库存与湖面取初始地形，月度汇流按 Priestley–Taylor 扣除湖面蒸发并计入水量账本；暂不含地下水与双向地表演化。
-- Sekai 定位为**程序化世界与制图集生成器**，当前不包含手动画笔雕塑地形、手绘修改国界、历史编年史推演或魔法系统规则引擎。
+- Sekai 定位为**物理自洽的程序化世界与制图集创作工具**（交互式地形笔刷与导入轮廓均注入权威真值层并重算下游气候、水文与人文因果），当前不包含脱离物理因果的手绘涂改国界、历史编年史动态推演、实时第一人称 3D 游戏引擎或预测级气象模拟器。
 - 算法与界面的最终交付以用户实际使用与视觉验收为准；免费开源 Steam 打包与上架说明见 [`docs/STEAM_RELEASE_GUIDE.md`](docs/STEAM_RELEASE_GUIDE.md)。
 
 ## 本地运行与构建
@@ -152,7 +153,7 @@ trunk serve --release
 | 分类 | 文档 |
 | --- | --- |
 | 协作与发布 | [唯一协作规则](AGENTS.md) · [Steam 免费开源上架指南](docs/STEAM_RELEASE_GUIDE.md) · [项目进度与研究收口](docs/PROGRESS.md) |
-| 设计规格 | [快速诊断气候](docs/superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md) · [单层真值与纯呈现 LOD](docs/superpowers/specs/2026-11-03-world-truth-scope-design.md) · [Civ Atlas 接入](docs/superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md) · [站点气候导出](docs/superpowers/specs/2026-10-26-site-climatology-export-design.md) · [作者配方闭环](docs/superpowers/specs/2026-09-30-phase-a-authoring-loop-design.md) |
+| 设计规格 | [界面与人机交互规范](docs/superpowers/specs/2026-12-18-sekai-ui-and-hci-conventions-design.md) · [地形雕塑与轮廓导入](docs/superpowers/specs/2026-12-14-world-authoring-sculpt-design.md) · [快速诊断气候](docs/superpowers/specs/2026-11-30-atlas-diagnostic-climate-design.md) · [单层真值与纯呈现 LOD](docs/superpowers/specs/2026-11-03-world-truth-scope-design.md) · [Civ Atlas 接入](docs/superpowers/specs/2026-11-01-civ-atlas-terrain-adoption-design.md) · [站点气候导出](docs/superpowers/specs/2026-10-26-site-climatology-export-design.md) · [作者配方闭环](docs/superpowers/specs/2026-09-30-phase-a-authoring-loop-design.md) |
 | 兼容与实测 | [配方版本与来源兼容](docs/atlas-recipe-compatibility.md) · [海岸连通修复实测](docs/superpowers/measurements/2026-11-18-connected-atlas-coast.md) · [水体效率实测](docs/superpowers/measurements/2026-11-18-atlas-water-efficiency.md) · [C2 气候建议实测](docs/superpowers/measurements/2026-11-18-c2-climate-advisories.md) · [整合验证记录](docs/superpowers/plans/2026-11-01-integration-validation.md) |
 
 ## 作品墙与推荐署名

@@ -155,22 +155,14 @@ fn build_style(p: &UiThemePalette, dark_mode: bool) -> Style {
         offset: [0, 4],
         blur: 14,
         spread: 0,
-        color: if dark_mode {
-            Color32::from_rgba_unmultiplied(0, 6, 14, 100)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 52, 86, 22)
-        },
+        color: rgba(p.window_shadow_rgba),
     };
     visuals.menu_corner_radius = CornerRadius::same(7);
     visuals.popup_shadow = Shadow {
         offset: [0, 3],
         blur: 12,
         spread: 0,
-        color: if dark_mode {
-            Color32::from_rgba_unmultiplied(0, 6, 14, 96)
-        } else {
-            Color32::from_rgba_unmultiplied(24, 52, 86, 20)
-        },
+        color: rgba(p.popup_shadow_rgba),
     };
 
     visuals.selection.bg_fill = rgb(p.accent_primary_soft);
@@ -338,7 +330,7 @@ pub(crate) fn paint_brand_mark(ui: &mut Ui) {
             }
         };
 
-    // Dark rounded plate (#101426, rx = 14.4 / 64).
+    // Dark rounded plate (`BRAND_MARK_DARK.plate_bg`, rx = 14.4 / 64).
     let plate_radius = (rect.width() * PLATE_RADIUS_RATIO)
         .round()
         .clamp(1.0, 255.0) as u8;
@@ -453,6 +445,8 @@ pub(crate) fn status_pill(ui: &mut Ui, text: &str, accent: DomainAccent) -> Resp
         painter.galley(text_pos, galley, fg);
     }
     response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), text));
+    response
 }
 
 /// Vibrant filled primary CTA button (keeps standard egui Button semantics for AccessKit).
@@ -479,7 +473,12 @@ pub(crate) fn primary_button(ui: &mut Ui, enabled: bool, label: &str) -> Respons
             },
         ))
         .corner_radius(CornerRadius::same(5));
-    ui.add_enabled(enabled, button)
+    let response = ui.add_enabled(enabled, button);
+    if enabled && ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Clean bordered secondary action button.
@@ -493,7 +492,12 @@ pub(crate) fn secondary_button(ui: &mut Ui, enabled: bool, label: &str) -> Respo
     .fill(rgb(p.card_bg))
     .stroke(Stroke::new(1.0_f32, rgb(p.border_strong)))
     .corner_radius(CornerRadius::same(5));
-    ui.add_enabled(enabled, button)
+    let response = ui.add_enabled(enabled, button);
+    if enabled && ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Compact toggle chip with a painted semantic domain dot.
@@ -567,7 +571,14 @@ pub(crate) fn domain_chip(
         );
         painter.galley(text_pos, galley, text_color);
     }
-    response
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+    });
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Compact toggle button without a leading dot (used for sub-modes and quick switches).
@@ -603,12 +614,20 @@ pub(crate) fn soft_pill(
     } else {
         RichText::new(label).size(11.5).color(text_color)
     };
-    ui.add(
+    let response = ui.add(
         egui::Button::new(text)
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(5)),
-    )
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+    });
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Segmented tab button used for 2D/3D switcher and left-panel studio tabs.
@@ -664,7 +683,19 @@ pub(crate) fn segmented_tab(
             );
         }
     }
-    response
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::RadioButton,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 /// Renders a rounded container for a group of segmented tabs.
@@ -725,5 +756,112 @@ mod tests {
             "status_pill width unexpectedly stretched: {}",
             pill_rect.width()
         );
+    }
+
+    fn srgb_relative_luminance([r, g, b]: [u8; 3]) -> f64 {
+        let to_linear = |channel: u8| {
+            let s = f64::from(channel) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
+    }
+
+    fn wcag_contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
+        let l1 = srgb_relative_luminance(fg);
+        let l2 = srgb_relative_luminance(bg);
+        (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+    }
+
+    #[test]
+    fn light_and_dark_theme_text_contrast_meets_wcag_aa() {
+        for (mode, p) in [("Light", &UI_THEME_LIGHT), ("Dark", &UI_THEME_DARK)] {
+            let primary_on_card = wcag_contrast_ratio(p.ink_primary, p.card_bg);
+            assert!(
+                primary_on_card >= 7.0,
+                "{mode} ink_primary on card_bg contrast {primary_on_card:.2} < 7.0"
+            );
+
+            let primary_on_panel = wcag_contrast_ratio(p.ink_primary, p.panel_bg);
+            assert!(
+                primary_on_panel >= 7.0,
+                "{mode} ink_primary on panel_bg contrast {primary_on_panel:.2} < 7.0"
+            );
+
+            let secondary_on_card = wcag_contrast_ratio(p.ink_secondary, p.card_bg);
+            assert!(
+                secondary_on_card >= 4.5,
+                "{mode} ink_secondary on card_bg contrast {secondary_on_card:.2} < 4.5"
+            );
+
+            let on_accent = wcag_contrast_ratio(p.ink_on_accent, p.accent_primary);
+            assert!(
+                on_accent >= 4.5,
+                "{mode} ink_on_accent on accent_primary contrast {on_accent:.2} < 4.5"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_studio_primitives_expose_accesskit_labels_and_selection_state() {
+        use egui::accesskit::{Role, Toggled};
+
+        let ctx = egui::Context::default();
+        install_studio_theme(&ctx);
+        ctx.enable_accesskit();
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let output = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = status_pill(ui, "World Ready", DomainAccent::Ok);
+                let _ = domain_chip(ui, true, "Rivers", DomainAccent::Hydro);
+                let _ = domain_chip(ui, false, "Roads", DomainAccent::Terrain);
+                segmented_group(ui, |ui| {
+                    let _ = segmented_tab(ui, true, "2D Atlas", DomainAccent::Primary, None);
+                    let _ = segmented_tab(ui, false, "3D Globe", DomainAccent::Primary, None);
+                });
+            });
+        });
+
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("AccessKit update must be emitted when enabled");
+
+        let find_node = |expected_text: &str| {
+            update
+                .nodes
+                .iter()
+                .map(|(_, node)| node)
+                .find(|node| {
+                    node.label() == Some(expected_text) || node.value() == Some(expected_text)
+                })
+                .unwrap_or_else(|| panic!("missing AccessKit node for {expected_text:?}"))
+        };
+
+        let pill = find_node("World Ready");
+        assert_eq!(pill.role(), Role::Label);
+
+        let chip_on = find_node("Rivers");
+        assert_eq!(chip_on.role(), Role::Button);
+        assert_eq!(chip_on.toggled(), Some(Toggled::True));
+
+        let chip_off = find_node("Roads");
+        assert_eq!(chip_off.role(), Role::Button);
+        assert_eq!(chip_off.toggled(), Some(Toggled::False));
+
+        let tab_on = find_node("2D Atlas");
+        assert_eq!(tab_on.role(), Role::RadioButton);
+        assert_eq!(tab_on.toggled(), Some(Toggled::True));
+
+        let tab_off = find_node("3D Globe");
+        assert_eq!(tab_off.role(), Role::RadioButton);
+        assert_eq!(tab_off.toggled(), Some(Toggled::False));
     }
 }

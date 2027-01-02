@@ -14,6 +14,11 @@ use crate::{
         spherical::SphericalCanvasState,
         theme::{self, DomainAccent},
     },
+    view::{
+        terrain_brush_op_srgb, SCULPT_MASK_OUTLINE_APPLIED_RGBA,
+        SCULPT_MASK_OUTLINE_UNAPPLIED_RGBA, SCULPT_MASK_THUMB_LAND_SRGB,
+        SCULPT_MASK_THUMB_SEA_SRGB, SCULPT_PREVIEW_SHORE_RGBA, SCULPT_PREVIEW_SHORE_SHADOW_RGBA,
+    },
     world::{
         natural::{
             BrushFalloff, ImportedMaskMode, ImportedTerrainMask, TerrainAuthorEdits,
@@ -693,8 +698,8 @@ pub(crate) fn paint_terrain_sculpt_overlay(
 
     // Draw exact Voronoi-edge live preview shorelines when Phase C live preview is active.
     if ctx.preview_summary.active && !ctx.preview_coastline.is_empty() {
-        let shadow_stroke = Stroke::new(2.4_f32, Color32::from_rgba_unmultiplied(18, 24, 34, 175));
-        let shore_stroke = Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(245, 198, 84, 235));
+        let shadow_stroke = Stroke::new(2.4_f32, theme::rgba(SCULPT_PREVIEW_SHORE_SHADOW_RGBA));
+        let shore_stroke = Stroke::new(1.3_f32, theme::rgba(SCULPT_PREVIEW_SHORE_RGBA));
         for seg in ctx.preview_coastline {
             for [start, end] in canvas_state.project_polyline_to_screen(seg, canvas_size) {
                 let a = to_screen(start);
@@ -715,9 +720,9 @@ pub(crate) fn paint_terrain_sculpt_overlay(
         if !skip_coarse_mask_outline && (mask_differs_from_published || sculpt.mask_panel_open) {
             if let Some(preview) = sculpt.ensure_mask_preview(ui.ctx(), mask) {
                 let outline_color = if mask_differs_from_published {
-                    Color32::from_rgba_unmultiplied(240, 178, 56, 215)
+                    theme::rgba(SCULPT_MASK_OUTLINE_UNAPPLIED_RGBA)
                 } else {
-                    Color32::from_rgba_unmultiplied(110, 195, 165, 130)
+                    theme::rgba(SCULPT_MASK_OUTLINE_APPLIED_RGBA)
                 };
                 let stroke = Stroke::new(1.5_f32, outline_color);
                 for seg in &preview.coastline_segments {
@@ -738,6 +743,7 @@ pub(crate) fn paint_terrain_sculpt_overlay(
                 continue;
             }
             let base_color = brush_op_color(stroke.op);
+            let base_rgb = [base_color.r(), base_color.g(), base_color.b()];
             let alpha_spine = if is_applied { 110 } else { 225 };
             let alpha_ring = if is_applied { 70 } else { 155 };
             paint_stroke_preview(
@@ -747,8 +753,8 @@ pub(crate) fn paint_terrain_sculpt_overlay(
                 to_screen,
                 &stroke.path,
                 stroke.radius_rad,
-                color_with_alpha(base_color, alpha_spine),
-                color_with_alpha(base_color, alpha_ring),
+                color_with_alpha(base_rgb, alpha_spine),
+                color_with_alpha(base_rgb, alpha_ring),
                 if is_applied { 1.4 } else { 2.2 },
             );
         }
@@ -756,6 +762,7 @@ pub(crate) fn paint_terrain_sculpt_overlay(
 
     if sculpt.active {
         let color = brush_op_color(sculpt.op);
+        let rgb = [color.r(), color.g(), color.b()];
         if !sculpt.active_stroke_points.is_empty() {
             paint_stroke_preview(
                 &painter,
@@ -764,21 +771,21 @@ pub(crate) fn paint_terrain_sculpt_overlay(
                 to_screen,
                 &sculpt.active_stroke_points,
                 sculpt.radius_rad,
-                color_with_alpha(color, 245),
-                color_with_alpha(color, 185),
+                color_with_alpha(rgb, 245),
+                color_with_alpha(rgb, 185),
                 2.6,
             );
         }
 
         if let Some(dir) = sculpt.hover_direction {
             let ring = geodesic_circle_points(dir, f64::from(sculpt.radius_rad));
-            let ring_stroke = Stroke::new(1.8_f32, color_with_alpha(color, 235));
+            let ring_stroke = Stroke::new(1.8_f32, color_with_alpha(rgb, 235));
             for [start, end] in canvas_state.project_polyline_to_screen(&ring, canvas_size) {
                 painter.line_segment([to_screen(start), to_screen(end)], ring_stroke);
             }
             if let Some(center_px) = canvas_state.project_direction_to_screen(dir, canvas_size) {
                 let c = to_screen(center_px);
-                let cross_stroke = Stroke::new(1.4_f32, color_with_alpha(color, 230));
+                let cross_stroke = Stroke::new(1.4_f32, color_with_alpha(rgb, 230));
                 painter.line_segment(
                     [c - egui::vec2(5.0, 0.0), c + egui::vec2(5.0, 0.0)],
                     cross_stroke,
@@ -791,22 +798,25 @@ pub(crate) fn paint_terrain_sculpt_overlay(
         }
     }
 
+    // Drain any frame-scoped top-center offset emitted earlier by cartography point-placement
+    // mode so both floating banners stack cleanly without overlapping or leaving stale state.
+    let extra_top_offset = ui
+        .ctx()
+        .data_mut(|d| d.remove_temp::<f32>(egui::Id::new("sekai_cartography_hint_offset_y")))
+        .unwrap_or(0.0);
+
     // Honest floating draft banner whenever unapplied terrain edits or live preview exist.
     if has_unapplied || ctx.preview_summary.active {
         let p = theme::palette(ui);
         let dark = ui.visuals().dark_mode;
-        let banner_pos = Pos2::new(rect.center().x, rect.min.y + 10.0);
+        let banner_pos = Pos2::new(rect.center().x, rect.min.y + 10.0 + extra_top_offset);
         egui::Area::new(egui::Id::new("sekai_terrain_sculpt_draft_banner"))
             .order(egui::Order::Foreground)
             .pivot(egui::Align2::CENTER_TOP)
             .fixed_pos(banner_pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
-                    .fill(if dark {
-                        Color32::from_rgba_unmultiplied(30, 26, 22, 238)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 250, 242, 244)
-                    })
+                    .fill(theme::rgba(p.draft_banner_bg_rgba))
                     .stroke(Stroke::new(
                         1.2_f32,
                         DomainAccent::Warn.soft_border(p, dark),
@@ -933,12 +943,39 @@ pub(crate) fn show_imported_mask_window(
     }
 
     let mut open = sculpt.mask_panel_open || sculpt.mask_status_message.is_some();
-    egui::Window::new(tr("导入地形轮廓 / 高度图", "Imported Terrain Mask / Heightmap"))
+    if !egui_ctx.wants_keyboard_input()
+        && egui_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        open = false;
+    }
+    if open {
+        let screen = egui_ctx.screen_rect();
+        let raw_avail = egui_ctx.available_rect();
+        let avail = if raw_avail.width() >= 320.0 && raw_avail.height() >= 240.0 {
+            raw_avail
+        } else {
+            screen.shrink(12.0)
+        };
+        let win_w = 336.0_f32;
+        let default_pos = Pos2::new(
+            (avail.left() + 16.0)
+                .max(16.0)
+                .min((avail.right() - win_w - 16.0).max(avail.left() + 8.0)),
+            (avail.top() + 56.0).max(56.0),
+        );
+        egui::Window::new(tr(
+            "导入地形轮廓 / 高度图",
+            "Imported Terrain Mask / Heightmap",
+        ))
         .id(egui::Id::new("sekai_imported_terrain_mask_window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
-        .default_width(336.0)
+        .default_pos(default_pos)
+        .default_width(win_w)
+        .max_height((screen.height() - 72.0).max(280.0))
+        .vscroll(true)
+        .constrain_to(screen.shrink(8.0))
         .show(egui_ctx, |ui| {
             let p = theme::palette(ui);
 
@@ -1262,6 +1299,7 @@ pub(crate) fn show_imported_mask_window(
                 }
             });
         });
+    }
 
     if !open {
         sculpt.mask_panel_open = false;
@@ -1320,25 +1358,22 @@ fn build_cached_mask_preview(
             let color = match mask.mode {
                 ImportedMaskMode::ContourMask => {
                     if lum >= thresh {
-                        Color32::from_rgb(203, 178, 134)
+                        theme::rgb(SCULPT_MASK_THUMB_LAND_SRGB)
                     } else {
-                        Color32::from_rgb(35, 74, 109)
+                        theme::rgb(SCULPT_MASK_THUMB_SEA_SRGB)
                     }
                 }
                 ImportedMaskMode::Heightmap => {
-                    if lum < thresh {
-                        let t = f32::from(lum) / f32::from(thresh.max(1));
-                        lerp_rgb([22, 51, 77], [76, 135, 178], t)
+                    let blend_t = if lum < thresh {
+                        0.35 * (f32::from(lum) / f32::from(thresh.max(1)))
                     } else {
-                        let t = f32::from(lum - thresh) / f32::from((255 - thresh).max(1));
-                        if t < 0.45 {
-                            lerp_rgb([111, 163, 103], [211, 190, 133], t / 0.45)
-                        } else if t < 0.8 {
-                            lerp_rgb([211, 190, 133], [158, 115, 83], (t - 0.45) / 0.35)
-                        } else {
-                            lerp_rgb([158, 115, 83], [242, 239, 234], (t - 0.8) / 0.2)
-                        }
-                    }
+                        0.62 + 0.38 * (f32::from(lum - thresh) / f32::from((255 - thresh).max(1)))
+                    };
+                    theme::blend(
+                        SCULPT_MASK_THUMB_SEA_SRGB,
+                        SCULPT_MASK_THUMB_LAND_SRGB,
+                        blend_t,
+                    )
                 }
             };
             rgba.push(color);
@@ -1413,13 +1448,6 @@ fn build_cached_mask_preview(
     })
 }
 
-fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix =
-        |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8 };
-    Color32::from_rgb(mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2]))
-}
-
 /// Converts a geodesic brush radius in radians to kilometres on an Earth-radius sphere.
 pub(crate) fn brush_radius_km(radius_rad: f32) -> f64 {
     f64::from(radius_rad) * (EARTH_WATER_REFERENCE_RADIUS_M / 1_000.0)
@@ -1427,17 +1455,11 @@ pub(crate) fn brush_radius_km(radius_rad: f32) -> f64 {
 
 /// Returns a distinct, high-contrast cartographic color for each terrain sculpting brush op.
 pub(crate) fn brush_op_color(op: TerrainBrushOp) -> Color32 {
-    match op {
-        TerrainBrushOp::RaiseLand => Color32::from_rgb(208, 106, 52),
-        TerrainBrushOp::LowerSea => Color32::from_rgb(42, 128, 185),
-        TerrainBrushOp::MountainRidge => Color32::from_rgb(142, 86, 186),
-        TerrainBrushOp::FlattenPlateau => Color32::from_rgb(46, 150, 130),
-        TerrainBrushOp::SmoothRelief => Color32::from_rgb(104, 120, 142),
-    }
+    theme::rgb(terrain_brush_op_srgb(op))
 }
 
-fn color_with_alpha(color: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+fn color_with_alpha(rgb: [u8; 3], alpha: u8) -> Color32 {
+    theme::rgba([rgb[0], rgb[1], rgb[2], alpha])
 }
 
 fn common_stroke_prefix_len(
@@ -1671,5 +1693,130 @@ mod tests {
             .unwrap()
             .coastline_segments
             .is_empty());
+    }
+
+    #[test]
+    fn imported_mask_window_stays_within_720p_and_escape_dismisses_and_consumes() {
+        let ctx = egui::Context::default();
+        let mut gray = vec![20u8; 32 * 16];
+        for px in gray.iter_mut().take(32 * 8) {
+            *px = 220;
+        }
+        let mask =
+            ImportedTerrainMask::from_gray8(32, 16, &gray, ImportedMaskMode::Heightmap).unwrap();
+        let draft_edits = TerrainAuthorEdits {
+            imported_mask: Some(mask),
+            strokes: Vec::new(),
+        };
+        let published_edits = TerrainAuthorEdits::default();
+        let mut sculpt = TerrainSculptUiState {
+            active: true,
+            mask_panel_open: true,
+            mask_status_message: Some((false, "Imported OK".to_owned())),
+            ..Default::default()
+        };
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let sctx = TerrainSculptContext {
+            draft_edits: &draft_edits,
+            published_edits: &published_edits,
+            can_undo: true,
+            can_redo: false,
+            build_in_progress: false,
+            preview_summary: TerrainSculptPreviewSummary::default(),
+            preview_coastline: &[],
+        };
+
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |egui_ctx| {
+                    egui::SidePanel::left("test_left_sidebar")
+                        .exact_width(284.0)
+                        .show(egui_ctx, |_| {});
+                    let _ = show_imported_mask_window(egui_ctx, &mut sculpt, sctx);
+                },
+            );
+        }
+        let area_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("sekai_imported_terrain_mask_window")))
+            .expect("imported mask window area rect");
+        let bounds = screen.shrink(8.0);
+        assert!(
+            bounds.contains_rect(area_rect),
+            "imported mask window exceeded 720p bounds: {area_rect:?} vs {bounds:?}"
+        );
+
+        let mut leaked = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |egui_ctx| {
+                let _ = show_imported_mask_window(egui_ctx, &mut sculpt, sctx);
+                leaked = egui_ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            },
+        );
+        assert!(!leaked, "Escape must be consumed when closing mask window");
+        assert!(!sculpt.mask_panel_open);
+        assert!(sculpt.mask_status_message.is_none());
+    }
+
+    #[test]
+    fn draft_banner_shifts_below_cartography_hint_pill_offset() {
+        let ctx = egui::Context::default();
+        let mut sculpt = TerrainSculptUiState::default();
+        let draft_edits = TerrainAuthorEdits {
+            imported_mask: None,
+            strokes: vec![TerrainBrushStroke {
+                op: TerrainBrushOp::RaiseLand,
+                stage: TerrainEditStage::PreErosion,
+                path: vec![[1.0, 0.0, 0.0]],
+                radius_rad: 0.1,
+                strength: 0.8,
+                target_elevation_m: None,
+                falloff: BrushFalloff::WendlandC2,
+            }],
+        };
+        let published_edits = TerrainAuthorEdits::default();
+        let canvas_state = SphericalCanvasState::default();
+        let canvas_rect = Rect::from_min_size(Pos2::new(0.0, 40.0), egui::vec2(800.0, 500.0));
+        let sctx = TerrainSculptContext {
+            draft_edits: &draft_edits,
+            published_edits: &published_edits,
+            can_undo: true,
+            can_redo: false,
+            build_in_progress: false,
+            preview_summary: TerrainSculptPreviewSummary::default(),
+            preview_coastline: &[],
+        };
+
+        let _ = ctx.run(egui::RawInput::default(), |egui_ctx| {
+            egui_ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::new("sekai_cartography_hint_offset_y"), 38.0_f32);
+            });
+            egui::CentralPanel::default().show(egui_ctx, |ui| {
+                let _ =
+                    paint_terrain_sculpt_overlay(ui, &canvas_state, canvas_rect, &mut sculpt, sctx);
+            });
+        });
+
+        let banner_rect = ctx
+            .memory(|mem| mem.area_rect(egui::Id::new("sekai_terrain_sculpt_draft_banner")))
+            .expect("draft banner area rect");
+        assert!(
+            banner_rect.top() >= canvas_rect.min.y + 47.5,
+            "draft banner did not shift below cartography hint pill: {banner_rect:?}"
+        );
     }
 }
