@@ -1025,6 +1025,45 @@ impl PublishedSphericalPresentation {
             expected: &expected,
         };
         gpu.preflight(preparation)?;
+        let next = self.projection_snapshot(candidate)?;
+        gpu.prepare(preparation, next.gpu_packet())?;
+        self.current = next;
+        Ok(())
+    }
+
+    /// Prepares a replacement without advancing the live revision clock.
+    pub(super) fn detached_replacement(
+        &self,
+        candidate: SphericalPresentationCandidate,
+        gpu: &mut SphericalRendererPreparer<'_>,
+    ) -> Result<Self, SphericalPresentationError> {
+        let mut next = Self {
+            current: self.current.snapshot_for_update(),
+        };
+        next.try_replace(candidate, gpu)?;
+        Ok(next)
+    }
+
+    /// Prepares the new view on private GPU buffers. The installed view
+    /// remains the sole publication until the app commits its overlays too.
+    pub(super) fn detached_projection(
+        &self,
+        view: SphericalPresentationViewState,
+        gpu: &mut SphericalRendererPreparer<'_>,
+    ) -> Result<Self, SphericalPresentationError> {
+        let candidate =
+            self.prepare_projection_candidate_for_view(view, SphericalMeshBudgets::DEFAULT)?;
+        let mut next = Self {
+            current: self.current.snapshot_for_update(),
+        };
+        next.try_replace_projection_candidate(candidate, gpu)?;
+        Ok(next)
+    }
+
+    fn projection_snapshot(
+        &self,
+        candidate: SphericalProjectionCandidate,
+    ) -> Result<SphericalPresentationCandidate, SphericalPresentationError> {
         candidate.base.validate_current(self, "projection")?;
         candidate.validate(self)?;
         let mut state = candidate.state;
@@ -1050,9 +1089,7 @@ impl PublishedSphericalPresentation {
         next.state = state;
         next.clock = candidate.clock;
         next.validate()?;
-        gpu.prepare(preparation, next.gpu_packet())?;
-        self.current = next;
-        Ok(())
+        Ok(next)
     }
 
     /// Builds a disposable field-layer candidate without changing current state or revisions.

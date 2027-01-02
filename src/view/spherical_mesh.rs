@@ -1,30 +1,34 @@
 //! Disposable, seam-safe two-dimensional geometry derived from a spherical surface.
 
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
+use rustc_hash::FxHashMap;
 use thiserror::Error;
 
+use super::spherical_projection::{latitude, relative_longitude, SEAM_SNAP_EPSILON};
 use super::{
     ProjectionBounds, ProjectionPoint, SphericalPresentationSource, SphericalProjection,
     SphericalProjectionError,
 };
 use crate::world::spatial::{
-    cross, SphericalSurfaceSnapshot, SurfaceRef, SurfaceRefError, UnitVector3,
+    cross, dot, geometric_midpoint, SphericalSurfaceSnapshot, SurfaceRef, SurfaceRefError,
+    UnitVector3,
 };
 use crate::world::{CellId, EdgeId, MAX_SPHERICAL_CELL_COUNT, MAX_SPHERICAL_EDGE_COUNT};
 
-const MAX_CLIPPED_TRIANGLES_PER_FAN_TRIANGLE: usize = 4;
+// Global allocation budget. Individual polar fans may use more than this
+// share, borrowing the unused allowance of ordinary interior fans.
+const PROJECTED_TRIANGLES_PER_FAN_BUDGET: usize = 4;
 const TRIANGLE_VERTEX_COUNT: usize = 3;
 const MAX_PROJECTED_FRAGMENT_VERTICES: usize = 5;
-const ARC_BISECTION_ITERATIONS: usize = 64;
 const POLE_HORIZONTAL_EPSILON: f64 = 32.0 * f64::EPSILON;
-const SEAM_SNAP_EPSILON: f64 = 64.0 * f64::EPSILON * PI;
 const SPAN_EPSILON: f64 = 2.0e-12;
 const GLOBE_RADIUS_EPSILON: f32 = 2.0e-6;
 
 const DEFAULT_CELL_BUDGET: usize = MAX_SPHERICAL_CELL_COUNT as usize;
 const DEFAULT_TRIANGLE_BUDGET: usize =
-    2 * MAX_SPHERICAL_EDGE_COUNT as usize * MAX_CLIPPED_TRIANGLES_PER_FAN_TRIANGLE;
+    2 * MAX_SPHERICAL_EDGE_COUNT as usize * PROJECTED_TRIANGLES_PER_FAN_BUDGET;
 const DEFAULT_VERTEX_BUDGET: usize = DEFAULT_TRIANGLE_BUDGET * TRIANGLE_VERTEX_COUNT;
 const DEFAULT_INDEX_BUDGET: usize = DEFAULT_VERTEX_BUDGET;
 const DEFAULT_EDGE_SEGMENT_BUDGET: usize = MAX_SPHERICAL_EDGE_COUNT as usize * 2;
@@ -233,9 +237,10 @@ pub enum SphericalMeshError {
     /// A cell fan could not produce finite outward unit-globe geometry.
     #[error("cell {cell:?} produced invalid unit-globe geometry")]
     InvalidGlobeGeometry { cell: CellId },
-    /// An authoritative edge produced a non-finite, degenerate, or cross-map fragment.
+    /// The source vertex table or indices are invalid.
     #[error("amplified mesh arrays are inconsistent")]
     InvalidAmplifiedMesh,
+    /// An authoritative edge produced a non-finite, degenerate, or cross-map fragment.
     #[error("edge {edge:?} produced invalid projected geometry")]
     InvalidEdgeGeometry { edge: EdgeId },
     /// A cell was not represented by any usable display triangle.
@@ -436,26 +441,60 @@ impl PreparedProjectedMap {
         budgets.check_counts(surface.cells().len(), 0, 0, 0)?;
 
         let bounds = projection.bounds();
+        let positions = surface
+            .vertices()
+            .iter()
+            .map(|v| projection.forward(v.position))
+            .collect::<Result<Vec<_>, _>>()?;
+        let centers = surface
+            .cells()
+            .iter()
+            .map(|c| projection.forward(c.centroid))
+            .collect::<Result<Vec<_>, _>>()?;
+        let fan = |(i, side): (usize, usize)| {
+            let cell = &surface.cells()[i];
+            let ring = &cell.boundary_vertices;
+            let [a, b] = [side, (side + 1) % ring.len()].map(|s| ring[s].raw() as usize);
+            (
+                [
+                    cell.centroid,
+                    surface.vertices()[a].position,
+                    surface.vertices()[b].position,
+                ],
+                [centers[i], positions[a], positions[b]],
+            )
+        };
+        let ids = surface
+            .cells()
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| (0..c.boundary_vertices.len()).map(move |side| (i, side)));
+        let cuts = ProjectionCuts::resolve(projection, ids, |id| {
+            let (dirs, points) = fan(id);
+            (dirs, points.map(|p| [p.x(), p.y()]))
+        });
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        for cell in surface.cells() {
-            let triangle_count_before = indices.len() / TRIANGLE_VERTEX_COUNT;
+        for (i, cell) in surface.cells().iter().enumerate() {
+            let before = indices.len();
             for side in 0..cell.boundary_vertices.len() {
-                let first = surface
-                    .vertex(cell.boundary_vertices[side])
-                    .expect("validated cell boundary vertex must exist")
-                    .position;
-                let second = surface
-                    .vertex(cell.boundary_vertices[(side + 1) % cell.boundary_vertices.len()])
-                    .expect("validated cell boundary vertex must exist")
-                    .position;
-                let fan_polygon = angular_fan_polygon(
-                    [cell.centroid, first, second],
-                    projection.central_meridian(),
-                );
-                for fragment in
-                    split_polygon_at_seam(&fan_polygon, projection.central_meridian(), cell.id)?
-                {
+                let (directions, points) = fan((i, side));
+                if outward(directions) <= 0.0 {
+                    return Err(SphericalMeshError::InvalidCellGeometry { cell: cell.id });
+                }
+                if !cuts.needs_cut(points.map(|p| [p.x(), p.y()]), directions) {
+                    append_projected_triangle(
+                        points,
+                        directions,
+                        cell.id,
+                        bounds,
+                        budgets,
+                        &mut vertices,
+                        &mut indices,
+                    )?;
+                    continue;
+                }
+                for fragment in cuts.fragments(directions, cell.id)? {
                     triangulate_fragment(
                         &fragment,
                         cell.id,
@@ -467,27 +506,19 @@ impl PreparedProjectedMap {
                     )?;
                 }
             }
-            if indices.len() / TRIANGLE_VERTEX_COUNT == triangle_count_before {
+            if indices.len() == before {
                 return Err(SphericalMeshError::MissingCellGeometry { cell: cell.id });
             }
         }
 
         let mut edge_segments = Vec::new();
         for edge in surface.edges() {
-            let endpoints = edge.vertices.map(|vertex| {
-                surface
-                    .vertex(vertex)
-                    .expect("validated edge vertex must exist")
-                    .position
-            });
-            append_edge_fragments(
-                endpoints,
-                edge.id,
-                projection,
-                bounds,
-                budgets,
-                &mut edge_segments,
-            )?;
+            let endpoints = edge
+                .vertices
+                .map(|vertex| surface.vertices()[vertex.raw() as usize].position);
+            cuts.visit_edge(endpoints, &mut |ends| {
+                append_edge_fragments(ends, edge.id, &cuts, bounds, budgets, &mut edge_segments)
+            })?;
         }
         budgets.check_counts(
             surface.cells().len(),
@@ -560,7 +591,7 @@ impl PreparedProjectedMap {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct AngularVertex {
     direction: UnitVector3,
     latitude: f64,
@@ -647,6 +678,360 @@ fn globe_winding(triangle: [GlobeVertex; TRIANGLE_VERTEX_COUNT]) -> f32 {
     )
 }
 
+// Only a few polar chords can fold in the projected chart. Record each
+// bisection once for both owners, edge annotations and the installed picks.
+type Fan = [UnitVector3; 3];
+type ArcKey = [[u64; 3]; 2];
+
+fn arc_key(ends: [UnitVector3; 2]) -> ArcKey {
+    let mut pair = ends.map(|v| {
+        v.components()
+            .map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+    });
+    if pair[0] > pair[1] {
+        pair.swap(0, 1);
+    }
+    pair
+}
+
+fn fan_edges([a, b, c]: Fan) -> [[UnitVector3; 2]; 3] {
+    [[a, b], [b, c], [c, a]]
+}
+
+fn outward([a, b, c]: Fan) -> f64 {
+    let [a, b, c] = [a, b, c].map(UnitVector3::components);
+    let ab = std::array::from_fn(|i| b[i] - a[i]);
+    let ac = std::array::from_fn(|i| c[i] - a[i]);
+    dot(cross(ab, ac), a)
+}
+
+/// Immutable cut decisions for the projection actually uploaded to the GPU.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ProjectionCuts {
+    projection: SphericalProjection,
+    polar_width: f64,
+    min_z: f64,
+    splits: FxHashMap<ArcKey, UnitVector3>,
+    // A seam point has one latitude on both copies of the outline.
+    merged: FxHashMap<u64, AngularVertex>,
+}
+
+impl ProjectionCuts {
+    fn new(projection: SphericalProjection) -> Self {
+        Self {
+            projection,
+            polar_width: projection.polar_half_width(),
+            min_z: f64::INFINITY,
+            splits: FxHashMap::default(),
+            merged: FxHashMap::default(),
+        }
+    }
+
+    fn resolve<I: Copy + Eq + std::hash::Hash>(
+        projection: SphericalProjection,
+        ids: impl Iterator<Item = I> + Clone,
+        fan: impl Fn(I) -> (Fan, [[f64; 2]; 3]),
+    ) -> Self {
+        let mut cuts = Self::new(projection);
+        let mut work = VecDeque::new();
+        let mut count = 0usize;
+        for id in ids.clone() {
+            count += 1;
+            let (dirs, points) = fan(id);
+            if !cuts.needs_cut(points, dirs) {
+                continue;
+            }
+            if cuts.folded(dirs) {
+                work.push_back(id);
+            }
+        }
+        if work.is_empty() {
+            return cuts;
+        }
+
+        // A compact chained hash index is needed only when an actual fold
+        // survives seam coalescing. Index original fan IDs, never expanded
+        // geometry. Bucket collisions are resolved by exact endpoint equality.
+        let width = count.isqrt().next_power_of_two();
+        let bucket = |[a, b]: [UnitVector3; 2]| {
+            let sum = (a.components()[2] + b.components()[2]).abs().to_bits();
+            (sum ^ (sum >> 32)) as usize & (width - 1)
+        };
+        let mut incidence = vec![Vec::new(); width];
+        for id in ids {
+            for edge in fan_edges(fan(id).0) {
+                incidence[bucket(edge)].push(id);
+            }
+        }
+        let mut budgets = FxHashMap::default();
+        while let Some(id) = work.pop_front() {
+            let dirs = fan(id).0;
+            let before = cuts.splits.len();
+            // A binary64 coordinate has finitely many significant bits.
+            // Charge every new split to its original fan across ALL visits.
+            cuts.refine(dirs, budgets.entry(id).or_insert(f64::MANTISSA_DIGITS));
+            if cuts.splits.len() == before {
+                continue;
+            }
+            for [a, b] in fan_edges(dirs) {
+                if !cuts.splits.contains_key(&arc_key([a, b])) {
+                    continue;
+                }
+                for &other in &incidence[bucket([a, b])] {
+                    if other != id && fan_edges(fan(other).0).contains(&[b, a]) {
+                        work.push_back(other);
+                    }
+                }
+            }
+        }
+        cuts
+    }
+
+    fn needs_cut(&self, points: [[f64; 2]; 3], directions: Fan) -> bool {
+        let [a, b, c] = points;
+        let span = a[0].max(b[0]).max(c[0]) - a[0].min(b[0]).min(c[0]);
+        span >= self.polar_width - SPAN_EPSILON
+            || area_2d(a, b, c) <= 0.0
+            || directions.iter().any(|d| is_pole(*d))
+            || self.split(directions).is_some()
+    }
+
+    fn split(&self, dirs: Fan) -> Option<[Fan; 2]> {
+        if self.splits.is_empty() || dirs.iter().all(|d| d.components()[2].abs() < self.min_z) {
+            return None;
+        }
+        for (i, [a, b]) in fan_edges(dirs).into_iter().enumerate() {
+            if let Some(&m) = self.splits.get(&arc_key([a, b])) {
+                let c = dirs[(i + 2) % 3];
+                return Some([[a, m, c], [m, b, c]]);
+            }
+        }
+        None
+    }
+
+    fn canonical(&self, mut v: AngularVertex) -> AngularVertex {
+        if v.longitude.abs() == PI {
+            while let Some(&same) = self.merged.get(&v.latitude.to_bits()) {
+                v = AngularVertex {
+                    longitude: v.longitude,
+                    ..same
+                };
+            }
+        }
+        v
+    }
+
+    fn coalesce(&self, fragments: &mut Vec<Vec<AngularVertex>>) {
+        if self.merged.is_empty() {
+            return;
+        }
+        for f in &mut *fragments {
+            for v in &mut *f {
+                *v = self.canonical(*v);
+            }
+            deduplicate_polygon(f);
+        }
+        fragments.retain(|f| f.len() >= 3);
+    }
+
+    fn folded(&mut self, dirs: Fan) -> bool {
+        let Ok(mut pieces) = fan_fragments(dirs, self.projection, CellId::from_raw(0)) else {
+            return false;
+        };
+        self.coalesce(&mut pieces);
+        if pieces
+            .iter()
+            .all(|f| project_fragment(f, self.projection).is_some())
+        {
+            return false;
+        }
+        if pieces.len() == 2 {
+            for f in &pieces {
+                if let Some([lo, hi]) = unresolved_cut(f, self.projection) {
+                    self.merged.insert(hi.latitude.to_bits(), lo);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn refine(&mut self, dirs: Fan, remaining: &mut u32) {
+        if *remaining == 0 {
+            return;
+        }
+        if let Some(children) = self.split(dirs) {
+            for child in children {
+                self.refine(child, remaining);
+            }
+            return;
+        }
+        if !self.folded(dirs) || outward(dirs) <= 0.0 {
+            return;
+        }
+        let longitudes = dirs.map(|dir| relative_longitude(dir, 0.0));
+        let sweep =
+            |i: usize| (unwrap_near(longitudes[(i + 1) % 3], longitudes[i]) - longitudes[i]).abs();
+        let i = (0..3)
+            .max_by(|&a, &b| sweep(a).total_cmp(&sweep(b)))
+            .expect("triangle has three sides");
+        let [a, b] = fan_edges(dirs)[i];
+        if a == b || a.dot(b) <= -1.0 || is_pole(a) || is_pole(b) {
+            return;
+        }
+        let m = geometric_midpoint(a, b);
+        if m == a || m == b {
+            return;
+        }
+        self.min_z = self
+            .min_z
+            .min(a.components()[2].abs())
+            .min(b.components()[2].abs());
+        self.splits.insert(arc_key([a, b]), m);
+        *remaining -= 1;
+        let c = dirs[(i + 2) % 3];
+        self.refine([a, m, c], remaining);
+        self.refine([m, b, c], remaining);
+    }
+
+    fn fragments(
+        &self,
+        dirs: Fan,
+        cell: CellId,
+    ) -> Result<Vec<Vec<AngularVertex>>, SphericalMeshError> {
+        if let Some([first, second]) = self.split(dirs) {
+            let mut fragments = self.fragments(first, cell)?;
+            fragments.extend(self.fragments(second, cell)?);
+            return Ok(fragments);
+        }
+        let mut fragments = fan_fragments(dirs, self.projection, cell)?;
+        self.coalesce(&mut fragments);
+        if fragments.is_empty() {
+            return Err(SphericalMeshError::InvalidCellGeometry { cell });
+        }
+        Ok(fragments)
+    }
+
+    fn visit_edge(
+        &self,
+        [a, b]: [UnitVector3; 2],
+        append: &mut impl FnMut([UnitVector3; 2]) -> Result<(), SphericalMeshError>,
+    ) -> Result<(), SphericalMeshError> {
+        if let Some(&m) = self.splits.get(&arc_key([a, b])) {
+            self.visit_edge([a, m], append)?;
+            self.visit_edge([m, b], append)
+        } else {
+            append([a, b])
+        }
+    }
+}
+
+// Only a clipped ear with two outline points can collapse. For determinant
+// (B-A) x (C-A), propagate one coordinate ulp through each difference.
+// The width of the error interval scales with the local edges, so a small
+// but distinguishable positive ear survives. Real folds still need bisection.
+fn unresolved_cut(
+    piece: &[AngularVertex],
+    projection: SphericalProjection,
+) -> Option<[AngularVertex; 2]> {
+    if piece.len() != 3 {
+        return None;
+    }
+    let i = piece.iter().position(|v| v.longitude.abs() != PI)?;
+    let [a, b, c] = [piece[i], piece[(i + 1) % 3], piece[(i + 2) % 3]];
+    if b.longitude.abs() != PI || b.longitude != c.longitude || b.latitude == c.latitude {
+        return None;
+    }
+    let [p, q, r] = [a, b, c].map(|v| project_angular(v, projection).ok());
+    let (p, q, r) = (p?, q?, r?);
+    let uncertainty =
+        |a: f64, b: f64, c: f64| f64::EPSILON * a.abs().max(b.abs()).max(c.abs()) * 2.0;
+    let dx = uncertainty(p.x(), q.x(), r.x());
+    let dy = uncertainty(p.y(), q.y(), r.y());
+    let bound = dx * ((q.y() - p.y()).abs() + (r.y() - p.y()).abs() + dy)
+        + dy * ((q.x() - p.x()).abs() + (r.x() - p.x()).abs() + dx);
+    if signed_area([p, q, r]).abs() > bound {
+        return None;
+    }
+    Some(if b.latitude < c.latitude {
+        [b, c]
+    } else {
+        [c, b]
+    })
+}
+
+// A triangle enclosing the axis has no single continuous longitude chart.
+// Connect the pole to the three sides. A side through the pole contributes
+// no sector, only its two incident meridians (as in d3-geo antimeridian).
+fn fan_fragments(
+    directions: [UnitVector3; 3],
+    projection: SphericalProjection,
+    cell: CellId,
+) -> Result<Vec<Vec<AngularVertex>>, SphericalMeshError> {
+    let central = projection.central_meridian();
+    let polygon = angular_fan_polygon(directions, central);
+    if polygon.len() == 3 {
+        let span = (polygon[1].longitude - polygon[2].longitude).abs();
+        let through = |a: usize, b: usize| through_pole(polygon[a].longitude, polygon[b].longitude);
+        if span > PI || through(0, 1) || through(1, 2) || through(2, 0) {
+            let mut result = Vec::new();
+            let pole = fan_pole(directions);
+            for i in 0..3 {
+                let j = (i + 1) % 3;
+                if !through(i, j) {
+                    let sector = angular_fan_polygon([pole, directions[i], directions[j]], central);
+                    result.extend(split_polygon_at_seam(&sector, central, cell)?);
+                }
+            }
+            return Ok(result);
+        }
+    }
+    let mut fragments = split_polygon_at_seam(&polygon, central, cell)?;
+    if fragments.len() == 2 {
+        // Different angular cuts can project to the *same* point at the
+        // limit of the polar chart. Collapse that repeated seam vertex on
+        // both sides. Only a clipped, now two-point piece can disappear.
+        for fragment in &mut fragments {
+            let mut seam = fragment
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.longitude.abs() == PI);
+            if let (Some((_, a)), Some((i, b))) = (seam.next(), seam.next()) {
+                if project_angular(*a, projection)? == project_angular(*b, projection)? {
+                    fragment.remove(i);
+                }
+            }
+        }
+        fragments.retain(|f| f.len() >= TRIANGLE_VERTEX_COUNT);
+    }
+    if fragments.is_empty() {
+        return Err(SphericalMeshError::InvalidCellGeometry { cell });
+    }
+    Ok(fragments)
+}
+
+fn through_pole(a: f64, b: f64) -> bool {
+    ((a - b).abs() - PI).abs() <= SEAM_SNAP_EPSILON
+}
+
+fn edge_pole([a, b]: [UnitVector3; 2]) -> UnitVector3 {
+    // For opposite meridians the shorter route goes via the pole on
+    // the same side as the sum of the signed endpoint latitudes.
+    let z = latitude(a) + latitude(b);
+    UnitVector3::from_verified_unit_components([0.0, 0.0, z.signum()])
+}
+
+fn fan_pole(dirs: Fan) -> UnitVector3 {
+    // Outward CCW implies the enclosed pole is on the positive side
+    // of every directed edge plane. Choose the best-conditioned one.
+    let z = fan_edges(dirs)
+        .map(|[a, b]| cross(a.components(), b.components())[2])
+        .into_iter()
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .expect("three sides");
+    UnitVector3::from_verified_unit_components([0.0, 0.0, z.signum()])
+}
+
 fn angular_fan_polygon(
     directions: [UnitVector3; TRIANGLE_VERTEX_COUNT],
     central_meridian: f64,
@@ -691,7 +1076,7 @@ fn angular_fan_polygon(
 
 fn is_pole(direction: UnitVector3) -> bool {
     let [x, y, _] = direction.components();
-    x == 0.0 && y == 0.0
+    x * x + y * y <= POLE_HORIZONTAL_EPSILON * POLE_HORIZONTAL_EPSILON
 }
 
 fn pole_copy(mut vertex: AngularVertex, longitude: f64) -> AngularVertex {
@@ -732,32 +1117,6 @@ fn angular_edge(directions: [UnitVector3; 2], central_meridian: f64) -> Option<[
     ])
 }
 
-fn latitude(direction: UnitVector3) -> f64 {
-    direction.components()[2].asin()
-}
-
-fn relative_longitude(direction: UnitVector3, central_meridian: f64) -> f64 {
-    let [x, y, _] = direction.components();
-    wrap_radians(y.atan2(x) - central_meridian)
-}
-
-fn continuous_relative_longitude(
-    direction: UnitVector3,
-    central_meridian: f64,
-    reference: f64,
-) -> f64 {
-    let [x, y, _] = direction.components();
-    if x.hypot(y) <= POLE_HORIZONTAL_EPSILON {
-        reference
-    } else {
-        unwrap_near(relative_longitude(direction, central_meridian), reference)
-    }
-}
-
-fn wrap_radians(angle: f64) -> f64 {
-    (angle + PI).rem_euclid(2.0 * PI) - PI
-}
-
 fn unwrap_near(longitude: f64, reference: f64) -> f64 {
     longitude + ((reference - longitude) / (2.0 * PI)).round() * (2.0 * PI)
 }
@@ -796,7 +1155,18 @@ fn split_polygon_at_seam(
     let first = clip_polygon(&snapped, seam, first_keeps_less, central_meridian, cell)?;
     let mut second = clip_polygon(&snapped, seam, !first_keeps_less, central_meridian, cell)?;
     for vertex in &mut second {
-        vertex.longitude += second_shift;
+        // Subtracting a full turn need not undo the earlier addition
+        // exactly. Reuse the original chart longitude of each surviving
+        // endpoint, including the incident endpoint of a polar copy.
+        vertex.longitude = if vertex.longitude == seam {
+            seam + second_shift
+        } else {
+            let endpoint = snapped
+                .iter()
+                .find(|v| v.longitude == vertex.longitude && !is_pole(v.direction))
+                .ok_or(SphericalMeshError::InvalidCellGeometry { cell })?;
+            relative_longitude(endpoint.direction, central_meridian)
+        };
     }
 
     Ok([first, second]
@@ -843,15 +1213,15 @@ fn clip_polygon(
 }
 
 fn deduplicate_polygon(polygon: &mut Vec<AngularVertex>) {
-    polygon.dedup_by(|left, right| same_angular_vertex(*left, *right));
-    if polygon.len() > 1 && same_angular_vertex(polygon[0], *polygon.last().unwrap()) {
+    // Only identical chart points are duplicates. A unit-vector dot test
+    // loses all differences of order sqrt(epsilon), including real slivers.
+    let same = |a: &AngularVertex, b: &AngularVertex| {
+        a.longitude == b.longitude && a.latitude == b.latitude
+    };
+    polygon.dedup_by(|a, b| same(a, b));
+    if polygon.len() > 1 && same(&polygon[0], &polygon[polygon.len() - 1]) {
         polygon.pop();
     }
-}
-
-fn same_angular_vertex(left: AngularVertex, right: AngularVertex) -> bool {
-    left.direction.dot(right.direction) >= 1.0 - 8.0 * f64::EPSILON
-        && (left.longitude - right.longitude).abs() <= 8.0 * f64::EPSILON
 }
 
 fn arc_intersection(
@@ -861,38 +1231,29 @@ fn arc_intersection(
     central_meridian: f64,
 ) -> Option<AngularVertex> {
     if start.longitude == seam {
-        return Some(AngularVertex {
-            longitude: seam,
-            ..start
-        });
+        return Some(start);
     }
     if end.longitude == seam {
-        return Some(AngularVertex {
-            longitude: seam,
-            ..end
-        });
+        return Some(end);
     }
-    if (start.longitude - seam).is_sign_positive() == (end.longitude - seam).is_sign_positive() {
+    if (start.longitude < seam) == (end.longitude < seam) {
         return None;
     }
-
-    let mut low_t = 0.0;
-    let mut high_t = 1.0;
-    let start_is_low = start.longitude < seam;
-    for _ in 0..ARC_BISECTION_ITERATIONS {
-        let mid_t = (low_t + high_t) * 0.5;
-        let direction = minor_arc_point(start.direction, end.direction, mid_t)?;
-        // Keep longitude on the same continuous copy throughout bisection. Raw
-        // wrapped longitude alone would jump by 2*pi at the very seam we seek.
-        let expected = start.longitude + (end.longitude - start.longitude) * mid_t;
-        let longitude = continuous_relative_longitude(direction, central_meridian, expected);
-        if (longitude < seam) == start_is_low {
-            low_t = mid_t;
-        } else {
-            high_t = mid_t;
-        }
+    if is_pole(start.direction) && start.direction == end.direction {
+        return Some(pole_copy(start, seam));
     }
-    let direction = minor_arc_point(start.direction, end.direction, (low_t + high_t) * 0.5)?;
+
+    // The meridian plane cuts the chord in the inverse ratio of the
+    // endpoints' unsigned plane distances. Radial normalization then
+    // puts that point on the minor arc. The sum is symmetric even if a
+    // neighbour traverses the edge backwards or on another longitude copy.
+    let (sin, cos) = central_meridian.sin_cos();
+    let distance = |[x, y, _]: [f64; 3]| (x * sin - y * cos).abs();
+    let a = start.direction.components();
+    let b = end.direction.components();
+    let (da, db) = (distance(a), distance(b));
+    let [x, y, z] = std::array::from_fn(|i| a[i] * db + b[i] * da);
+    let direction = UnitVector3::new(x, y, z).ok()?;
     Some(AngularVertex {
         direction,
         latitude: latitude(direction),
@@ -900,15 +1261,46 @@ fn arc_intersection(
     })
 }
 
-fn minor_arc_point(start: UnitVector3, end: UnitVector3, amount: f64) -> Option<UnitVector3> {
-    let start = start.components();
-    let end = end.components();
-    UnitVector3::new(
-        start[0] * (1.0 - amount) + end[0] * amount,
-        start[1] * (1.0 - amount) + end[1] * amount,
-        start[2] * (1.0 - amount) + end[2] * amount,
-    )
-    .ok()
+struct ProjectedFragment {
+    points: Vec<ProjectionPoint>,
+    corners: [usize; MAX_PROJECTED_FRAGMENT_VERTICES],
+    triangles: Vec<[usize; 3]>,
+}
+
+fn project_fragment(
+    fragment: &[AngularVertex],
+    projection: SphericalProjection,
+) -> Option<ProjectedFragment> {
+    if fragment.len() > MAX_PROJECTED_FRAGMENT_VERTICES {
+        return None;
+    }
+    let mut points = fragment
+        .iter()
+        .map(|&vertex| project_angular(vertex, projection))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let mut corners = std::array::from_fn(|i| i);
+    // A polar copy may coincide with its incident endpoint in Equal
+    // Earth. Keep the original endpoint (including its source stencil)
+    // and remove only the redundant copy, also across the closing side.
+    for i in (0..points.len()).rev() {
+        if is_pole(fragment[corners[i]].direction) && points.len() > 1 {
+            let n = points.len();
+            if [(i + n - 1) % n, (i + 1) % n]
+                .into_iter()
+                .any(|j| points[j] == points[i] && !is_pole(fragment[corners[j]].direction))
+            {
+                points.remove(i);
+                corners.copy_within(i + 1..n, i);
+            }
+        }
+    }
+    let triangles = triangulate_projected_polygon(&points)?;
+    Some(ProjectedFragment {
+        points,
+        corners,
+        triangles,
+    })
 }
 
 fn triangulate_fragment(
@@ -920,33 +1312,16 @@ fn triangulate_fragment(
     vertices: &mut Vec<ProjectedMapVertex>,
     indices: &mut Vec<u32>,
 ) -> Result<(), SphericalMeshError> {
-    if !(TRIANGLE_VERTEX_COUNT..=MAX_PROJECTED_FRAGMENT_VERTICES).contains(&fragment.len()) {
-        return Err(SphericalMeshError::InvalidCellGeometry { cell });
-    }
-    let mut points = fragment
-        .iter()
-        .map(|&vertex| project_angular(vertex, projection))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| SphericalMeshError::InvalidCellGeometry { cell })?;
-    // Every fragment vertex carries its authoritative unit direction (seam
-    // splits interpolate it on the arc), so the display mesh forwards it
-    // instead of numerically inverting the projection. Winding repairs must
-    // keep both sequences aligned, hence the pre-reversal here.
-    let mut directions = fragment
-        .iter()
-        .map(|vertex| vertex.direction)
-        .collect::<Vec<_>>();
-    let twice_area = projected_polygon_twice_area(&points);
-    if twice_area.is_finite() && twice_area < 0.0 {
-        points.reverse();
-        directions.reverse();
-    }
-    let triangles = triangulate_projected_polygon(&mut points)
+    let ProjectedFragment {
+        points,
+        corners,
+        triangles,
+    } = project_fragment(fragment, projection)
         .ok_or(SphericalMeshError::InvalidCellGeometry { cell })?;
     for triangle in triangles {
         append_projected_triangle(
             triangle.map(|index| points[index]),
-            triangle.map(|index| directions[index]),
+            triangle.map(|index| fragment[corners[index]].direction),
             cell,
             bounds,
             budgets,
@@ -973,7 +1348,7 @@ fn append_projected_triangle(
         return Err(SphericalMeshError::InvalidCellGeometry { cell });
     }
     let signed_area = signed_area(points);
-    if !signed_area.is_finite() || signed_area <= projected_area_epsilon(&points) {
+    if !signed_area.is_finite() || signed_area <= 0.0 {
         return Err(SphericalMeshError::InvalidCellGeometry { cell });
     }
     let half_width = (bounds.max_x() - bounds.min_x()) * 0.5;
@@ -1015,114 +1390,69 @@ fn append_projected_triangle(
 }
 
 fn triangulate_projected_polygon(
-    points: &mut [ProjectionPoint],
+    points: &[ProjectionPoint],
 ) -> Option<Vec<[usize; TRIANGLE_VERTEX_COUNT]>> {
     if !(TRIANGLE_VERTEX_COUNT..=MAX_PROJECTED_FRAGMENT_VERTICES).contains(&points.len())
-        || points
-            .iter()
-            .any(|point| !point.x().is_finite() || !point.y().is_finite())
+        || !projected_polygon_is_simple(points)
     {
         return None;
     }
-    let epsilon = projected_area_epsilon(points);
-    if !projected_polygon_is_simple(points, epsilon) {
-        return None;
-    }
-    let mut polygon_area = projected_polygon_twice_area(points);
-    if !polygon_area.is_finite() || polygon_area.abs() <= epsilon {
-        return None;
-    }
-    if polygon_area < 0.0 {
-        points.reverse();
-        polygon_area = -polygon_area;
-    }
-
+    // All ears, including the last triangle, must have positive orientation.
+    // The disjoint ears partition the simple polygon by construction. A
+    // second shoelace sum about the map origin cancels on narrow fragments.
     let mut remaining = (0..points.len()).collect::<Vec<_>>();
     let mut triangles = Vec::with_capacity(points.len() - 2);
-    for _ in 0..MAX_PROJECTED_FRAGMENT_VERTICES {
-        if remaining.len() == TRIANGLE_VERTEX_COUNT {
-            break;
-        }
+    while remaining.len() > TRIANGLE_VERTEX_COUNT {
         let mut ear = None;
         for position in 0..remaining.len() {
-            let previous = remaining[(position + remaining.len() - 1) % remaining.len()];
-            let current = remaining[position];
-            let next = remaining[(position + 1) % remaining.len()];
-            let triangle = [points[previous], points[current], points[next]];
-            if signed_area(triangle) <= epsilon {
-                continue;
+            let indices = [
+                remaining[(position + remaining.len() - 1) % remaining.len()],
+                remaining[position],
+                remaining[(position + 1) % remaining.len()],
+            ];
+            let [a, b, c] = indices.map(|i| points[i]);
+            if signed_area([a, b, c]) > 0.0
+                && !remaining.iter().any(|&i| {
+                    !indices.contains(&i)
+                        && signed_area([a, b, points[i]]) >= 0.0
+                        && signed_area([b, c, points[i]]) >= 0.0
+                        && signed_area([c, a, points[i]]) >= 0.0
+                })
+            {
+                ear = Some((position, indices));
+                break;
             }
-            if remaining.iter().copied().any(|candidate| {
-                candidate != previous
-                    && candidate != current
-                    && candidate != next
-                    && point_in_triangle_inclusive(points[candidate], triangle, epsilon)
-            }) {
-                continue;
-            }
-            ear = Some((position, [previous, current, next]));
-            break;
         }
         let (position, triangle) = ear?;
         triangles.push(triangle);
         remaining.remove(position);
     }
-    if remaining.len() != TRIANGLE_VERTEX_COUNT {
+    let last = [remaining[0], remaining[1], remaining[2]];
+    let area = signed_area(last.map(|i| points[i]));
+    if !area.is_finite() || area <= 0.0 {
         return None;
     }
-    let final_triangle = [remaining[0], remaining[1], remaining[2]];
-    if signed_area(final_triangle.map(|index| points[index])) <= epsilon {
-        return None;
-    }
-    triangles.push(final_triangle);
-    if triangles.len() != points.len() - 2 {
-        return None;
-    }
-
-    let triangle_area = triangles
-        .iter()
-        .map(|triangle| signed_area(triangle.map(|index| points[index])))
-        .sum::<f64>();
-    if (triangle_area - polygon_area).abs() > epsilon * points.len() as f64 * 2.0 {
-        return None;
-    }
+    triangles.push(last);
     Some(triangles)
 }
 
-fn projected_polygon_twice_area(points: &[ProjectionPoint]) -> f64 {
-    points
-        .iter()
-        .zip(points.iter().cycle().skip(1))
-        .map(|(start, end)| start.x() * end.y() - end.x() * start.y())
-        .sum()
-}
-
-fn projected_area_epsilon(points: &[ProjectionPoint]) -> f64 {
-    let scale = points
-        .iter()
-        .flat_map(|point| [point.x().abs(), point.y().abs()])
-        .fold(1.0_f64, f64::max);
-    64.0 * f64::EPSILON * scale * scale
-}
-
-fn projected_polygon_is_simple(points: &[ProjectionPoint], epsilon: f64) -> bool {
-    for index in 0..points.len() {
-        let next = (index + 1) % points.len();
-        if projected_distance_squared(points[index], points[next]) <= epsilon * epsilon {
+fn projected_polygon_is_simple(points: &[ProjectionPoint]) -> bool {
+    for i in 0..points.len() {
+        let next = (i + 1) % points.len();
+        if points[i] == points[next] {
             return false;
         }
-        for other in index + 1..points.len() {
-            let other_next = (other + 1) % points.len();
-            if index == other_next || next == other {
-                continue;
-            }
-            if projected_segments_intersect(
-                points[index],
-                points[next],
-                points[other],
-                points[other_next],
-                epsilon,
-            ) {
+        for j in i + 1..points.len() {
+            let other_next = (j + 1) % points.len();
+            if i != other_next
+                && next != j
+                && projected_segments_intersect(
+                    points[i],
+                    points[next],
+                    points[j],
+                    points[other_next],
+                )
+            {
                 return false;
             }
         }
@@ -1131,65 +1461,29 @@ fn projected_polygon_is_simple(points: &[ProjectionPoint], epsilon: f64) -> bool
 }
 
 fn projected_segments_intersect(
-    first_start: ProjectionPoint,
-    first_end: ProjectionPoint,
-    second_start: ProjectionPoint,
-    second_end: ProjectionPoint,
-    epsilon: f64,
+    a: ProjectionPoint,
+    b: ProjectionPoint,
+    c: ProjectionPoint,
+    d: ProjectionPoint,
 ) -> bool {
-    let orientations = [
-        projected_cross(first_start, first_end, second_start),
-        projected_cross(first_start, first_end, second_end),
-        projected_cross(second_start, second_end, first_start),
-        projected_cross(second_start, second_end, first_end),
-    ];
-    if orientations[0] * orientations[1] < 0.0 && orientations[2] * orientations[3] < 0.0 {
-        return true;
-    }
-    (orientations[0].abs() <= epsilon
-        && projected_point_on_segment(second_start, first_start, first_end, epsilon))
-        || (orientations[1].abs() <= epsilon
-            && projected_point_on_segment(second_end, first_start, first_end, epsilon))
-        || (orientations[2].abs() <= epsilon
-            && projected_point_on_segment(first_start, second_start, second_end, epsilon))
-        || (orientations[3].abs() <= epsilon
-            && projected_point_on_segment(first_end, second_start, second_end, epsilon))
-}
-
-fn projected_point_on_segment(
-    point: ProjectionPoint,
-    start: ProjectionPoint,
-    end: ProjectionPoint,
-    epsilon: f64,
-) -> bool {
-    point.x() >= start.x().min(end.x()) - epsilon
-        && point.x() <= start.x().max(end.x()) + epsilon
-        && point.y() >= start.y().min(end.y()) - epsilon
-        && point.y() <= start.y().max(end.y()) + epsilon
-}
-
-fn point_in_triangle_inclusive(
-    point: ProjectionPoint,
-    triangle: [ProjectionPoint; TRIANGLE_VERTEX_COUNT],
-    epsilon: f64,
-) -> bool {
-    projected_cross(triangle[0], triangle[1], point) >= -epsilon
-        && projected_cross(triangle[1], triangle[2], point) >= -epsilon
-        && projected_cross(triangle[2], triangle[0], point) >= -epsilon
-}
-
-fn projected_cross(start: ProjectionPoint, end: ProjectionPoint, point: ProjectionPoint) -> f64 {
-    (end.x() - start.x()) * (point.y() - start.y())
-        - (end.y() - start.y()) * (point.x() - start.x())
-}
-
-fn projected_distance_squared(first: ProjectionPoint, second: ProjectionPoint) -> f64 {
-    (first.x() - second.x()).powi(2) + (first.y() - second.y()).powi(2)
+    let on_segment = |p: ProjectionPoint, start: ProjectionPoint, end: ProjectionPoint| {
+        (start.x().min(end.x())..=start.x().max(end.x())).contains(&p.x())
+            && (start.y().min(end.y())..=start.y().max(end.y())).contains(&p.y())
+    };
+    let abc = signed_area([a, b, c]);
+    let abd = signed_area([a, b, d]);
+    let cda = signed_area([c, d, a]);
+    let cdb = signed_area([c, d, b]);
+    (abc == 0.0 && on_segment(c, a, b))
+        || (abd == 0.0 && on_segment(d, a, b))
+        || (cda == 0.0 && on_segment(a, c, d))
+        || (cdb == 0.0 && on_segment(b, c, d))
+        || (abc * abd < 0.0 && cda * cdb < 0.0)
 }
 
 fn signed_area(points: [ProjectionPoint; TRIANGLE_VERTEX_COUNT]) -> f64 {
-    (points[1].x() - points[0].x()) * (points[2].y() - points[0].y())
-        - (points[1].y() - points[0].y()) * (points[2].x() - points[0].x())
+    let [a, b, c] = points.map(|p| [p.x(), p.y()]);
+    area_2d(a, b, c)
 }
 
 fn triangle_x_span(points: [ProjectionPoint; TRIANGLE_VERTEX_COUNT]) -> f64 {
@@ -1214,58 +1508,43 @@ fn project_angular(
 fn append_edge_fragments(
     endpoints: [UnitVector3; 2],
     edge: EdgeId,
-    projection: SphericalProjection,
+    cuts: &ProjectionCuts,
     bounds: ProjectionBounds,
     budgets: SphericalMeshBudgets,
     output: &mut Vec<ProjectedEdgeSegment>,
 ) -> Result<(), SphericalMeshError> {
+    let projection = cuts.projection;
     let segment_count_before = output.len();
     let [start, end] = angular_edge(endpoints, projection.central_meridian())
         .ok_or(SphericalMeshError::InvalidEdgeGeometry { edge })?;
-    if end.longitude > PI {
-        let intersection = arc_intersection(start, end, PI, projection.central_meridian())
-            .ok_or(SphericalMeshError::InvalidEdgeGeometry { edge })?;
-        append_edge_segment(
-            start,
-            intersection,
-            edge,
-            projection,
-            bounds,
-            budgets,
-            output,
-        )?;
-        append_edge_segment(
-            shifted_longitude(intersection, -2.0 * PI),
-            shifted_longitude(end, -2.0 * PI),
-            edge,
-            projection,
-            bounds,
-            budgets,
-            output,
-        )?;
-    } else if end.longitude < -PI {
-        let intersection = arc_intersection(start, end, -PI, projection.central_meridian())
-            .ok_or(SphericalMeshError::InvalidEdgeGeometry { edge })?;
-        append_edge_segment(
-            start,
-            intersection,
-            edge,
-            projection,
-            bounds,
-            budgets,
-            output,
-        )?;
-        append_edge_segment(
-            shifted_longitude(intersection, 2.0 * PI),
-            shifted_longitude(end, 2.0 * PI),
-            edge,
-            projection,
-            bounds,
-            budgets,
-            output,
+    let mut append = |a, b| append_edge_segment(a, b, edge, projection, bounds, budgets, output);
+    if through_pole(start.longitude, end.longitude) {
+        if start.latitude == -end.latitude {
+            // Antipodes have no unique minor arc.
+            return Err(SphericalMeshError::InvalidEdgeGeometry { edge });
+        }
+        let [first, second] = endpoints.map(|d| {
+            angular_edge([d, edge_pole(endpoints)], projection.central_meridian())
+                .expect("a through-pole edge has no polar endpoint")
+        });
+        append(first[0], first[1])?;
+        append(second[1], second[0])?;
+    } else if end.longitude.abs() > PI {
+        let seam = PI.copysign(end.longitude);
+        let intersection = cuts.canonical(
+            arc_intersection(start, end, seam, projection.central_meridian())
+                .ok_or(SphericalMeshError::InvalidEdgeGeometry { edge })?,
+        );
+        append(start, intersection)?;
+        append(
+            shifted_longitude(intersection, -2.0 * seam),
+            AngularVertex {
+                longitude: relative_longitude(end.direction, projection.central_meridian()),
+                ..end
+            },
         )?;
     } else {
-        append_edge_segment(start, end, edge, projection, bounds, budgets, output)?;
+        append(start, end)?;
     }
     if output.len() == segment_count_before {
         return Err(SphericalMeshError::InvalidEdgeGeometry { edge });
@@ -1287,9 +1566,6 @@ fn append_edge_segment(
     budgets: SphericalMeshBudgets,
     output: &mut Vec<ProjectedEdgeSegment>,
 ) -> Result<(), SphericalMeshError> {
-    if start.direction == end.direction && start.longitude == end.longitude {
-        return Ok(());
-    }
     let start = project_angular(start, projection)
         .map_err(|_| SphericalMeshError::InvalidEdgeGeometry { edge })?;
     let end = project_angular(end, projection)
@@ -1298,10 +1574,12 @@ fn append_edge_segment(
         .into_iter()
         .all(f64::is_finite);
     let half_width = (bounds.max_x() - bounds.min_x()) * 0.5;
-    if !finite
-        || (start.x() == end.x() && start.y() == end.y())
-        || (start.x() - end.x()).abs() > half_width + SPAN_EPSILON
-    {
+    // A cut can land exactly on a projected endpoint. The caller still
+    // requires at least one nonzero segment for the authoritative edge.
+    if start == end {
+        return Ok(());
+    }
+    if !finite || (start.x() - end.x()).abs() > half_width + SPAN_EPSILON {
         return Err(SphericalMeshError::InvalidEdgeGeometry { edge });
     }
     let next = checked_add(output.len(), 1, "projected edge-segment count")?;
@@ -1372,12 +1650,14 @@ pub(crate) struct AtlasSiteSample {
     pub(crate) weights: [f32; 2],
 }
 
-/// The far end of a cut edge and its share of the projected seam vertex.
+/// Extra source stencils for an edge cut or a point interior to the original leaf.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub(crate) struct AtlasSeamSample {
     pub(crate) source: AtlasSiteSample,
     pub(crate) fraction: f32,
+    pub(crate) third: AtlasSiteSample,
+    pub(crate) third_fraction: f32,
 }
 
 /// One packed GPU word with the Whittaker–Ricklefs and Köppen categories.
@@ -1432,7 +1712,12 @@ impl AtlasDisplayVertex {
 }
 
 impl AmplifiedSurfaceMesh {
-    /// Validates cardinalities, finiteness, and index bounds once.
+    /// Creates a mesh of finite nonzero directions with outward spherical
+    /// winding. Clockwise triples swap only their last two indices so the
+    /// provoking vertex and its flat attributes stay fixed.
+    ///
+    /// # Errors
+    /// Rejects inconsistent arrays, invalid indices and degenerate faces.
     pub fn new(
         directions: Vec<[f64; 3]>,
         colors: Vec<[u8; 4]>,
@@ -1465,15 +1750,24 @@ impl AmplifiedSurfaceMesh {
         {
             return Err(SphericalMeshError::InvalidAmplifiedMesh);
         }
-        if directions
-            .iter()
-            .any(|direction| direction.iter().any(|component| !component.is_finite()))
-        {
+        if directions.iter().any(|direction| {
+            *direction == [0.0; 3] || direction.iter().any(|component| !component.is_finite())
+        }) {
             return Err(SphericalMeshError::InvalidAmplifiedMesh);
         }
-        let vertex_count = directions.len();
-        if indices.iter().any(|&index| index as usize >= vertex_count) {
-            return Err(SphericalMeshError::InvalidAmplifiedMesh);
+        let mut indices = indices;
+        for tri in indices.chunks_exact_mut(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| directions.get(i as usize).copied());
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else {
+                return Err(SphericalMeshError::InvalidAmplifiedMesh);
+            };
+            let area = outward([a, b, c].map(UnitVector3::from_verified_unit_components));
+            if !area.is_finite() || area == 0.0 {
+                return Err(SphericalMeshError::InvalidAmplifiedMesh);
+            }
+            if area < 0.0 {
+                tri.swap(1, 2);
+            }
         }
         Ok(Self {
             dry_sources,
@@ -1607,12 +1901,11 @@ pub fn project_unit_direction(
     projection: SphericalProjection,
     direction: [f64; 3],
 ) -> Option<[f64; 2]> {
-    let [x, y, z] = direction;
-    let longitude = y.atan2(x);
-    let latitude = z.clamp(-1.0, 1.0).asin();
-    let relative = wrap_radians(longitude - projection.central_meridian());
+    if direction == [0.0; 3] || direction.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
     projection
-        .forward_latitude_relative_longitude(latitude, relative)
+        .forward(UnitVector3::from_verified_unit_components(direction))
         .ok()
         .map(|point| [point.x(), point.y()])
 }
@@ -1644,12 +1937,17 @@ pub struct AmplifiedMapVertex {
 /// entries in `seam_vertices`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectedAmplifiedMap {
+    cuts: ProjectionCuts,
     base_positions: Vec<[f64; 2]>,
     seam_vertices: Vec<AmplifiedMapVertex>,
     indices: Vec<u32>,
 }
 
 impl ProjectedAmplifiedMap {
+    pub(crate) fn into_cuts(self) -> ProjectionCuts {
+        self.cuts
+    }
+
     /// Returns the projected planar positions for the shared direction-domain vertices.
     pub fn base_positions(&self) -> &[[f64; 2]] {
         &self.base_positions
@@ -1673,143 +1971,100 @@ impl ProjectedAmplifiedMap {
 
 /// Projects the amplified mesh for one map view.
 ///
-/// Almost every subdivision triangle projects directly through the shared
-/// vertex table; a triangle whose projected x-span exceeds half the outline
-/// width (or with a non-finite corner) is re-cut through the seam pipeline,
-/// its continuous Atlas attributes re-interpolated on the source
-/// triangle. Triangles the seam pipeline cannot represent are dropped rather
-/// than failing the whole view.
+/// Interior triangles use the shared vertex table. Seam and polar fragments
+/// carry interpolated Atlas attributes from the source triangle.
+///
+/// # Errors
+/// Returns an error if a fragment is invalid or an index exceeds the packed
+/// map representation. The caller receives no partial triangle list.
 pub fn project_amplified_map(
     mesh: &AmplifiedSurfaceMesh,
     projection: SphericalProjection,
-) -> ProjectedAmplifiedMap {
+) -> Result<ProjectedAmplifiedMap, SphericalMeshError> {
     #[cfg(not(target_arch = "wasm32"))]
     use rayon::prelude::*;
 
-    let bounds = projection.bounds();
-    let half_width = (bounds.max_x() - bounds.min_x()) * 0.5 + SPAN_EPSILON;
-    let central_meridian = projection.central_meridian();
     #[cfg(not(target_arch = "wasm32"))]
-    let base_positions: Vec<[f64; 2]> = mesh
-        .directions()
-        .par_iter()
-        .map(|direction| project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]))
-        .collect();
+    let directions = mesh.directions().par_iter();
     #[cfg(target_arch = "wasm32")]
-    let base_positions: Vec<[f64; 2]> = mesh
-        .directions()
-        .iter()
-        .map(|direction| project_unit_direction(projection, *direction).unwrap_or([f64::NAN; 2]))
-        .collect();
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let (seam_vertices, indices) = {
-        // The triangle pass runs in order-preserving parallel chunks: plain
-        // triangles reference the shared vertex table directly, seam cuts
-        // push their fragment vertices into a chunk-local list and mark the
-        // indices with SEAM_LOCAL_FLAG; the sequential merge then appends
-        // each chunk's extras and rewrites the marked indices. Same
-        // triangles, same positions and colors as the sequential pass —
-        // only the appended-vertex order differs.
-        let chunk_triangles = 32_768 * TRIANGLE_VERTEX_COUNT;
-        let chunks: Vec<(Vec<u32>, Vec<AmplifiedMapVertex>)> = mesh
-            .indices()
-            .par_chunks(chunk_triangles)
-            .map(|chunk| {
-                let mut local_indices = Vec::with_capacity(chunk.len());
-                let mut extra = Vec::new();
-                for triangle in chunk.chunks_exact(TRIANGLE_VERTEX_COUNT) {
-                    let corners = [triangle[0], triangle[1], triangle[2]];
-                    let positions = corners.map(|index| base_positions[index as usize]);
-                    let directions = corners.map(|index| mesh.directions[index as usize]);
-                    if !needs_seam_cut(positions, directions, half_width) {
-                        local_indices.extend_from_slice(triangle);
-                    } else {
-                        append_seam_cut_triangle(
-                            mesh,
-                            corners,
-                            projection,
-                            central_meridian,
-                            &mut extra,
-                            &mut local_indices,
-                        );
-                    }
-                }
-                (local_indices, extra)
-            })
-            .collect();
-        let total_seam: usize = chunks.iter().map(|(_, extra)| extra.len()).sum();
-        let mut seam_vertices = Vec::with_capacity(total_seam);
-        let mut indices = Vec::with_capacity(mesh.indices().len());
-        for (local_indices, extra) in chunks {
-            let Ok(base) = u32::try_from(base_positions.len() + seam_vertices.len()) else {
-                break;
-            };
-            if u32::try_from(base_positions.len() + seam_vertices.len() + extra.len()).is_err() {
-                break;
+    let directions = mesh.directions().iter();
+    let base_positions: Vec<[f64; 2]> = directions
+        .map(|d| {
+            project_unit_direction(projection, *d).ok_or(SphericalMeshError::InvalidAmplifiedMesh)
+        })
+        .collect::<Result<_, _>>()?;
+    if base_positions.len() >= SEAM_LOCAL_FLAG as usize {
+        return Err(SphericalMeshError::InvalidAmplifiedMesh);
+    }
+    let fan = |corners: [u32; 3]| {
+        (
+            corners
+                .map(|i| UnitVector3::from_verified_unit_components(mesh.directions[i as usize])),
+            corners.map(|i| base_positions[i as usize]),
+        )
+    };
+    let cuts = ProjectionCuts::resolve(projection, 0..mesh.triangle_count(), |i| {
+        let t = &mesh.indices[i * 3..];
+        fan([t[0], t[1], t[2]])
+    });
+    let project_chunk = |chunk: &[u32]| {
+        let mut indices = Vec::with_capacity(chunk.len());
+        let mut extra = Vec::new();
+        for triangle in chunk.chunks_exact(3) {
+            let corners = [triangle[0], triangle[1], triangle[2]];
+            let (dirs, points) = fan(corners);
+            if cuts.needs_cut(points, dirs) {
+                append_seam_cut_triangle(mesh, corners, &cuts, &mut extra, &mut indices)?;
+            } else {
+                indices.extend_from_slice(triangle);
             }
-            indices.extend(local_indices.into_iter().map(|index| {
-                if index & SEAM_LOCAL_FLAG != 0 {
-                    base + (index & !SEAM_LOCAL_FLAG)
-                } else {
-                    index
+        }
+        Ok::<_, SphericalMeshError>((indices, extra))
+    };
+    let rebase =
+        |indices: &mut [u32], start: usize, len: usize| -> Result<(), SphericalMeshError> {
+            checked_u32(start + len, "amplified vertex count")?;
+            for index in indices {
+                if *index & SEAM_LOCAL_FLAG != 0 {
+                    *index = start as u32 + (*index & !SEAM_LOCAL_FLAG);
                 }
-            }));
+            }
+            Ok(())
+        };
+    #[cfg(not(target_arch = "wasm32"))]
+    let (indices, seam_vertices) = {
+        // Chunk-local seam indices keep the parallel merge order stable.
+        let chunks: Vec<_> = mesh
+            .indices
+            .par_chunks(32_768 * TRIANGLE_VERTEX_COUNT)
+            .map(project_chunk)
+            .collect::<Result<_, _>>()?;
+        let mut indices = Vec::with_capacity(mesh.indices.len());
+        let mut seam_vertices =
+            Vec::with_capacity(chunks.iter().map(|(_, extra)| extra.len()).sum());
+        for (mut local, extra) in chunks {
+            rebase(
+                &mut local,
+                base_positions.len() + seam_vertices.len(),
+                extra.len(),
+            )?;
+            indices.extend(local);
             seam_vertices.extend(extra);
         }
-        (seam_vertices, indices)
+        (indices, seam_vertices)
     };
-
     #[cfg(target_arch = "wasm32")]
-    let (seam_vertices, indices) = {
-        // Single pass avoids duplicating the full index buffer in 32-bit WASM linear memory.
-        let mut seam_vertices = Vec::new();
-        let mut indices = Vec::with_capacity(mesh.indices().len());
-        let base_count = u32::try_from(base_positions.len()).ok();
-        for triangle in mesh.indices().chunks_exact(TRIANGLE_VERTEX_COUNT) {
-            let corners = [triangle[0], triangle[1], triangle[2]];
-            let positions = corners.map(|index| base_positions[index as usize]);
-            let directions = corners.map(|index| mesh.directions[index as usize]);
-            if !needs_seam_cut(positions, directions, half_width) {
-                indices.extend_from_slice(triangle);
-            } else if let Some(base) = base_count {
-                let start = indices.len();
-                let seam_before = seam_vertices.len();
-                append_seam_cut_triangle(
-                    mesh,
-                    corners,
-                    projection,
-                    central_meridian,
-                    &mut seam_vertices,
-                    &mut indices,
-                );
-                if u32::try_from(base_positions.len() + seam_vertices.len()).is_err() {
-                    seam_vertices.truncate(seam_before);
-                    indices.truncate(start);
-                } else {
-                    for index in &mut indices[start..] {
-                        *index = base + (*index & !SEAM_LOCAL_FLAG);
-                    }
-                }
-            }
-        }
-        (seam_vertices, indices)
+    let (indices, seam_vertices) = {
+        let (mut indices, extra) = project_chunk(&mesh.indices)?;
+        rebase(&mut indices, base_positions.len(), extra.len())?;
+        (indices, extra)
     };
-
-    ProjectedAmplifiedMap {
+    Ok(ProjectedAmplifiedMap {
+        cuts,
         base_positions,
         seam_vertices,
         indices,
-    }
-}
-
-fn needs_seam_cut(positions: [[f64; 2]; 3], directions: [[f64; 3]; 3], half_width: f64) -> bool {
-    let [a, b, c] = positions.map(|p| p[0]);
-    a.max(b).max(c) - a.min(b).min(c) > half_width
-        || positions.iter().flatten().any(|p| !p.is_finite())
-        || directions
-            .iter()
-            .any(|[x, y, _]| x.hypot(*y) <= POLE_HORIZONTAL_EPSILON)
+    })
 }
 
 /// Reads the Atlas attributes of one installed leaf at a projected pick point.
@@ -1817,6 +2072,7 @@ fn needs_seam_cut(positions: [[f64; 2]; 3], directions: [[f64; 3]; 3], half_widt
 /// seam fragments and flat metadata as the upload.
 pub(crate) fn sample_amplified_triangle(
     mesh: &AmplifiedSurfaceMesh,
+    cuts: &ProjectionCuts,
     triangle: usize,
     view: super::SphericalPresentationViewState,
     direction: UnitVector3,
@@ -1831,9 +2087,11 @@ pub(crate) fn sample_amplified_triangle(
             let point = project_unit_direction(projection, direction.components())?;
             let positions = directions
                 .map(|dir| project_unit_direction(projection, dir).unwrap_or([f64::NAN; 2]));
-            let bounds = projection.bounds();
-            let half_width = (bounds.max_x() - bounds.min_x()) * 0.5 + SPAN_EPSILON;
-            if !needs_seam_cut(positions, directions, half_width) {
+            if cuts.projection != projection {
+                return None;
+            }
+            let directions = directions.map(UnitVector3::from_verified_unit_components);
+            if !cuts.needs_cut(positions, directions) {
                 return Some(AtlasDisplayVertex::interpolate(
                     atlas,
                     planar_weights(positions, point)?,
@@ -1841,14 +2099,7 @@ pub(crate) fn sample_amplified_triangle(
             }
             let mut vertices = Vec::new();
             let mut indices = Vec::new();
-            append_seam_cut_triangle(
-                mesh,
-                corners,
-                projection,
-                projection.central_meridian(),
-                &mut vertices,
-                &mut indices,
-            );
+            append_seam_cut_triangle(mesh, corners, cuts, &mut vertices, &mut indices).ok()?;
             indices.chunks_exact(3).find_map(|triangle| {
                 let vertices = [triangle[0], triangle[1], triangle[2]]
                     .map(|i| vertices[(i & !SEAM_LOCAL_FLAG) as usize]);
@@ -1902,51 +2153,41 @@ const SEAM_LOCAL_FLAG: u32 = 1 << 31;
 fn append_seam_cut_triangle(
     mesh: &AmplifiedSurfaceMesh,
     corners: [u32; 3],
-    projection: SphericalProjection,
-    central_meridian: f64,
+    cuts: &ProjectionCuts,
     vertices: &mut Vec<AmplifiedMapVertex>,
     indices: &mut Vec<u32>,
-) {
+) -> Result<(), SphericalMeshError> {
     let directions = corners.map(|corner| {
         UnitVector3::from_verified_unit_components(mesh.directions()[corner as usize])
     });
-    // Flat patches keep their provoking-vertex color through the cut.
     let flat_color = mesh.colors()[corners[0] as usize];
-    let polygon = angular_fan_polygon(directions, central_meridian);
-    let Ok(fragments) = split_polygon_at_seam(&polygon, central_meridian, CellId::from_raw(0))
-    else {
-        return;
-    };
-    for fragment in fragments {
-        if fragment.len() < TRIANGLE_VERTEX_COUNT {
-            continue;
-        }
-        let mut projected = Vec::with_capacity(fragment.len());
-        for vertex in &fragment {
-            let Ok(point) = project_angular(*vertex, projection) else {
-                projected.clear();
-                break;
-            };
-            projected.push((point, vertex.direction));
-        }
-        if projected.len() < TRIANGLE_VERTEX_COUNT {
-            continue;
-        }
-        if vertices.len() + projected.len() >= SEAM_LOCAL_FLAG as usize {
-            return;
+    let owner = CellId::from_raw(mesh.owner_cells[corners[0] as usize]);
+    let invalid = SphericalMeshError::InvalidCellGeometry { cell: owner };
+    let before = indices.len();
+    for fragment in cuts.fragments(directions, owner)? {
+        let ProjectedFragment {
+            points,
+            corners: sources,
+            triangles,
+        } = project_fragment(&fragment, cuts.projection).ok_or_else(|| invalid.clone())?;
+        if vertices.len() + points.len() >= SEAM_LOCAL_FLAG as usize {
+            return Err(SphericalMeshError::InvalidAmplifiedMesh);
         }
         let base = SEAM_LOCAL_FLAG | vertices.len() as u32;
         let atlas = corners.map(|index| mesh.atlas_vertex(index as usize));
-        for (point, direction) in &projected {
-            let weights = spherical_triangle_weights(directions, *direction);
+        for (point, source) in points.iter().zip(sources) {
+            let vertex = fragment[source];
+            let weights = spherical_triangle_weights(directions, vertex.direction);
+            if weights.iter().any(|w| !w.is_finite()) {
+                return Err(invalid);
+            }
             let mut attributes = AtlasDisplayVertex::interpolate(atlas, weights);
-            // A seam intersection lies on a source leaf edge. Keep both Delaunay
-            // stencils when the edge endpoints came from different source faces.
-            let opposite = (0..3)
-                .min_by(|&a, &b| weights[a].total_cmp(&weights[b]))
-                .expect("three corners");
-            let a = (opposite + 1) % 3;
-            let b = (opposite + 2) % 3;
+            // A cut of a child edge or an inserted pole can lie inside
+            // the original leaf. Keep the smallest weight too, and make
+            // the largest the GPU's implicit residual to avoid cancellation.
+            let mut order = [0, 1, 2];
+            order.sort_unstable_by(|&a, &b| weights[b].total_cmp(&weights[a]));
+            let [a, b, c] = order;
             attributes.source = atlas[a].source;
             vertices.push(AmplifiedMapVertex {
                 position: [point.x(), point.y()],
@@ -1956,41 +2197,53 @@ fn append_seam_cut_triangle(
                 atlas: attributes,
                 seam: AtlasSeamSample {
                     source: atlas[b].source,
-                    fraction: weights[b] / (weights[a] + weights[b]),
+                    fraction: weights[b],
+                    third: atlas[c].source,
+                    third_fraction: weights[c],
                 },
             });
         }
-        for corner in 1..projected.len() - 1 {
-            let (Ok(second), Ok(third)) = (
-                u32::try_from(corner).map(|c| base + c),
-                u32::try_from(corner + 1).map(|c| base + c),
-            ) else {
-                return;
-            };
-            indices.extend_from_slice(&[base, second, third]);
+        for triangle in triangles {
+            if triangle_x_span(triangle.map(|i| points[i]))
+                > cuts.projection.bounds().max_x() + SPAN_EPSILON
+            {
+                return Err(invalid);
+            }
+            indices.extend(triangle.map(|i| base + i as u32));
         }
     }
+    if indices.len() == before {
+        return Err(invalid);
+    }
+    Ok(())
 }
 
 /// Intersects a radial ray with the triangle's chord plane and returns its affine weights.
-fn spherical_triangle_weights([a, b, c]: [UnitVector3; 3], direction: UnitVector3) -> [f32; 3] {
-    use crate::world::spatial::dot;
-
-    let [a, b, c] = [a, b, c].map(UnitVector3::components);
-    let ab = std::array::from_fn(|i| b[i] - a[i]);
-    let ac = std::array::from_fn(|i| c[i] - a[i]);
-    let normal = cross(ab, ac);
+fn spherical_triangle_weights(triangle: Fan, direction: UnitVector3) -> [f32; 3] {
     let ray = direction.components();
-    let scale = dot(normal, a) / dot(normal, ray);
-    let offset = std::array::from_fn(|i| scale.mul_add(ray[i], -a[i]));
-    let normal_squared = dot(normal, normal);
-    let b_weight = dot(cross(offset, ac), normal) / normal_squared;
-    let c_weight = dot(cross(ab, offset), normal) / normal_squared;
-    [
-        (1.0 - b_weight - c_weight) as f32,
-        b_weight as f32,
-        c_weight as f32,
-    ]
+    // Cramer's rule in the basis of the three rays, followed by homogeneous
+    // division. Differences about the query preserve small leaf areas.
+    let areas = fan_edges(triangle).map(|[b, c]| {
+        let [b, c] = [b, c].map(UnitVector3::components);
+        let normal = cross(b, std::array::from_fn(|i| c[i] - b[i]));
+        let area = dot(
+            ray,
+            cross(
+                std::array::from_fn(|i| b[i] - ray[i]),
+                std::array::from_fn(|i| c[i] - ray[i]),
+            ),
+        );
+        // Unit coordinates have absolute rounding error at most epsilon.
+        // A ray indistinguishable from the edge plane uses two stencils.
+        let error = 2.0 * f64::EPSILON * normal.iter().map(|x| x.abs()).sum::<f64>();
+        if area.abs() <= error {
+            0.0
+        } else {
+            area
+        }
+    });
+    let sum = areas.iter().sum::<f64>();
+    [areas[1], areas[2], areas[0]].map(|a| (a / sum) as f32)
 }
 
 #[cfg(test)]
@@ -2023,6 +2276,514 @@ mod tests {
             target_cell_count: cell_count,
         })
         .unwrap()
+    }
+
+    // First rejected fan at the production Draft resolution. Preserve the
+    // actual vertex bits to exercise both seam fragments without a world build.
+    const REPRO_MERIDIAN: f64 = -2.551_527_027_588_285;
+    const PROJECTIONS: [SphericalProjectionKind; 2] = [
+        SphericalProjectionKind::EqualEarth,
+        SphericalProjectionKind::Equirectangular,
+    ];
+
+    // Seed 42. Actual corners from L2 (sector 3 child 1), L1 (sector 2),
+    // L15 (sector 0, child 1 repeated 14 times), and L2 (sector 4 child 1).
+    #[test]
+    fn atlas_grazing_seams_keep_main_piece_without_refinement() {
+        for (cell, m, dirs) in [
+            (
+                13734,
+                3.1197559463580298,
+                [
+                    [0.7601123025435551, -0.01660098858021509, 0.6495796292219258],
+                    [
+                        0.7560883299007252,
+                        -0.013321108936986445,
+                        0.6543340014431628,
+                    ],
+                    [
+                        0.7560881338936545,
+                        -0.013321354920635077,
+                        0.6543342229230332,
+                    ],
+                ],
+            ),
+            (
+                9245,
+                2.4652242303915486,
+                [
+                    [0.746093476375631, -0.5988687538028692, 0.29103391594163786],
+                    [0.7527452193645165, -0.5871136152459814, 0.2977788399410874],
+                    [0.752745003720493, -0.587113548930174, 0.2977795158106942],
+                ],
+            ),
+            (
+                15288,
+                2.6294478181962493,
+                [
+                    [
+                        0.8441300295663065,
+                        -0.47455134740114613,
+                        -0.2494905045570736,
+                    ],
+                    [
+                        0.8441296243671759,
+                        -0.47455166247195885,
+                        -0.2494912762218966,
+                    ],
+                    [
+                        0.8441296243925747,
+                        -0.47455166241614366,
+                        -0.24949127624212697,
+                    ],
+                ],
+            ),
+            (
+                17069,
+                2.629906664283821,
+                [
+                    [0.842654266388462, -0.4732129903363388, -0.25691098286033454],
+                    [0.844130040500882, -0.4745507479954699, -0.24949160767632925],
+                    [
+                        0.8441298324341471,
+                        -0.47455120523378086,
+                        -0.24949144194914785,
+                    ],
+                ],
+            ),
+        ] {
+            let mesh = super::AmplifiedSurfaceMesh::with_sources(
+                dirs.to_vec(),
+                vec![[0; 4]; 3],
+                vec![0, 1, 2],
+                (vec![0; 3], vec![cell; 3]),
+                vec![],
+            )
+            .unwrap();
+            let projection =
+                SphericalProjection::new(SphericalProjectionKind::EqualEarth, m).unwrap();
+            let projected = super::project_amplified_map(&mesh, projection).unwrap();
+            assert!(projected.cuts.splits.is_empty(), "{cell}");
+            assert!(!projected.indices.is_empty());
+            for tri in projected.indices.chunks_exact(3) {
+                let [a, b, c] = [tri[0], tri[1], tri[2]]
+                    .map(|i| projected.seam_vertices[i as usize - 3].position);
+                assert!(super::area_2d(a, b, c) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn outward_correction_preserves_the_provoking_vertex_and_rejects_zero_area() {
+        let dirs = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let build = |idx| super::AmplifiedSurfaceMesh::new(dirs.to_vec(), vec![[0; 4]; 3], idx);
+        assert_eq!(build(vec![1, 0, 2]).unwrap().indices(), [1, 2, 0]);
+        assert!(matches!(
+            build(vec![1, 1, 2]),
+            Err(SphericalMeshError::InvalidAmplifiedMesh)
+        ));
+    }
+
+    #[test]
+    fn polar_cut_retains_all_three_source_stencils() {
+        let dirs = [-2.0, 0.0, 2.0].map(|lon| direction(lon, 1.4));
+        let atlas = [0, 1, 2].map(|i| super::AtlasDisplayVertex {
+            bed_m: (i == 2) as u8 as f32,
+            source: super::AtlasSiteSample {
+                cells: [i; 3],
+                weights: [0.; 2],
+            },
+            ..Default::default()
+        });
+        let mesh = super::AmplifiedSurfaceMesh::with_sources(
+            dirs.map(UnitVector3::components).to_vec(),
+            vec![[0; 4]; 3],
+            vec![0, 1, 2],
+            (vec![0; 3], vec![0; 3]),
+            atlas.to_vec(),
+        )
+        .unwrap();
+        let p = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
+        let map = super::project_amplified_map(&mesh, p).unwrap();
+        let weights =
+            super::spherical_triangle_weights(dirs, UnitVector3::new(0., 0., 1.).unwrap());
+        let pole = map
+            .seam_vertices
+            .iter()
+            .find(|v| v.position[1] == p.bounds().max_y())
+            .unwrap();
+        let mut packed = [0.0; 3];
+        packed[pole.atlas.source.cells[0] as usize] =
+            1.0 - pole.seam.fraction - pole.seam.third_fraction;
+        packed[pole.seam.source.cells[0] as usize] = pole.seam.fraction;
+        packed[pole.seam.third.cells[0] as usize] = pole.seam.third_fraction;
+        assert!(packed
+            .into_iter()
+            .zip(weights)
+            .all(|(w, e)| w > 0.0 && (w - e).abs() <= f32::EPSILON));
+        assert_eq!(pole.atlas.bed_m, weights[2]);
+        assert!(map
+            .seam_vertices
+            .iter()
+            .any(|v| v.seam.fraction > 0.0 && v.seam.third_fraction == 0.0));
+    }
+
+    #[test]
+    fn cell_19408_retains_the_grazing_fragment_and_the_shared_arc_cut() {
+        let dirs = [
+            [0.8123622485748521, 0.5439988277428904, -0.2100782056872425],
+            [0.8054809678293657, 0.5488859619302212, -0.22343815981296503],
+            [0.8036889977097005, 0.5571592740444605, -0.20894386400807938],
+        ]
+        .map(UnitVector3::from_verified_unit_components);
+        for kind in PROJECTIONS {
+            let projection = SphericalProjection::new(kind, REPRO_MERIDIAN).unwrap();
+            let fragments =
+                super::fan_fragments(dirs, projection, CellId::from_raw(19408)).unwrap();
+            assert_eq!(fragments.len(), 2);
+            for f in &fragments {
+                assert_fragment_partition(f, projection);
+            }
+            for endpoints in [[dirs[0], dirs[1]], [dirs[1], dirs[0]]] {
+                let mut edges = Vec::new();
+                append_edge_fragments(
+                    endpoints,
+                    EdgeId::from_raw(0),
+                    &super::ProjectionCuts::new(projection),
+                    projection.bounds(),
+                    SphericalMeshBudgets::default(),
+                    &mut edges,
+                )
+                .unwrap();
+                assert_eq!(edges.len(), 2);
+                for edge in edges {
+                    for point in [edge.start(), edge.end()] {
+                        assert!(fragments
+                            .iter()
+                            .flatten()
+                            .any(|&v| project_angular(v, projection) == Ok(point)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pole_inside_an_amplified_leaf_fills_the_cap_and_is_pickable_on_both_sides() {
+        use crate::view::{MapCamera, SphericalPresentationViewState, SphericalViewMode};
+        let directions = [-2.0, 0.0, 2.0].map(|lon| direction(lon, 1.4).components());
+        let mesh =
+            super::AmplifiedSurfaceMesh::new(directions.to_vec(), vec![[0; 4]; 3], vec![0, 1, 2])
+                .unwrap();
+        for kind in PROJECTIONS {
+            let projection = SphericalProjection::new(kind, 0.0).unwrap();
+            let view = SphericalPresentationViewState::new(
+                SphericalViewMode::Map,
+                projection,
+                MapCamera::default(),
+                GlobeCamera::default(),
+            );
+            let map = super::project_amplified_map(&mesh, projection).unwrap();
+            let mut top = 0.0;
+            for tri in map.indices.chunks_exact(3) {
+                let [a, b, c] =
+                    [tri[0], tri[1], tri[2]].map(|i| map.seam_vertices[i as usize - 3].position);
+                assert!(super::area_2d(a, b, c) > 0.0);
+                for (p, q) in [(a, b), (b, c), (c, a)] {
+                    assert!((p[0] - q[0]).abs() <= projection.bounds().max_x());
+                    if p[1] == projection.bounds().max_y() && p[1] == q[1] {
+                        top += p[0] - q[0];
+                    }
+                }
+            }
+            assert!((top - 2.0 * projection.polar_half_width()).abs() < GEOMETRY_EPSILON);
+            for side in [-1.0, 1.0] {
+                let point = projection.forward(direction(side * 3.1, 1.55)).unwrap();
+                let dir = projection.inverse(point).unwrap();
+                assert!(super::sample_amplified_triangle(&mesh, &map.cuts, 0, view, dir).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn folded_atlas_chord_is_split_on_both_incident_fans() {
+        // Atlas seed 42, cell 24825. Side zero contains the south pole,
+        // side one folds in Equal Earth when drawn as a straight chord.
+        let dirs = vec![
+            [
+                0.0039788705281536335,
+                -0.013940058554434956,
+                -0.9998949161571027,
+            ],
+            [
+                -0.005225533851788213,
+                -0.005290459650298099,
+                -0.9999723520341213,
+            ],
+            [
+                0.0002628110139249402,
+                0.00033965446395903986,
+                -0.999999907782604,
+            ],
+            [
+                0.007751965755079996,
+                -0.0019584323476856745,
+                -0.9999680352739638,
+            ],
+        ];
+        let mesh = super::AmplifiedSurfaceMesh::new(dirs, vec![[0; 4]; 4], vec![0, 1, 2, 0, 2, 3])
+            .unwrap();
+        let projection =
+            SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
+        let map = super::project_amplified_map(&mesh, projection).unwrap();
+        let midpoint = crate::world::spatial::geometric_midpoint(
+            UnitVector3::from_verified_unit_components(mesh.directions[0]),
+            UnitVector3::from_verified_unit_components(mesh.directions[2]),
+        );
+        let mid = super::project_unit_direction(projection, midpoint.components()).unwrap();
+        let position = |i: u32| {
+            if (i as usize) < mesh.directions.len() {
+                map.base_positions[i as usize]
+            } else {
+                map.seam_vertices[i as usize - mesh.directions.len()].position
+            }
+        };
+        let mut incidence = [0; 2];
+        for triangle in map.indices.chunks_exact(3) {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(position);
+            assert!(super::area_2d(a, b, c) > 0.0);
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                if [p, q] == [map.base_positions[0], mid] {
+                    incidence[0] += 1;
+                }
+                if [q, p] == [map.base_positions[0], mid] {
+                    incidence[1] += 1;
+                }
+            }
+        }
+        assert_eq!(incidence, [1, 1]);
+        // Reprojection of a clone must not change this published chart.
+        let view = crate::view::SphericalPresentationViewState::new(
+            crate::view::SphericalViewMode::Map,
+            projection,
+            crate::view::MapCamera::default(),
+            GlobeCamera::default(),
+        );
+        let dir = projection
+            .inverse(crate::view::ProjectionPoint::new(
+                0.001,
+                -1.3173417591574133,
+            ))
+            .unwrap();
+        let pick =
+            || [0, 1].map(|i| super::sample_amplified_triangle(&mesh, &map.cuts, i, view, dir));
+        let before = pick();
+        assert_eq!(before.iter().flatten().count(), 1);
+        let other =
+            SphericalProjection::new(SphericalProjectionKind::Equirectangular, 0.3).unwrap();
+        let second = super::project_amplified_map(&mesh.clone(), other).unwrap();
+        assert_eq!(pick(), before);
+        assert!(super::sample_amplified_triangle(&mesh, &second.cuts, 0, view, dir).is_none());
+    }
+
+    #[test]
+    fn coincident_polar_copy_keeps_the_real_corner_in_both_meshes() {
+        let directions = [
+            direction(0.0, FRAC_PI_2 - 1e-9),
+            direction(PI, 1.55),
+            direction(-1.0, 1.54),
+        ];
+        let mesh = super::AmplifiedSurfaceMesh::with_sources(
+            directions.map(UnitVector3::components).to_vec(),
+            vec![[0; 4]; 3],
+            vec![0, 1, 2],
+            (vec![0; 3], vec![0; 3]),
+            [1., 2., 3.]
+                .map(|bed_m| super::AtlasDisplayVertex {
+                    bed_m,
+                    ..Default::default()
+                })
+                .to_vec(),
+        )
+        .unwrap();
+        for kind in PROJECTIONS {
+            let p = SphericalProjection::new(kind, 0.0).unwrap();
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            let cell = CellId::from_raw(0);
+            for f in super::fan_fragments(directions, p, cell).unwrap() {
+                triangulate_fragment(
+                    &f,
+                    cell,
+                    p,
+                    p.bounds(),
+                    SphericalMeshBudgets::DEFAULT,
+                    &mut vertices,
+                    &mut indices,
+                )
+                .unwrap();
+            }
+            let map = super::project_amplified_map(&mesh, p).unwrap();
+            assert_eq!(indices.len(), map.indices().len());
+            let corner = p.forward(directions[0]).unwrap();
+            assert!(map
+                .seam_vertices
+                .iter()
+                .any(|v| v.position == [corner.x(), corner.y()] && v.atlas.bed_m == 1.0));
+            for (v, &i) in vertices.iter().zip(map.indices()) {
+                let xy = map.seam_vertices[i as usize - 3].position;
+                assert_eq!(xy, [v.position.x(), v.position.y()]);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_map_closes_the_polar_edge_of_a_rotated_octahedron() {
+        // Align an octahedron's face normal almost with north. The two
+        // symmetric sites keep the incident Voronoi edge on the meridian.
+        let (s, c) = (1e-9_f64).sin_cos();
+        let z = 1.0 / 3f64.sqrt();
+        let x = (2.0_f64 / 3.0).sqrt();
+        let y = std::f64::consts::FRAC_1_SQRT_2;
+        let sites = [[x, 0., z], [-x / 2., y, z], [-x / 2., -y, z]]
+            .into_iter()
+            .flat_map(|[x, y, z]| {
+                [1., -1.].map(|sign| {
+                    UnitVector3::new(sign * (x * c + z * s), sign * y, sign * (z * c - x * s))
+                        .unwrap()
+                })
+            })
+            .collect::<Vec<_>>();
+        let triangles = (0..8)
+            .flat_map(|mask| [mask & 1, 2 + ((mask >> 1) & 1), 4 + (mask >> 2)])
+            .collect::<Vec<_>>();
+        let s = crate::generators::spatial::build_source_voronoi_surface(
+            Meters::new(RADIUS).unwrap(),
+            &sites,
+            &triangles,
+            &mut || false,
+        )
+        .unwrap();
+        for kind in PROJECTIONS {
+            let p = SphericalProjection::new(kind, 0.).unwrap();
+            let map = PreparedProjectedMap::build(source(&s), &s, p, SphericalMeshBudgets::DEFAULT)
+                .unwrap();
+            assert_eq!(map.cell_count(), sites.len());
+        }
+    }
+
+    #[test]
+    fn collapsed_polar_child_and_cross_equator_axis_have_geometric_limits() {
+        let p = SphericalProjection::new(SphericalProjectionKind::EqualEarth, 0.0).unwrap();
+        let ends = [direction(0.0, FRAC_PI_2 - 1e-9), direction(PI, 1.55)];
+        let cuts = super::ProjectionCuts::new(p);
+        let mut segments = Vec::new();
+        let mut append = |pair| {
+            append_edge_fragments(
+                pair,
+                EdgeId::from_raw(0),
+                &cuts,
+                p.bounds(),
+                SphericalMeshBudgets::default(),
+                &mut segments,
+            )
+        };
+        append(ends).unwrap();
+        assert!(append([direction(0.0, 0.0), direction(PI, 0.0)]).is_err());
+        assert!(matches!(
+            append([ends[0]; 2]),
+            Err(SphericalMeshError::InvalidEdgeGeometry { .. })
+        ));
+        assert_eq!(segments.len(), 1);
+        let dirs = [
+            direction(-FRAC_PI_2, 0.2),
+            direction(FRAC_PI_2 - 0.1, 0.2),
+            direction(PI, -0.65),
+        ];
+        assert!(super::outward(dirs) > 0.0);
+        assert_eq!(super::fan_pole(dirs).components(), [0., 0., 1.]);
+    }
+
+    #[test]
+    fn through_pole_edges_stop_at_the_two_incident_meridians() {
+        let endpoints = [direction(0.2, 1.4), direction(0.2 - PI, 1.3)];
+        for kind in PROJECTIONS {
+            let projection = SphericalProjection::new(kind, 0.0).unwrap();
+            let mut edges = Vec::new();
+            append_edge_fragments(
+                endpoints,
+                EdgeId::from_raw(0),
+                &super::ProjectionCuts::new(projection),
+                projection.bounds(),
+                SphericalMeshBudgets::default(),
+                &mut edges,
+            )
+            .unwrap();
+            assert_eq!(edges.len(), 2);
+            assert_eq!(edges[0].end().y(), projection.bounds().max_y());
+            assert_eq!(edges[1].start().y(), projection.bounds().max_y());
+            assert!(edges[0].end().x() > 0.0 && edges[1].start().x() < 0.0);
+        }
+    }
+
+    #[test]
+    fn collinear_boundary_vertex_partitions_without_a_zero_area_ear() {
+        let fragment =
+            [[0.0, 0.0], [0.2, 0.0], [0.4, 0.0], [0.4, 0.4], [0.0, 0.4]].map(angular_vertex);
+        let projection =
+            SphericalProjection::new(SphericalProjectionKind::Equirectangular, 0.0).unwrap();
+        assert_fragment_partition(&fragment, projection);
+        assert!(super::project_fragment(&fragment[..3], projection).is_none());
+    }
+
+    // Whole surfaces exercise shared arcs and polar closure. Keep this off
+    // the ordinary test path because High traverses over a million fans.
+    #[test]
+    #[ignore = "offline release sweep of the production resolutions"]
+    fn production_projection_sweep() {
+        use crate::world::natural::NaturalQualityProfile::{Draft, High, Standard};
+        for profile in [Draft, Standard, High] {
+            let surface = surface(profile.authoritative_target_cell_count());
+            let source = source(&surface);
+            for kind in PROJECTIONS {
+                for m in [
+                    0.0,
+                    0.3,
+                    FRAC_PI_2,
+                    PI - 1e-9,
+                    PI - 1e-13,
+                    1e-12,
+                    REPRO_MERIDIAN,
+                    -0.23685541688741313,
+                ] {
+                    let projection = SphericalProjection::new(kind, m).unwrap();
+                    let map = PreparedProjectedMap::build(
+                        source.clone(),
+                        &surface,
+                        projection,
+                        SphericalMeshBudgets::default(),
+                    )
+                    .unwrap_or_else(|error| panic!("{profile:?} {kind:?} {m}: {error}"));
+                    if kind == SphericalProjectionKind::Equirectangular {
+                        let area = map
+                            .vertices
+                            .chunks_exact(3)
+                            .map(|v| {
+                                super::signed_area([v[0].position, v[1].position, v[2].position])
+                            })
+                            .sum::<f64>()
+                            * 0.5;
+                        let bounds = projection.bounds();
+                        let expected =
+                            (bounds.max_x() - bounds.min_x()) * (bounds.max_y() - bounds.min_y());
+                        assert!(
+                            (area - expected).abs() < GEOMETRY_EPSILON,
+                            "{profile:?} {m}: {area}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2133,14 +2894,7 @@ mod tests {
             .all(|vertex| (-PI..=PI).contains(&vertex.longitude)));
     }
 
-    fn relative_longitude(direction: UnitVector3, central_meridian: f64) -> f64 {
-        let [x, y, _] = direction.components();
-        (y.atan2(x) - central_meridian + PI).rem_euclid(2.0 * PI) - PI
-    }
-
-    fn unwrap_near(longitude: f64, reference: f64) -> f64 {
-        longitude + ((reference - longitude) / (2.0 * PI)).round() * (2.0 * PI)
-    }
+    use super::{relative_longitude, unwrap_near};
 
     fn authoritative_fan_counts(
         surface: &SphericalSurfaceSnapshot,
@@ -2165,10 +2919,10 @@ mod tests {
                             .unwrap()
                             .position;
                         let directions = [cell.centroid, first, second];
-                        if directions.iter().any(|direction| {
-                            let [x, y, _] = direction.components();
-                            x == 0.0 && y == 0.0
-                        }) {
+                        if directions
+                            .iter()
+                            .any(|direction| super::is_pole(*direction))
+                        {
                             return (non_seam, seam, pole + 1);
                         }
                         let longitudes = [
@@ -2200,16 +2954,13 @@ mod tests {
 
     fn polygon_area(points: &[[f64; 2]]) -> f64 {
         points
-            .iter()
-            .zip(points.iter().cycle().skip(1))
-            .map(|(start, end)| start[0] * end[1] - end[0] * start[1])
+            .windows(2)
+            .map(|pair| super::area_2d(points[0], pair[0], pair[1]))
             .sum::<f64>()
             * 0.5
     }
 
-    fn cross_2d(start: [f64; 2], end: [f64; 2], point: [f64; 2]) -> f64 {
-        (end[0] - start[0]) * (point[1] - start[1]) - (end[1] - start[1]) * (point[0] - start[0])
-    }
+    use super::area_2d as cross_2d;
 
     fn line_intersection(
         start: [f64; 2],
@@ -2446,7 +3197,7 @@ mod tests {
         assert_fragment_partition(&fragment, projection);
         let mut clockwise = fragment;
         clockwise.reverse();
-        assert_fragment_partition(&clockwise, projection);
+        assert!(super::project_fragment(&clockwise, projection).is_none());
     }
 
     #[test]
@@ -2539,7 +3290,7 @@ mod tests {
                     append_edge_fragments(
                         endpoints,
                         EdgeId::from_raw(7),
-                        projection,
+                        &super::ProjectionCuts::new(projection),
                         projection.bounds(),
                         SphericalMeshBudgets::DEFAULT,
                         &mut segments,
@@ -2576,7 +3327,7 @@ mod tests {
                         UnitVector3::new(0.0, 0.0, -1.0).unwrap(),
                     ],
                     EdgeId::from_raw(11),
-                    projection,
+                    &super::ProjectionCuts::new(projection),
                     projection.bounds(),
                     SphericalMeshBudgets::DEFAULT,
                     &mut segments,
@@ -2590,20 +3341,13 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_poles_expand_to_multi_longitude_display_polygons() {
-        let exact_pole = UnitVector3::new(0.0, 0.0, 1.0).unwrap();
-        let near_pole = UnitVector3::new(1.0e-16, 0.0, 1.0).unwrap();
-        let first = direction(-0.4, 1.2);
-        let second = direction(0.4, 1.2);
-
-        assert_eq!(
-            angular_fan_polygon([exact_pole, first, second], 0.0).len(),
-            4
-        );
-        assert_eq!(
-            angular_fan_polygon([near_pole, first, second], 0.0).len(),
-            3
-        );
+    fn polar_roundoff_uses_incident_longitudes_but_resolved_neighbours_keep_theirs() {
+        for (horizontal, len) in [(0.0, 4), (1.0e-16, 4), (1.0e-8, 3)] {
+            let pole = UnitVector3::new(horizontal, 0.0, 1.0).unwrap();
+            let first = direction(-0.4, 1.2);
+            let second = direction(0.4, 1.2);
+            assert_eq!(angular_fan_polygon([pole, first, second], 0.0).len(), len);
+        }
     }
 
     #[test]
@@ -2825,7 +3569,7 @@ mod tests {
         let colors = vec![[10, 20, 30, 255]; 6];
         let mesh = AmplifiedSurfaceMesh::new(directions, colors, vec![0, 1, 2, 3, 4, 5]).unwrap();
 
-        let projected = project_amplified_map(&mesh, projection);
+        let projected = project_amplified_map(&mesh, projection).unwrap();
 
         assert_eq!(projected.base_positions().len(), 6);
         assert!(

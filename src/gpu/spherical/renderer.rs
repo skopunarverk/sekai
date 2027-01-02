@@ -253,7 +253,6 @@ struct GpuAmplifiedMapVertex {
     dry_source: u32,
     owner_cell: u32,
     atlas: AtlasDisplayVertex,
-    seam: AtlasSeamSample,
 }
 
 /// One amplified globe vertex: unit direction plus pre-lit sRGB color.
@@ -741,6 +740,9 @@ pub enum SphericalRenderMode {
 /// Errors detected before an installed spherical GPU packet is replaced.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SphericalRenderError {
+    /// A native validation or allocation error reported by wgpu during staging.
+    #[error("GPU candidate upload failed: {detail}")]
+    UploadFailed { detail: String },
     /// One packet component was derived from a different authoritative source.
     #[error("{resource} has a different spherical presentation source")]
     SourceMismatch {
@@ -820,6 +822,56 @@ pub enum SphericalRenderError {
     /// Source-bound overlay instances could not be prepared coherently.
     #[error("spherical overlay instances are invalid")]
     InvalidOverlayInstances,
+}
+
+/// Runs a detached upload. Native wgpu-core 24 returns an immediately
+/// ready error-scope future. Poll locally without waiting on the queue or
+/// holding a render lock. Browser promises must never block the event loop.
+pub(crate) fn checked_upload<T>(
+    device: &wgpu::Device,
+    upload: impl FnOnce() -> T,
+) -> Result<T, SphericalRenderError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        Ok(upload())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        // The native error stack is device-wide. The test harness shares a
+        // device across independently running apps, unlike the desktop UI.
+        #[cfg(test)]
+        static TEST_DEVICE_SCOPES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        #[cfg(test)]
+        let _scopes = TEST_DEVICE_SCOPES
+            .lock()
+            .expect("shared test GPU scope lock");
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = upload();
+        // Pop both scopes before inspecting either, including on a typed
+        // CPU preflight failure or a failed device allocation.
+        let validation = device.pop_error_scope();
+        let allocation = device.pop_error_scope();
+        let mut context = Context::from_waker(Waker::noop());
+        for scope in [validation, allocation] {
+            let mut future = std::pin::pin!(scope);
+            let mut status = future.as_mut().poll(&mut context);
+            if status.is_pending() {
+                let _ = device.poll(wgpu::Maintain::Poll);
+                status = future.as_mut().poll(&mut context);
+            }
+            let detail = match status {
+                Poll::Ready(None) => continue,
+                Poll::Ready(Some(error)) => error.to_string(),
+                Poll::Pending => "native error scope did not complete".to_owned(),
+            };
+            return Err(SphericalRenderError::UploadFailed { detail });
+        }
+        Ok(result)
+    }
 }
 
 /// Cumulative evidence of immutable spherical uploads and fixed uniform writes.
@@ -1075,228 +1127,32 @@ struct ReplacementBuffer {
     capacity: u64,
 }
 
-/// Independent projected-map and unit-globe fill renderer sharing one field packet.
-///
-/// Immutable packet installation is sealed behind the publication lineage boundary.
-///
-/// ```compile_fail
-/// fn bypass_publication_lineage(
-///     renderer: &mut sekai::gpu::spherical::SphericalFieldRenderer,
-///     device: &eframe::egui_wgpu::wgpu::Device,
-///     queue: &eframe::egui_wgpu::wgpu::Queue,
-///     retained: &sekai::gpu::spherical::SphericalGpuPacket,
-/// ) {
-///     renderer.prepare_packet(device, queue, retained).unwrap();
-/// }
-/// ```
-pub struct SphericalFieldRenderer {
+// Publication candidates share only immutable pipeline objects. Their
+// upload buffers must stay private until the final revision check.
+struct SphericalPipelines {
     target_srgb: bool,
-    map_vertex_buffer: wgpu::Buffer,
-    map_vertex_capacity: u64,
-    map_index_buffer: wgpu::Buffer,
-    map_index_capacity: u64,
-    globe_vertex_buffer: wgpu::Buffer,
-    globe_vertex_capacity: u64,
-    globe_index_buffer: wgpu::Buffer,
-    globe_index_capacity: u64,
-    map_overlay_buffer: wgpu::Buffer,
-    map_overlay_capacity: u64,
-    globe_overlay_buffer: wgpu::Buffer,
-    globe_overlay_capacity: u64,
-    fill_buffer: wgpu::Buffer,
-    fill_capacity: u64,
-    diagnostic_buffer: wgpu::Buffer,
-    diagnostic_capacity: u64,
-    palette_buffer: wgpu::Buffer,
-    palette_capacity: u64,
-    composite_buffer: wgpu::Buffer,
-    composite_capacity: u64,
-    composite_cell_count: usize,
-    composite_overlay_active: bool,
-    map_uniform_buffer: wgpu::Buffer,
-    globe_uniform_buffer: wgpu::Buffer,
     bind_group_layout: wgpu::BindGroupLayout,
     amplified_map_pipeline: wgpu::RenderPipeline,
     amplified_globe_pipeline: wgpu::RenderPipeline,
     amplified_map_composite_pipeline: wgpu::RenderPipeline,
     amplified_globe_composite_pipeline: wgpu::RenderPipeline,
-    amplified_map_vertex_buffer: Option<wgpu::Buffer>,
-    amplified_map_index_buffer: Option<wgpu::Buffer>,
-    amplified_map_index_count: u32,
-    amplified_globe_vertex_buffer: Option<wgpu::Buffer>,
-    amplified_globe_index_buffer: Option<wgpu::Buffer>,
-    amplified_globe_index_count: u32,
-    amplified_atlas: bool,
-    amplified_visible: bool,
-    coastlines_visible: bool,
-    rivers_visible: bool,
-    isolines_visible: bool,
-    borders_visible: bool,
-    roads_visible: bool,
-    waterways_visible: bool,
-    settlements_visible: bool,
-    passes_visible: bool,
-    /// The map-plane rebase anchor shared by the amplified map mesh and
-    /// the map river instances (set with the mesh, reused by rivers).
-    amplified_map_origin: [f64; 2],
-    /// The direction-domain rebase anchor shared by the amplified globe
-    /// mesh and the globe river instances.
-    amplified_globe_anchor: [f64; 3],
     river_map_pipeline: wgpu::RenderPipeline,
     river_globe_pipeline: wgpu::RenderPipeline,
-    river_map_buffer: Option<wgpu::Buffer>,
-    river_map_instance_count: u32,
-    river_globe_buffer: Option<wgpu::Buffer>,
-    river_globe_instance_count: u32,
     road_map_pipeline: wgpu::RenderPipeline,
     road_globe_pipeline: wgpu::RenderPipeline,
-    border_map_buffer: Option<wgpu::Buffer>,
-    border_map_instance_count: u32,
-    border_globe_buffer: Option<wgpu::Buffer>,
-    border_globe_instance_count: u32,
-    road_map_buffer: Option<wgpu::Buffer>,
-    road_map_instance_count: u32,
-    road_globe_buffer: Option<wgpu::Buffer>,
-    road_globe_instance_count: u32,
-    waterway_map_buffer: Option<wgpu::Buffer>,
-    waterway_map_instance_count: u32,
-    waterway_globe_buffer: Option<wgpu::Buffer>,
-    waterway_globe_instance_count: u32,
-    settlement_map_buffer: Option<wgpu::Buffer>,
-    settlement_map_instance_count: u32,
-    settlement_globe_buffer: Option<wgpu::Buffer>,
-    settlement_globe_instance_count: u32,
     marker_map_pipeline: wgpu::RenderPipeline,
     marker_globe_pipeline: wgpu::RenderPipeline,
-    marker_map_buffer: Option<wgpu::Buffer>,
-    marker_map_instance_count: u32,
-    marker_globe_buffer: Option<wgpu::Buffer>,
-    marker_globe_instance_count: u32,
-    coastline_map_buffer: Option<wgpu::Buffer>,
-    coastline_map_instance_count: u32,
-    coastline_globe_buffer: Option<wgpu::Buffer>,
-    coastline_globe_instance_count: u32,
-    isoline_map_buffer: Option<wgpu::Buffer>,
-    isoline_map_instance_count: u32,
-    isoline_globe_buffer: Option<wgpu::Buffer>,
-    isoline_globe_instance_count: u32,
-    map_bind_group: wgpu::BindGroup,
-    globe_bind_group: wgpu::BindGroup,
     map_pipeline: wgpu::RenderPipeline,
     globe_pipeline: wgpu::RenderPipeline,
     map_composite_pipeline: wgpu::RenderPipeline,
     globe_composite_pipeline: wgpu::RenderPipeline,
     map_overlay_pipeline: wgpu::RenderPipeline,
     globe_overlay_pipeline: wgpu::RenderPipeline,
-    installed_source: Option<SphericalPresentationSource>,
-    installed_revisions: Option<InstalledRevisions>,
-    installed_packet_key: Option<InstalledPacketKey>,
-    map_index_count: u32,
-    globe_index_count: u32,
-    map_overlay_instance_count: u32,
-    globe_overlay_instance_count: u32,
-    installed_map_overlay: Option<Arc<PreparedMapOverlayInstances>>,
-    installed_globe_overlay: Option<Arc<PreparedGlobeOverlayInstances>>,
-    counters: SphericalUploadCounters,
-    frame_generation: u64,
 }
 
-impl SphericalFieldRenderer {
-    /// Creates an empty renderer for one color target format.
-    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
-        let map_vertex_buffer = create_buffer(
-            device,
-            "Spherical Map Vertices",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let map_index_buffer = create_buffer(
-            device,
-            "Spherical Map Indices",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let globe_vertex_buffer = create_buffer(
-            device,
-            "Spherical Globe Vertices",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let globe_index_buffer = create_buffer(
-            device,
-            "Spherical Globe Indices",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let map_overlay_buffer = create_buffer(
-            device,
-            "Spherical Map Overlay Instances",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let globe_overlay_buffer = create_buffer(
-            device,
-            "Spherical Globe Overlay Instances",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        );
-        let fill_buffer = create_buffer(
-            device,
-            "Spherical Fill Values",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let diagnostic_buffer = create_buffer(
-            device,
-            "Spherical Diagnostics",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let palette_buffer = create_buffer(
-            device,
-            "Spherical Fill Palette",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let composite_buffer = create_buffer(
-            device,
-            "Spherical Composite Overlay",
-            MIN_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
-        let map_uniform_buffer = create_buffer(
-            device,
-            "Spherical Map Uniform",
-            std::mem::size_of::<SphericalFrameUniform>() as u64,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
-        let globe_uniform_buffer = create_buffer(
-            device,
-            "Spherical Globe Uniform",
-            std::mem::size_of::<SphericalFrameUniform>() as u64,
-            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        );
+impl SphericalPipelines {
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let bind_group_layout = create_bind_group_layout(device);
-        let map_bind_group = create_bind_group(
-            device,
-            &bind_group_layout,
-            &fill_buffer,
-            &diagnostic_buffer,
-            &palette_buffer,
-            &map_uniform_buffer,
-            &composite_buffer,
-            "Spherical Map Fill Bind Group",
-        );
-        let globe_bind_group = create_bind_group(
-            device,
-            &bind_group_layout,
-            &fill_buffer,
-            &diagnostic_buffer,
-            &palette_buffer,
-            &globe_uniform_buffer,
-            &composite_buffer,
-            "Spherical Globe Fill Bind Group",
-        );
         let map_pipeline = create_pipeline(
             device,
             target_format,
@@ -1415,6 +1271,354 @@ impl SphericalFieldRenderer {
         );
         Self {
             target_srgb: target_format.is_srgb(),
+            bind_group_layout,
+            amplified_map_pipeline,
+            amplified_globe_pipeline,
+            amplified_map_composite_pipeline,
+            amplified_globe_composite_pipeline,
+            river_map_pipeline,
+            river_globe_pipeline,
+            road_map_pipeline,
+            road_globe_pipeline,
+            marker_map_pipeline,
+            marker_globe_pipeline,
+            map_pipeline,
+            globe_pipeline,
+            map_composite_pipeline,
+            globe_composite_pipeline,
+            map_overlay_pipeline,
+            globe_overlay_pipeline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadMode {
+    Installed,
+    Projection,
+    Staged,
+}
+
+/// Independent projected-map and unit-globe fill renderer sharing one field packet.
+///
+/// Immutable packet installation is sealed behind the publication lineage boundary.
+///
+/// ```compile_fail
+/// fn bypass_publication_lineage(
+///     renderer: &mut sekai::gpu::spherical::SphericalFieldRenderer,
+///     device: &eframe::egui_wgpu::wgpu::Device,
+///     queue: &eframe::egui_wgpu::wgpu::Queue,
+///     retained: &sekai::gpu::spherical::SphericalGpuPacket,
+/// ) {
+///     renderer.prepare_packet(device, queue, retained).unwrap();
+/// }
+/// ```
+pub struct SphericalFieldRenderer {
+    // Projection transactions may only replace the map side of line/marker pairs.
+    upload_mode: UploadMode,
+    pipelines: Arc<SphericalPipelines>,
+    map_vertex_buffer: wgpu::Buffer,
+    map_vertex_capacity: u64,
+    map_index_buffer: wgpu::Buffer,
+    map_index_capacity: u64,
+    globe_vertex_buffer: wgpu::Buffer,
+    globe_vertex_capacity: u64,
+    globe_index_buffer: wgpu::Buffer,
+    globe_index_capacity: u64,
+    map_overlay_buffer: wgpu::Buffer,
+    map_overlay_capacity: u64,
+    globe_overlay_buffer: wgpu::Buffer,
+    globe_overlay_capacity: u64,
+    fill_buffer: wgpu::Buffer,
+    fill_capacity: u64,
+    diagnostic_buffer: wgpu::Buffer,
+    diagnostic_capacity: u64,
+    palette_buffer: wgpu::Buffer,
+    palette_capacity: u64,
+    composite_buffer: wgpu::Buffer,
+    composite_cell_count: usize,
+    composite_overlay_active: bool,
+    map_uniform_buffer: wgpu::Buffer,
+    globe_uniform_buffer: wgpu::Buffer,
+    amplified_map_vertex_buffer: Option<[wgpu::Buffer; 2]>,
+    amplified_map_index_buffer: Option<wgpu::Buffer>,
+    amplified_map_index_count: u32,
+    amplified_globe_vertex_buffer: Option<wgpu::Buffer>,
+    amplified_globe_index_buffer: Option<wgpu::Buffer>,
+    amplified_globe_index_count: u32,
+    amplified_atlas: bool,
+    amplified_visible: bool,
+    coastlines_visible: bool,
+    rivers_visible: bool,
+    isolines_visible: bool,
+    borders_visible: bool,
+    roads_visible: bool,
+    waterways_visible: bool,
+    settlements_visible: bool,
+    passes_visible: bool,
+    /// The map-plane rebase anchor shared by the amplified map mesh and
+    /// the map river instances (set with the mesh, reused by rivers).
+    amplified_map_origin: [f64; 2],
+    /// The direction-domain rebase anchor shared by the amplified globe
+    /// mesh and the globe river instances.
+    amplified_globe_anchor: [f64; 3],
+    river_map_buffer: Option<wgpu::Buffer>,
+    river_map_instance_count: u32,
+    river_globe_buffer: Option<wgpu::Buffer>,
+    river_globe_instance_count: u32,
+    border_map_buffer: Option<wgpu::Buffer>,
+    border_map_instance_count: u32,
+    border_globe_buffer: Option<wgpu::Buffer>,
+    border_globe_instance_count: u32,
+    road_map_buffer: Option<wgpu::Buffer>,
+    road_map_instance_count: u32,
+    road_globe_buffer: Option<wgpu::Buffer>,
+    road_globe_instance_count: u32,
+    waterway_map_buffer: Option<wgpu::Buffer>,
+    waterway_map_instance_count: u32,
+    waterway_globe_buffer: Option<wgpu::Buffer>,
+    waterway_globe_instance_count: u32,
+    settlement_map_buffer: Option<wgpu::Buffer>,
+    settlement_map_instance_count: u32,
+    settlement_globe_buffer: Option<wgpu::Buffer>,
+    settlement_globe_instance_count: u32,
+    marker_map_buffer: Option<wgpu::Buffer>,
+    marker_map_instance_count: u32,
+    marker_globe_buffer: Option<wgpu::Buffer>,
+    marker_globe_instance_count: u32,
+    coastline_map_buffer: Option<wgpu::Buffer>,
+    coastline_map_instance_count: u32,
+    coastline_globe_buffer: Option<wgpu::Buffer>,
+    coastline_globe_instance_count: u32,
+    isoline_map_buffer: Option<wgpu::Buffer>,
+    isoline_map_instance_count: u32,
+    isoline_globe_buffer: Option<wgpu::Buffer>,
+    isoline_globe_instance_count: u32,
+    map_bind_group: wgpu::BindGroup,
+    globe_bind_group: wgpu::BindGroup,
+    installed_source: Option<SphericalPresentationSource>,
+    installed_revisions: Option<InstalledRevisions>,
+    installed_packet_key: Option<InstalledPacketKey>,
+    map_index_count: u32,
+    globe_index_count: u32,
+    map_overlay_instance_count: u32,
+    globe_overlay_instance_count: u32,
+    installed_map_overlay: Option<Arc<PreparedMapOverlayInstances>>,
+    installed_globe_overlay: Option<Arc<PreparedGlobeOverlayInstances>>,
+    counters: SphericalUploadCounters,
+    frame_generation: u64,
+}
+
+impl SphericalFieldRenderer {
+    /// Creates an empty renderer for one color target format.
+    pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        Self::empty(
+            device,
+            Arc::new(SphericalPipelines::new(device, target_format)),
+        )
+    }
+
+    /// Shares the installed handles for reading. Any candidate upload
+    /// replaces its destination before writing. This is deliberately not a
+    /// public Clone implementation: only a checked publication can install it.
+    pub(crate) fn staged_target(&self, projection_only: bool) -> Self {
+        Self {
+            upload_mode: if projection_only {
+                UploadMode::Projection
+            } else {
+                UploadMode::Staged
+            },
+            pipelines: self.pipelines.clone(),
+            map_vertex_buffer: self.map_vertex_buffer.clone(),
+            map_vertex_capacity: self.map_vertex_capacity,
+            map_index_buffer: self.map_index_buffer.clone(),
+            map_index_capacity: self.map_index_capacity,
+            globe_vertex_buffer: self.globe_vertex_buffer.clone(),
+            globe_vertex_capacity: self.globe_vertex_capacity,
+            globe_index_buffer: self.globe_index_buffer.clone(),
+            globe_index_capacity: self.globe_index_capacity,
+            map_overlay_buffer: self.map_overlay_buffer.clone(),
+            map_overlay_capacity: self.map_overlay_capacity,
+            globe_overlay_buffer: self.globe_overlay_buffer.clone(),
+            globe_overlay_capacity: self.globe_overlay_capacity,
+            fill_buffer: self.fill_buffer.clone(),
+            fill_capacity: self.fill_capacity,
+            diagnostic_buffer: self.diagnostic_buffer.clone(),
+            diagnostic_capacity: self.diagnostic_capacity,
+            palette_buffer: self.palette_buffer.clone(),
+            palette_capacity: self.palette_capacity,
+            composite_buffer: self.composite_buffer.clone(),
+            composite_cell_count: self.composite_cell_count,
+            composite_overlay_active: self.composite_overlay_active,
+            map_uniform_buffer: self.map_uniform_buffer.clone(),
+            globe_uniform_buffer: self.globe_uniform_buffer.clone(),
+            amplified_map_vertex_buffer: self.amplified_map_vertex_buffer.clone(),
+            amplified_map_index_buffer: self.amplified_map_index_buffer.clone(),
+            amplified_map_index_count: self.amplified_map_index_count,
+            amplified_globe_vertex_buffer: self.amplified_globe_vertex_buffer.clone(),
+            amplified_globe_index_buffer: self.amplified_globe_index_buffer.clone(),
+            amplified_globe_index_count: self.amplified_globe_index_count,
+            amplified_atlas: self.amplified_atlas,
+            amplified_visible: self.amplified_visible,
+            coastlines_visible: self.coastlines_visible,
+            rivers_visible: self.rivers_visible,
+            isolines_visible: self.isolines_visible,
+            borders_visible: self.borders_visible,
+            roads_visible: self.roads_visible,
+            waterways_visible: self.waterways_visible,
+            settlements_visible: self.settlements_visible,
+            passes_visible: self.passes_visible,
+            amplified_map_origin: self.amplified_map_origin,
+            amplified_globe_anchor: self.amplified_globe_anchor,
+            river_map_buffer: self.river_map_buffer.clone(),
+            river_map_instance_count: self.river_map_instance_count,
+            river_globe_buffer: self.river_globe_buffer.clone(),
+            river_globe_instance_count: self.river_globe_instance_count,
+            border_map_buffer: self.border_map_buffer.clone(),
+            border_map_instance_count: self.border_map_instance_count,
+            border_globe_buffer: self.border_globe_buffer.clone(),
+            border_globe_instance_count: self.border_globe_instance_count,
+            road_map_buffer: self.road_map_buffer.clone(),
+            road_map_instance_count: self.road_map_instance_count,
+            road_globe_buffer: self.road_globe_buffer.clone(),
+            road_globe_instance_count: self.road_globe_instance_count,
+            waterway_map_buffer: self.waterway_map_buffer.clone(),
+            waterway_map_instance_count: self.waterway_map_instance_count,
+            waterway_globe_buffer: self.waterway_globe_buffer.clone(),
+            waterway_globe_instance_count: self.waterway_globe_instance_count,
+            settlement_map_buffer: self.settlement_map_buffer.clone(),
+            settlement_map_instance_count: self.settlement_map_instance_count,
+            settlement_globe_buffer: self.settlement_globe_buffer.clone(),
+            settlement_globe_instance_count: self.settlement_globe_instance_count,
+            marker_map_buffer: self.marker_map_buffer.clone(),
+            marker_map_instance_count: self.marker_map_instance_count,
+            marker_globe_buffer: self.marker_globe_buffer.clone(),
+            marker_globe_instance_count: self.marker_globe_instance_count,
+            coastline_map_buffer: self.coastline_map_buffer.clone(),
+            coastline_map_instance_count: self.coastline_map_instance_count,
+            coastline_globe_buffer: self.coastline_globe_buffer.clone(),
+            coastline_globe_instance_count: self.coastline_globe_instance_count,
+            isoline_map_buffer: self.isoline_map_buffer.clone(),
+            isoline_map_instance_count: self.isoline_map_instance_count,
+            isoline_globe_buffer: self.isoline_globe_buffer.clone(),
+            isoline_globe_instance_count: self.isoline_globe_instance_count,
+            map_bind_group: self.map_bind_group.clone(),
+            globe_bind_group: self.globe_bind_group.clone(),
+            installed_source: self.installed_source.clone(),
+            installed_revisions: self.installed_revisions,
+            installed_packet_key: self.installed_packet_key.clone(),
+            map_index_count: self.map_index_count,
+            globe_index_count: self.globe_index_count,
+            map_overlay_instance_count: self.map_overlay_instance_count,
+            globe_overlay_instance_count: self.globe_overlay_instance_count,
+            installed_map_overlay: self.installed_map_overlay.clone(),
+            installed_globe_overlay: self.installed_globe_overlay.clone(),
+            counters: self.counters,
+            frame_generation: self.frame_generation,
+        }
+    }
+
+    pub(crate) fn commit_staged(&mut self, mut next: Self) {
+        next.upload_mode = UploadMode::Installed;
+        *self = next;
+    }
+
+    fn empty(device: &wgpu::Device, pipelines: Arc<SphericalPipelines>) -> Self {
+        let map_vertex_buffer = create_buffer(
+            device,
+            "Spherical Map Vertices",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let map_index_buffer = create_buffer(
+            device,
+            "Spherical Map Indices",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let globe_vertex_buffer = create_buffer(
+            device,
+            "Spherical Globe Vertices",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let globe_index_buffer = create_buffer(
+            device,
+            "Spherical Globe Indices",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let map_overlay_buffer = create_buffer(
+            device,
+            "Spherical Map Overlay Instances",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let globe_overlay_buffer = create_buffer(
+            device,
+            "Spherical Globe Overlay Instances",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        );
+        let fill_buffer = create_buffer(
+            device,
+            "Spherical Fill Values",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let diagnostic_buffer = create_buffer(
+            device,
+            "Spherical Diagnostics",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let palette_buffer = create_buffer(
+            device,
+            "Spherical Fill Palette",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let composite_buffer = create_buffer(
+            device,
+            "Spherical Composite Overlay",
+            MIN_BUFFER_BYTES,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        );
+        let map_uniform_buffer = create_buffer(
+            device,
+            "Spherical Map Uniform",
+            std::mem::size_of::<SphericalFrameUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let globe_uniform_buffer = create_buffer(
+            device,
+            "Spherical Globe Uniform",
+            std::mem::size_of::<SphericalFrameUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let map_bind_group = create_bind_group(
+            device,
+            &pipelines.bind_group_layout,
+            &fill_buffer,
+            &diagnostic_buffer,
+            &palette_buffer,
+            &map_uniform_buffer,
+            &composite_buffer,
+            "Spherical Map Fill Bind Group",
+        );
+        let globe_bind_group = create_bind_group(
+            device,
+            &pipelines.bind_group_layout,
+            &fill_buffer,
+            &diagnostic_buffer,
+            &palette_buffer,
+            &globe_uniform_buffer,
+            &composite_buffer,
+            "Spherical Globe Fill Bind Group",
+        );
+        Self {
+            upload_mode: UploadMode::Installed,
+            pipelines,
             map_vertex_buffer,
             map_vertex_capacity: MIN_BUFFER_BYTES,
             map_index_buffer,
@@ -1434,24 +1638,12 @@ impl SphericalFieldRenderer {
             palette_buffer,
             palette_capacity: MIN_BUFFER_BYTES,
             composite_buffer,
-            composite_capacity: MIN_BUFFER_BYTES,
             composite_cell_count: 0,
             composite_overlay_active: false,
             map_uniform_buffer,
             globe_uniform_buffer,
-            bind_group_layout,
             map_bind_group,
             globe_bind_group,
-            map_pipeline,
-            globe_pipeline,
-            map_composite_pipeline,
-            globe_composite_pipeline,
-            map_overlay_pipeline,
-            globe_overlay_pipeline,
-            amplified_map_pipeline,
-            amplified_globe_pipeline,
-            amplified_map_composite_pipeline,
-            amplified_globe_composite_pipeline,
             amplified_map_vertex_buffer: None,
             amplified_map_index_buffer: None,
             amplified_map_index_count: 0,
@@ -1470,14 +1662,10 @@ impl SphericalFieldRenderer {
             passes_visible: true,
             amplified_map_origin: [0.0; 2],
             amplified_globe_anchor: [0.0; 3],
-            river_map_pipeline,
-            river_globe_pipeline,
             river_map_buffer: None,
             river_map_instance_count: 0,
             river_globe_buffer: None,
             river_globe_instance_count: 0,
-            road_map_pipeline,
-            road_globe_pipeline,
             border_map_buffer: None,
             border_map_instance_count: 0,
             border_globe_buffer: None,
@@ -1494,8 +1682,6 @@ impl SphericalFieldRenderer {
             settlement_map_instance_count: 0,
             settlement_globe_buffer: None,
             settlement_globe_instance_count: 0,
-            marker_map_pipeline,
-            marker_globe_pipeline,
             marker_map_buffer: None,
             marker_map_instance_count: 0,
             marker_globe_buffer: None,
@@ -1673,7 +1859,7 @@ impl SphericalFieldRenderer {
         });
         let palette = plan
             .palette
-            .then(|| combined_palette(packet.layers().fill_palette(), !self.target_srgb))
+            .then(|| combined_palette(packet.layers().fill_palette(), !self.pipelines.target_srgb))
             .transpose()?;
         let candidate_map_overlay = plan
             .map_overlay
@@ -1717,11 +1903,20 @@ impl SphericalFieldRenderer {
             candidate_globe_overlay.is_some() && packet.layers().overlay().is_some(),
         )?;
 
+        // A detached projection can read the old records, but never
+        // overwrite a live buffer, even if its old capacity would suffice.
+        let writable = |capacity| {
+            if self.upload_mode != UploadMode::Installed {
+                0
+            } else {
+                capacity
+            }
+        };
         let new_map_vertex = replacement_buffer(
             device,
             "Spherical Map Vertices",
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            self.map_vertex_capacity,
+            writable(self.map_vertex_capacity),
             sizes.map_vertices,
             limits.max_buffer_size,
             plan.map_geometry,
@@ -1730,7 +1925,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Map Indices",
             wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            self.map_index_capacity,
+            writable(self.map_index_capacity),
             sizes.map_indices,
             limits.max_buffer_size,
             plan.map_geometry,
@@ -1739,7 +1934,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Globe Vertices",
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            self.globe_vertex_capacity,
+            writable(self.globe_vertex_capacity),
             sizes.globe_vertices,
             limits.max_buffer_size,
             plan.globe_geometry,
@@ -1748,7 +1943,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Globe Indices",
             wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            self.globe_index_capacity,
+            writable(self.globe_index_capacity),
             sizes.globe_indices,
             limits.max_buffer_size,
             plan.globe_geometry,
@@ -1757,7 +1952,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Map Overlay Instances",
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            self.map_overlay_capacity,
+            writable(self.map_overlay_capacity),
             sizes.map_overlay,
             limits.max_buffer_size,
             plan.map_overlay,
@@ -1766,7 +1961,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Globe Overlay Instances",
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            self.globe_overlay_capacity,
+            writable(self.globe_overlay_capacity),
             sizes.globe_overlay,
             limits.max_buffer_size,
             plan.globe_overlay,
@@ -1777,7 +1972,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Fill Values",
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            self.fill_capacity,
+            writable(self.fill_capacity),
             sizes.fill,
             storage_limit,
             plan.fill,
@@ -1786,7 +1981,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Diagnostics",
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            self.diagnostic_capacity,
+            writable(self.diagnostic_capacity),
             sizes.diagnostics,
             storage_limit,
             plan.diagnostics,
@@ -1795,7 +1990,7 @@ impl SphericalFieldRenderer {
             device,
             "Spherical Fill Palette",
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            self.palette_capacity,
+            writable(self.palette_capacity),
             sizes.palette,
             storage_limit,
             plan.palette,
@@ -1815,7 +2010,7 @@ impl SphericalFieldRenderer {
             (
                 create_bind_group(
                     device,
-                    &self.bind_group_layout,
+                    &self.pipelines.bind_group_layout,
                     fill,
                     diagnostics,
                     palette,
@@ -1825,7 +2020,7 @@ impl SphericalFieldRenderer {
                 ),
                 create_bind_group(
                     device,
-                    &self.bind_group_layout,
+                    &self.pipelines.bind_group_layout,
                     fill,
                     diagnostics,
                     palette,
@@ -1978,7 +2173,6 @@ impl SphericalFieldRenderer {
         Ok(())
     }
 
-    /// Writes one fixed-size mode-specific camera/value uniform.
     /// Installs (or replaces) the projected amplified map mesh, rebased
     /// about `origin` (the camera center on the projection plane).
     ///
@@ -1996,7 +2190,22 @@ impl SphericalFieldRenderer {
         let base_positions = projected.base_positions();
         let seam_vertices = projected.seam_vertices();
         let base_count = base_positions.len();
-        debug_assert_eq!(base_count, mesh.directions().len());
+        if base_count != mesh.directions().len() {
+            return Err(SphericalRenderError::InvalidGeometry {
+                resource: "amplified map",
+            });
+        }
+        let seam_label = "Spherical Amplified Map Stencils";
+        let seam_bytes =
+            checked_buffer_bytes::<AtlasSeamSample>(projected.vertex_count(), seam_label)?;
+        let max = device.limits().max_buffer_size;
+        if seam_bytes > max {
+            return Err(SphericalRenderError::BufferLimitExceeded {
+                resource: seam_label,
+                required: seam_bytes,
+                max,
+            });
+        }
         let (vertex_buffer, index_buffer, index_count) = upload_amplified_streamed(
             device,
             queue,
@@ -2018,7 +2227,6 @@ impl SphericalFieldRenderer {
                             dry_source: mesh.dry_sources()[i],
                             owner_cell: mesh.owner_cells()[i],
                             atlas: mesh.atlas_vertex(i),
-                            seam: AtlasSeamSample::default(),
                         });
                     }
                 }
@@ -2035,14 +2243,37 @@ impl SphericalFieldRenderer {
                             dry_source: vertex.dry_source,
                             owner_cell: vertex.owner_cell,
                             atlas: vertex.atlas,
-                            seam: vertex.seam,
                         });
                     }
                 }
             },
         )?;
+        // WebGPU initializes unwritten buffer regions to zero. Interior
+        // vertices have no extra sources, so only stage the sparse tail.
+        let buffers = vertex_buffer.map(|base| {
+            let stencils = create_buffer(
+                device,
+                seam_label,
+                seam_bytes,
+                wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            );
+            let mut staging =
+                Vec::with_capacity(seam_vertices.len().min(AMPLIFIED_UPLOAD_CHUNK_VERTICES));
+            let mut offset = base_count;
+            for chunk in seam_vertices.chunks(AMPLIFIED_UPLOAD_CHUNK_VERTICES) {
+                staging.clear();
+                staging.extend(chunk.iter().map(|v| v.seam));
+                queue.write_buffer(
+                    &stencils,
+                    (offset * std::mem::size_of::<AtlasSeamSample>()) as u64,
+                    bytemuck::cast_slice(&staging),
+                );
+                offset += chunk.len();
+            }
+            [base, stencils]
+        });
         self.amplified_map_origin = origin;
-        self.amplified_map_vertex_buffer = vertex_buffer;
+        self.amplified_map_vertex_buffer = buffers;
         self.amplified_map_index_buffer = index_buffer;
         self.amplified_map_index_count = index_count;
         Ok(())
@@ -2094,37 +2325,43 @@ impl SphericalFieldRenderer {
 
     /// Installs (or replaces) the display river polylines, rebased about
     /// the anchors stored with the amplified meshes (upload those first).
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_river_segments(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[RiverMapSegment],
         globe: &[RiverGlobeSegment],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_origin = self.amplified_map_origin;
         let globe_anchor = self.amplified_globe_anchor;
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .iter()
             .map(|segment| river_map_instance(segment, map_origin))
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .iter()
-            .map(|segment| river_globe_instance(segment, globe_anchor))
-            .collect();
-        (self.river_map_buffer, self.river_map_instance_count) = upload_instance_buffer(
+        let map = upload_instance_buffer(
             device,
             queue,
             "Spherical River Map Instances",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (self.river_globe_buffer, self.river_globe_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical River Globe Instances",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+            &map_instances,
+        )?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .iter()
+                .map(|segment| river_globe_instance(segment, globe_anchor))
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical River Globe Instances",
+                &globe_instances,
+            )?;
+            (self.river_globe_buffer, self.river_globe_instance_count) = globe;
+        }
+        (self.river_map_buffer, self.river_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display river polylines.
@@ -2137,13 +2374,16 @@ impl SphericalFieldRenderer {
 
     /// Installs (or replaces) independent human-geography billboard markers
     /// (mountain passes in M1, settlements in M2) on both map and globe views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_human_markers(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[HumanMapMarker],
         globe: &[HumanGlobeMarker],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapMarkerInstance> = map
             .iter()
             .map(|marker| GpuMapMarkerInstance {
@@ -2154,31 +2394,30 @@ impl SphericalFieldRenderer {
                 outline_color: marker.outline_color,
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeMarkerInstance> = globe
-            .iter()
-            .map(|marker| GpuGlobeMarkerInstance {
-                center: marker.position,
-                radius_px: marker.radius_px,
-                fill_color: marker.fill_color,
-                outline_color: marker.outline_color,
-                shape: marker.shape as u32,
-                _pad: [0; 3],
-            })
-            .collect();
-        (self.marker_map_buffer, self.marker_map_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Map Markers",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (self.marker_globe_buffer, self.marker_globe_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Globe Markers",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+        let map =
+            upload_instance_buffer(device, queue, "Spherical Human Map Markers", &map_instances)?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeMarkerInstance> = globe
+                .iter()
+                .map(|marker| GpuGlobeMarkerInstance {
+                    center: marker.position,
+                    radius_px: marker.radius_px,
+                    fill_color: marker.fill_color,
+                    outline_color: marker.outline_color,
+                    shape: marker.shape as u32,
+                    _pad: [0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Human Globe Markers",
+                &globe_instances,
+            )?;
+            (self.marker_globe_buffer, self.marker_globe_instance_count) = globe;
+        }
+        (self.marker_map_buffer, self.marker_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display human-geography pass markers.
@@ -2190,13 +2429,16 @@ impl SphericalFieldRenderer {
     }
 
     /// Installs (or replaces) independent M2 human-geography macro roads on both views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_human_roads(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[HumanMapRoadSegment],
         globe: &[HumanGlobeRoadSegment],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .iter()
             .map(|seg| GpuMapOverlayInstance {
@@ -2208,32 +2450,31 @@ impl SphericalFieldRenderer {
                 width_vector: [seg.arc_start_rad, 0.0],
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .iter()
-            .map(|seg| GpuGlobeOverlayInstance {
-                start: seg.start,
-                width: seg.width_px,
-                end_or_direction: seg.end,
-                length: seg.arc_start_rad,
-                color: seg.color,
-                kind: seg.lod_tier as u32,
-                width_vector: [0.0; 3],
-            })
-            .collect();
-        (self.road_map_buffer, self.road_map_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Map Roads",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (self.road_globe_buffer, self.road_globe_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Globe Roads",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+        let map =
+            upload_instance_buffer(device, queue, "Spherical Human Map Roads", &map_instances)?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .iter()
+                .map(|seg| GpuGlobeOverlayInstance {
+                    start: seg.start,
+                    width: seg.width_px,
+                    end_or_direction: seg.end,
+                    length: seg.arc_start_rad,
+                    color: seg.color,
+                    kind: seg.lod_tier as u32,
+                    width_vector: [0.0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Human Globe Roads",
+                &globe_instances,
+            )?;
+            (self.road_globe_buffer, self.road_globe_instance_count) = globe;
+        }
+        (self.road_map_buffer, self.road_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display M2 road instances.
@@ -2246,13 +2487,16 @@ impl SphericalFieldRenderer {
 
     /// Installs (or replaces) independent M3a waterborne shipping lanes (sea + navigable river)
     /// reusing the analytical capsule/dash road pipeline on both views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_human_waterways(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[HumanMapRoadSegment],
         globe: &[HumanGlobeRoadSegment],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .iter()
             .map(|seg| GpuMapOverlayInstance {
@@ -2264,45 +2508,51 @@ impl SphericalFieldRenderer {
                 width_vector: [seg.arc_start_rad, 0.0],
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .iter()
-            .map(|seg| GpuGlobeOverlayInstance {
-                start: seg.start,
-                width: seg.width_px,
-                end_or_direction: seg.end,
-                length: seg.arc_start_rad,
-                color: seg.color,
-                kind: seg.lod_tier as u32,
-                width_vector: [0.0; 3],
-            })
-            .collect();
-        (self.waterway_map_buffer, self.waterway_map_instance_count) = upload_instance_buffer(
+        let map = upload_instance_buffer(
             device,
             queue,
             "Spherical Human Map Waterways",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (
-            self.waterway_globe_buffer,
-            self.waterway_globe_instance_count,
-        ) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Globe Waterways",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+            &map_instances,
+        )?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .iter()
+                .map(|seg| GpuGlobeOverlayInstance {
+                    start: seg.start,
+                    width: seg.width_px,
+                    end_or_direction: seg.end,
+                    length: seg.arc_start_rad,
+                    color: seg.color,
+                    kind: seg.lod_tier as u32,
+                    width_vector: [0.0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Human Globe Waterways",
+                &globe_instances,
+            )?;
+            (
+                self.waterway_globe_buffer,
+                self.waterway_globe_instance_count,
+            ) = globe;
+        }
+        (self.waterway_map_buffer, self.waterway_map_instance_count) = map;
+        Ok(())
     }
 
     /// Installs (or replaces) independent M4 political & frontier border segments on both views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_human_borders(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[HumanMapRoadSegment],
         globe: &[HumanGlobeRoadSegment],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .iter()
             .map(|seg| GpuMapOverlayInstance {
@@ -2314,32 +2564,31 @@ impl SphericalFieldRenderer {
                 width_vector: [seg.arc_start_rad, 0.0],
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .iter()
-            .map(|seg| GpuGlobeOverlayInstance {
-                start: seg.start,
-                width: seg.width_px,
-                end_or_direction: seg.end,
-                length: seg.arc_start_rad,
-                color: seg.color,
-                kind: seg.lod_tier as u32,
-                width_vector: [0.0; 3],
-            })
-            .collect();
-        (self.border_map_buffer, self.border_map_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Map Borders",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (self.border_globe_buffer, self.border_globe_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Globe Borders",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+        let map =
+            upload_instance_buffer(device, queue, "Spherical Human Map Borders", &map_instances)?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .iter()
+                .map(|seg| GpuGlobeOverlayInstance {
+                    start: seg.start,
+                    width: seg.width_px,
+                    end_or_direction: seg.end,
+                    length: seg.arc_start_rad,
+                    color: seg.color,
+                    kind: seg.lod_tier as u32,
+                    width_vector: [0.0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Human Globe Borders",
+                &globe_instances,
+            )?;
+            (self.border_globe_buffer, self.border_globe_instance_count) = globe;
+        }
+        (self.border_map_buffer, self.border_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display M4 political border instances.
@@ -2359,13 +2608,16 @@ impl SphericalFieldRenderer {
     }
 
     /// Installs (or replaces) independent M2 tiered settlement markers on both views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_human_settlements(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         map: &[HumanMapMarker],
         globe: &[HumanGlobeMarker],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapMarkerInstance> = map
             .iter()
             .map(|marker| GpuMapMarkerInstance {
@@ -2376,37 +2628,40 @@ impl SphericalFieldRenderer {
                 outline_color: marker.outline_color,
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeMarkerInstance> = globe
-            .iter()
-            .map(|marker| GpuGlobeMarkerInstance {
-                center: marker.position,
-                radius_px: marker.radius_px,
-                fill_color: marker.fill_color,
-                outline_color: marker.outline_color,
-                shape: marker.shape as u32,
-                _pad: [0; 3],
-            })
-            .collect();
-        (
-            self.settlement_map_buffer,
-            self.settlement_map_instance_count,
-        ) = upload_instance_buffer(
+        let map = upload_instance_buffer(
             device,
             queue,
             "Spherical Human Map Settlements",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
+            &map_instances,
+        )?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeMarkerInstance> = globe
+                .iter()
+                .map(|marker| GpuGlobeMarkerInstance {
+                    center: marker.position,
+                    radius_px: marker.radius_px,
+                    fill_color: marker.fill_color,
+                    outline_color: marker.outline_color,
+                    shape: marker.shape as u32,
+                    _pad: [0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Human Globe Settlements",
+                &globe_instances,
+            )?;
+            (
+                self.settlement_globe_buffer,
+                self.settlement_globe_instance_count,
+            ) = globe;
+        }
         (
-            self.settlement_globe_buffer,
-            self.settlement_globe_instance_count,
-        ) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Human Globe Settlements",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+            self.settlement_map_buffer,
+            self.settlement_map_instance_count,
+        ) = map;
+        Ok(())
     }
 
     /// Drops the display M2 settlement markers.
@@ -2435,6 +2690,9 @@ impl SphericalFieldRenderer {
 
     /// Installs (or replaces) crisp land–ocean coastline segments drawn over
     /// non-amplified scalar/climate fills on both map and globe views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_coastline_segments(
         &mut self,
         device: &wgpu::Device,
@@ -2442,7 +2700,7 @@ impl SphericalFieldRenderer {
         map: &PreparedProjectedMap,
         globe: &PreparedGlobeMesh,
         is_coast_edge: &[bool],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .edge_segments()
             .iter()
@@ -2461,42 +2719,45 @@ impl SphericalFieldRenderer {
                 width_vector: [0.0; 2],
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .edge_segments()
-            .iter()
-            .filter(|segment| {
-                is_coast_edge
-                    .get(segment.edge().raw() as usize)
-                    .copied()
-                    .unwrap_or(false)
-            })
-            .map(|segment| GpuGlobeOverlayInstance {
-                start: segment.start(),
-                width: COASTLINE_WIDTH_PX,
-                end_or_direction: segment.end(),
-                length: 0.0,
-                color: COASTLINE_COLOR,
-                kind: COASTLINE_KIND,
-                width_vector: [0.0; 3],
-            })
-            .collect();
-        (self.coastline_map_buffer, self.coastline_map_instance_count) = upload_instance_buffer(
+        let map = upload_instance_buffer(
             device,
             queue,
             "Spherical Coastline Map Instances",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (
-            self.coastline_globe_buffer,
-            self.coastline_globe_instance_count,
-        ) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Coastline Globe Instances",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+            &map_instances,
+        )?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .edge_segments()
+                .iter()
+                .filter(|segment| {
+                    is_coast_edge
+                        .get(segment.edge().raw() as usize)
+                        .copied()
+                        .unwrap_or(false)
+                })
+                .map(|segment| GpuGlobeOverlayInstance {
+                    start: segment.start(),
+                    width: COASTLINE_WIDTH_PX,
+                    end_or_direction: segment.end(),
+                    length: 0.0,
+                    color: COASTLINE_COLOR,
+                    kind: COASTLINE_KIND,
+                    width_vector: [0.0; 3],
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Coastline Globe Instances",
+                &globe_instances,
+            )?;
+            (
+                self.coastline_globe_buffer,
+                self.coastline_globe_instance_count,
+            ) = globe;
+        }
+        (self.coastline_map_buffer, self.coastline_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display coastline segments.
@@ -2513,18 +2774,21 @@ impl SphericalFieldRenderer {
     /// When the render attachment is non-sRGB (as with native `egui` surfaces),
     /// RGB channels are encoded via IEC 61966-2-1 sRGB on upload while alpha
     /// stays linear so GPU blending and legend colors stay aligned.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_composite_overlay_colors(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         colors: &[[f32; 4]],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         if colors.is_empty() {
             self.clear_composite_overlay();
-            return;
+            return Ok(());
         }
         let encoded: Vec<[f32; 4]>;
-        let upload_slice: &[[f32; 4]] = if self.target_srgb {
+        let upload_slice: &[[f32; 4]] = if self.pipelines.target_srgb {
             colors
         } else {
             encoded = colors
@@ -2533,51 +2797,58 @@ impl SphericalFieldRenderer {
                 .collect();
             &encoded
         };
-        let bytes: &[u8] = bytemuck::cast_slice(upload_slice);
-        let required = (bytes.len() as u64).max(MIN_BUFFER_BYTES);
-        if required > self.composite_capacity {
-            let new_capacity = required.next_power_of_two();
-            self.composite_buffer = create_buffer(
-                device,
-                "Spherical Composite Overlay",
-                new_capacity,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            );
-            self.composite_capacity = new_capacity;
-            self.map_bind_group = create_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.fill_buffer,
-                &self.diagnostic_buffer,
-                &self.palette_buffer,
-                &self.map_uniform_buffer,
-                &self.composite_buffer,
-                "Spherical Map Fill Bind Group",
-            );
-            self.globe_bind_group = create_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.fill_buffer,
-                &self.diagnostic_buffer,
-                &self.palette_buffer,
-                &self.globe_uniform_buffer,
-                &self.composite_buffer,
-                "Spherical Globe Fill Bind Group",
-            );
-        }
-        queue.write_buffer(&self.composite_buffer, 0, bytes);
+        self.composite_buffer =
+            upload_storage(device, queue, "Spherical Composite Overlay", upload_slice)?;
         self.composite_cell_count = colors.len();
         self.composite_overlay_active = true;
+        self.rebind_storage(device);
+        Ok(())
     }
 
-    /// Overwrites the installed per-cell fill values in place (e.g. swapping
-    /// between annual and monthly scalar slices for the active base field).
-    pub fn update_fill_raw_values(&mut self, queue: &wgpu::Queue, raw_values: &[u32]) {
-        let bytes: &[u8] = bytemuck::cast_slice(raw_values);
-        if bytes.is_empty() || (bytes.len() as u64) > self.fill_capacity {
-            return;
+    fn rebind_storage(&mut self, device: &wgpu::Device) {
+        self.map_bind_group = create_bind_group(
+            device,
+            &self.pipelines.bind_group_layout,
+            &self.fill_buffer,
+            &self.diagnostic_buffer,
+            &self.palette_buffer,
+            &self.map_uniform_buffer,
+            &self.composite_buffer,
+            "Spherical Map Fill Bind Group",
+        );
+        self.globe_bind_group = create_bind_group(
+            device,
+            &self.pipelines.bind_group_layout,
+            &self.fill_buffer,
+            &self.diagnostic_buffer,
+            &self.palette_buffer,
+            &self.globe_uniform_buffer,
+            &self.composite_buffer,
+            "Spherical Globe Fill Bind Group",
+        );
+    }
+
+    /// Replaces annual or monthly fill values without touching an installed
+    /// buffer that might still be in use by the previous frame.
+    pub(crate) fn replace_fill_raw_values(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        values: &[u32],
+    ) -> Result<(), SphericalRenderError> {
+        if self
+            .installed_packet_key
+            .as_ref()
+            .is_none_or(|key| key.layers.fill().raw_values().len() != values.len())
+        {
+            return Err(SphericalRenderError::InvalidGeometry {
+                resource: "monthly fill",
+            });
         }
-        queue.write_buffer(&self.fill_buffer, 0, bytes);
+        self.fill_buffer = upload_storage(device, queue, "Spherical Fill Values", values)?;
+        self.fill_capacity = self.fill_buffer.size();
+        self.rebind_storage(device);
+        Ok(())
     }
 
     /// Disables the translucent multi-layer composite pass.
@@ -2587,6 +2858,9 @@ impl SphericalFieldRenderer {
 
     /// Installs (or replaces) cartographic isoline segments (e.g. 0 °C frost line
     /// and elevation contours) drawn over cell fills on both map and globe views.
+    ///
+    /// # Errors
+    /// Rejects uploads exceeding the device buffer or instance count limits.
     pub fn set_isoline_segments(
         &mut self,
         device: &wgpu::Device,
@@ -2594,7 +2868,7 @@ impl SphericalFieldRenderer {
         map: &PreparedProjectedMap,
         globe: &PreparedGlobeMesh,
         edge_styles: &[Option<([f32; 4], f32)>],
-    ) {
+    ) -> Result<(), SphericalRenderError> {
         let map_instances: Vec<GpuMapOverlayInstance> = map
             .edge_segments()
             .iter()
@@ -2613,39 +2887,42 @@ impl SphericalFieldRenderer {
                 })
             })
             .collect();
-        let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
-            .edge_segments()
-            .iter()
-            .filter_map(|segment| {
-                let (color, width) = edge_styles
-                    .get(segment.edge().raw() as usize)
-                    .copied()
-                    .flatten()?;
-                Some(GpuGlobeOverlayInstance {
-                    start: segment.start(),
-                    width,
-                    end_or_direction: segment.end(),
-                    length: 0.0,
-                    color,
-                    kind: COASTLINE_KIND,
-                    width_vector: [0.0; 3],
-                })
-            })
-            .collect();
-        (self.isoline_map_buffer, self.isoline_map_instance_count) = upload_instance_buffer(
+        let map = upload_instance_buffer(
             device,
             queue,
             "Spherical Isoline Map Instances",
-            bytemuck::cast_slice(&map_instances),
-            map_instances.len(),
-        );
-        (self.isoline_globe_buffer, self.isoline_globe_instance_count) = upload_instance_buffer(
-            device,
-            queue,
-            "Spherical Isoline Globe Instances",
-            bytemuck::cast_slice(&globe_instances),
-            globe_instances.len(),
-        );
+            &map_instances,
+        )?;
+        if self.upload_mode != UploadMode::Projection {
+            let globe_instances: Vec<GpuGlobeOverlayInstance> = globe
+                .edge_segments()
+                .iter()
+                .filter_map(|segment| {
+                    let (color, width) = edge_styles
+                        .get(segment.edge().raw() as usize)
+                        .copied()
+                        .flatten()?;
+                    Some(GpuGlobeOverlayInstance {
+                        start: segment.start(),
+                        width,
+                        end_or_direction: segment.end(),
+                        length: 0.0,
+                        color,
+                        kind: COASTLINE_KIND,
+                        width_vector: [0.0; 3],
+                    })
+                })
+                .collect();
+            let globe = upload_instance_buffer(
+                device,
+                queue,
+                "Spherical Isoline Globe Instances",
+                &globe_instances,
+            )?;
+            (self.isoline_globe_buffer, self.isoline_globe_instance_count) = globe;
+        }
+        (self.isoline_map_buffer, self.isoline_map_instance_count) = map;
+        Ok(())
     }
 
     /// Drops the display isoline segments.
@@ -2727,13 +3004,14 @@ impl SphericalFieldRenderer {
                     &self.amplified_map_vertex_buffer,
                     &self.amplified_map_index_buffer,
                 ) {
-                    pass.set_pipeline(&self.amplified_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.amplified_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
-                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_vertex_buffer(0, vertices[0].slice(..));
+                    pass.set_vertex_buffer(1, vertices[1].slice(..));
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..self.amplified_map_index_count, 0, 0..1);
                 } else {
-                    pass.set_pipeline(&self.map_pipeline);
+                    pass.set_pipeline(&self.pipelines.map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
                     pass.set_index_buffer(
@@ -2748,13 +3026,14 @@ impl SphericalFieldRenderer {
                         &self.amplified_map_vertex_buffer,
                         &self.amplified_map_index_buffer,
                     ) {
-                        pass.set_pipeline(&self.amplified_map_composite_pipeline);
+                        pass.set_pipeline(&self.pipelines.amplified_map_composite_pipeline);
                         pass.set_bind_group(0, &self.map_bind_group, &[]);
-                        pass.set_vertex_buffer(0, vertices.slice(..));
+                        pass.set_vertex_buffer(0, vertices[0].slice(..));
+                        pass.set_vertex_buffer(1, vertices[1].slice(..));
                         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..self.amplified_map_index_count, 0, 0..1);
                     } else {
-                        pass.set_pipeline(&self.map_composite_pipeline);
+                        pass.set_pipeline(&self.pipelines.map_composite_pipeline);
                         pass.set_bind_group(0, &self.map_bind_group, &[]);
                         pass.set_vertex_buffer(0, self.map_vertex_buffer.slice(..));
                         pass.set_index_buffer(
@@ -2773,7 +3052,7 @@ impl SphericalFieldRenderer {
                         && self.isoline_map_instance_count > 0,
                     &self.isoline_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.map_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.map_overlay_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.isoline_map_instance_count);
@@ -2784,7 +3063,7 @@ impl SphericalFieldRenderer {
                         && self.coastline_map_instance_count > 0,
                     &self.coastline_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.map_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.map_overlay_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.coastline_map_instance_count);
@@ -2793,7 +3072,7 @@ impl SphericalFieldRenderer {
                     self.rivers_visible && self.river_map_instance_count > 0,
                     &self.river_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.river_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.river_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(
@@ -2805,7 +3084,7 @@ impl SphericalFieldRenderer {
                     self.borders_visible && self.border_map_instance_count > 0,
                     &self.border_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.border_map_instance_count);
@@ -2814,7 +3093,7 @@ impl SphericalFieldRenderer {
                     self.waterways_visible && self.waterway_map_instance_count > 0,
                     &self.waterway_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.waterway_map_instance_count);
@@ -2823,7 +3102,7 @@ impl SphericalFieldRenderer {
                     self.roads_visible && self.road_map_instance_count > 0,
                     &self.road_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(
@@ -2832,7 +3111,7 @@ impl SphericalFieldRenderer {
                     );
                 }
                 if self.map_overlay_instance_count > 0 {
-                    pass.set_pipeline(&self.map_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.map_overlay_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.map_overlay_buffer.slice(..));
                     pass.draw(
@@ -2844,7 +3123,7 @@ impl SphericalFieldRenderer {
                     self.settlements_visible && self.settlement_map_instance_count > 0,
                     &self.settlement_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.marker_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.marker_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.settlement_map_instance_count);
@@ -2853,7 +3132,7 @@ impl SphericalFieldRenderer {
                     self.passes_visible && self.marker_map_instance_count > 0,
                     &self.marker_map_buffer,
                 ) {
-                    pass.set_pipeline(&self.marker_map_pipeline);
+                    pass.set_pipeline(&self.pipelines.marker_map_pipeline);
                     pass.set_bind_group(0, &self.map_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.marker_map_instance_count);
@@ -2868,13 +3147,13 @@ impl SphericalFieldRenderer {
                     &self.amplified_globe_vertex_buffer,
                     &self.amplified_globe_index_buffer,
                 ) {
-                    pass.set_pipeline(&self.amplified_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.amplified_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, vertices.slice(..));
                     pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..self.amplified_globe_index_count, 0, 0..1);
                 } else {
-                    pass.set_pipeline(&self.globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.globe_vertex_buffer.slice(..));
                     pass.set_index_buffer(
@@ -2889,13 +3168,13 @@ impl SphericalFieldRenderer {
                         &self.amplified_globe_vertex_buffer,
                         &self.amplified_globe_index_buffer,
                     ) {
-                        pass.set_pipeline(&self.amplified_globe_composite_pipeline);
+                        pass.set_pipeline(&self.pipelines.amplified_globe_composite_pipeline);
                         pass.set_bind_group(0, &self.globe_bind_group, &[]);
                         pass.set_vertex_buffer(0, vertices.slice(..));
                         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..self.amplified_globe_index_count, 0, 0..1);
                     } else {
-                        pass.set_pipeline(&self.globe_composite_pipeline);
+                        pass.set_pipeline(&self.pipelines.globe_composite_pipeline);
                         pass.set_bind_group(0, &self.globe_bind_group, &[]);
                         pass.set_vertex_buffer(0, self.globe_vertex_buffer.slice(..));
                         pass.set_index_buffer(
@@ -2914,7 +3193,7 @@ impl SphericalFieldRenderer {
                         && self.isoline_globe_instance_count > 0,
                     &self.isoline_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.globe_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.globe_overlay_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.isoline_globe_instance_count);
@@ -2925,7 +3204,7 @@ impl SphericalFieldRenderer {
                         && self.coastline_globe_instance_count > 0,
                     &self.coastline_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.globe_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.globe_overlay_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.coastline_globe_instance_count);
@@ -2934,7 +3213,7 @@ impl SphericalFieldRenderer {
                     self.rivers_visible && self.river_globe_instance_count > 0,
                     &self.river_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.river_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.river_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(
@@ -2946,7 +3225,7 @@ impl SphericalFieldRenderer {
                     self.borders_visible && self.border_globe_instance_count > 0,
                     &self.border_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.border_globe_instance_count);
@@ -2955,7 +3234,7 @@ impl SphericalFieldRenderer {
                     self.waterways_visible && self.waterway_globe_instance_count > 0,
                     &self.waterway_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.waterway_globe_instance_count);
@@ -2964,7 +3243,7 @@ impl SphericalFieldRenderer {
                     self.roads_visible && self.road_globe_instance_count > 0,
                     &self.road_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.road_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.road_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(
@@ -2973,7 +3252,7 @@ impl SphericalFieldRenderer {
                     );
                 }
                 if self.globe_overlay_instance_count > 0 {
-                    pass.set_pipeline(&self.globe_overlay_pipeline);
+                    pass.set_pipeline(&self.pipelines.globe_overlay_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, self.globe_overlay_buffer.slice(..));
                     pass.draw(
@@ -2985,7 +3264,7 @@ impl SphericalFieldRenderer {
                     self.settlements_visible && self.settlement_globe_instance_count > 0,
                     &self.settlement_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.marker_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.marker_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.settlement_globe_instance_count);
@@ -2994,7 +3273,7 @@ impl SphericalFieldRenderer {
                     self.passes_visible && self.marker_globe_instance_count > 0,
                     &self.marker_globe_buffer,
                 ) {
-                    pass.set_pipeline(&self.marker_globe_pipeline);
+                    pass.set_pipeline(&self.pipelines.marker_globe_pipeline);
                     pass.set_bind_group(0, &self.globe_bind_group, &[]);
                     pass.set_vertex_buffer(0, instances.slice(..));
                     pass.draw(0..6, 0..self.marker_globe_instance_count);
@@ -3581,32 +3860,65 @@ fn storage_layout_entry(
     }
 }
 
+fn upload_storage<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    resource: &'static str,
+    values: &[T],
+) -> Result<wgpu::Buffer, SphericalRenderError> {
+    let required = checked_buffer_bytes::<T>(values.len(), resource)?.max(MIN_BUFFER_BYTES);
+    let limits = device.limits();
+    let max = limits
+        .max_buffer_size
+        .min(u64::from(limits.max_storage_buffer_binding_size));
+    if required > max {
+        return Err(SphericalRenderError::BufferLimitExceeded {
+            resource,
+            required,
+            max,
+        });
+    }
+    let buffer = create_buffer(
+        device,
+        resource,
+        required,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    write_if_nonempty(queue, &buffer, bytemuck::cast_slice(values));
+    Ok(buffer)
+}
+
 /// Uploads one instance buffer, or clears it for empty input.
-fn upload_instance_buffer(
+fn upload_instance_buffer<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     label: &'static str,
-    bytes: &[u8],
-    count: usize,
-) -> (Option<wgpu::Buffer>, u32) {
-    let Ok(count) = u32::try_from(count) else {
-        return (None, 0);
-    };
-    if bytes.is_empty() {
-        return (None, 0);
+    instances: &[T],
+) -> Result<(Option<wgpu::Buffer>, u32), SphericalRenderError> {
+    if instances.is_empty() {
+        return Ok((None, 0));
+    }
+    let count = checked_u32(instances.len(), label)?;
+    let required = checked_buffer_bytes::<T>(instances.len(), label)?;
+    let max = device.limits().max_buffer_size;
+    if required > max {
+        return Err(SphericalRenderError::BufferLimitExceeded {
+            resource: label,
+            required,
+            max,
+        });
     }
     let buffer = create_buffer(
         device,
         label,
-        bytes.len() as u64,
+        required,
         wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     );
-    queue.write_buffer(&buffer, 0, bytes);
-    (Some(buffer), count)
+    queue.write_buffer(&buffer, 0, bytemuck::cast_slice(instances));
+    Ok((Some(buffer), count))
 }
 
-/// Bounded vertex-staging chunk for amplified mesh uploads (~3.2 MiB for map,
-/// ~2.6 MiB for globe) so GPU uploads avoid allocating a full-mesh CPU copy.
+/// Bounds temporary GPU upload memory independently of the mesh size.
 const AMPLIFIED_UPLOAD_CHUNK_VERTICES: usize = 32_768;
 
 /// Streams one amplified vertex/index pair into GPU buffers in bounded chunks,
@@ -3619,9 +3931,7 @@ fn upload_amplified_streamed<V: Pod>(
     indices: &[u32],
     mut fill_chunk: impl FnMut(usize, usize, &mut Vec<V>),
 ) -> Result<(Option<wgpu::Buffer>, Option<wgpu::Buffer>, u32), SphericalRenderError> {
-    let Ok(index_count) = u32::try_from(indices.len()) else {
-        return Ok((None, None, 0));
-    };
+    let index_count = checked_u32(indices.len(), "amplified indices")?;
     if vertex_count == 0 || indices.is_empty() {
         return Ok((None, None, 0));
     }
@@ -3698,13 +4008,32 @@ fn create_amplified_pipeline(
         bind_group_layouts: &[bind_group_layout],
         push_constant_ranges: &[],
     });
-    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 11] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32, 9 => Uint32x3, 10 => Float32x3];
+    const MAP_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32];
+    const STENCIL_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+        wgpu::vertex_attr_array![9 => Uint32x3, 10 => Float32x3, 11 => Uint32x3, 12 => Float32x3];
     const GLOBE_ATTRIBUTES: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Uint32, 3 => Uint32, 4 => Float32x4, 5 => Float32x2, 6 => Uint32x3, 7 => Float32x4, 8 => Uint32];
-    let (label, array_stride, attributes, cull_mode, vertex_entry) = match mode {
+    let layout_for = |array_stride: usize, attributes: &'static [wgpu::VertexAttribute]| {
+        wgpu::VertexBufferLayout {
+            array_stride: array_stride as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes,
+        }
+    };
+    let map_layouts = [
+        layout_for(
+            std::mem::size_of::<GpuAmplifiedMapVertex>(),
+            &MAP_ATTRIBUTES,
+        ),
+        layout_for(std::mem::size_of::<AtlasSeamSample>(), &STENCIL_ATTRIBUTES),
+    ];
+    let globe_layouts = [layout_for(
+        std::mem::size_of::<GpuAmplifiedGlobeVertex>(),
+        &GLOBE_ATTRIBUTES,
+    )];
+    let (label, buffers, cull_mode, vertex_entry) = match mode {
         SphericalRenderMode::Map => (
             "Spherical Amplified Map Pipeline",
-            std::mem::size_of::<GpuAmplifiedMapVertex>() as u64,
-            &MAP_ATTRIBUTES[..],
+            &map_layouts[..],
             None,
             if composite {
                 "vs_map_amplified_composite"
@@ -3714,8 +4043,7 @@ fn create_amplified_pipeline(
         ),
         SphericalRenderMode::Globe => (
             "Spherical Amplified Globe Pipeline",
-            std::mem::size_of::<GpuAmplifiedGlobeVertex>() as u64,
-            &GLOBE_ATTRIBUTES[..],
+            &globe_layouts[..],
             Some(wgpu::Face::Back),
             if composite {
                 "vs_globe_amplified_composite"
@@ -3730,11 +4058,7 @@ fn create_amplified_pipeline(
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some(vertex_entry),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes,
-            }],
+            buffers,
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
@@ -4101,7 +4425,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuGlobeVertex>(), 16);
         assert_eq!(std::mem::size_of::<GpuMapOverlayInstance>(), 48);
         assert_eq!(std::mem::size_of::<GpuGlobeOverlayInstance>(), 64);
-        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 100);
+        assert_eq!(std::mem::size_of::<super::GpuAmplifiedMapVertex>(), 76);
+        assert_eq!(std::mem::size_of::<super::AtlasSeamSample>(), 48);
         assert_eq!(std::mem::size_of::<super::GpuAmplifiedGlobeVertex>(), 80);
         assert_eq!(std::mem::size_of::<SphericalFrameUniform>(), 208);
     }
@@ -4146,16 +4471,18 @@ mod tests {
         renderer
             .prepare_packet(&device, &queue, &fixture.packet)
             .unwrap();
-        renderer.set_river_segments(
-            &device,
-            &queue,
-            &[RiverMapSegment {
-                start: [-0.5, 0.0],
-                end: [0.5, 0.0],
-                width_vector: [0.0, 0.02],
-            }],
-            &[],
-        );
+        renderer
+            .set_river_segments(
+                &device,
+                &queue,
+                &[RiverMapSegment {
+                    start: [-0.5, 0.0],
+                    end: [0.5, 0.0],
+                    width_vector: [0.0, 0.02],
+                }],
+                &[],
+            )
+            .unwrap();
         let viewport = [256, 256];
         let visibility = SphericalLayerVisibility {
             fill: false,
@@ -6570,7 +6897,9 @@ mod tests {
             renderer.clear_human_markers();
             let baseline = readback_renderer(&device, &queue, &renderer, mode, viewport);
 
-            renderer.set_human_markers(&device, &queue, &[map_marker], &[globe_marker]);
+            renderer
+                .set_human_markers(&device, &queue, &[map_marker], &[globe_marker])
+                .unwrap();
             renderer.set_auxiliary_visibility(true, true, false, true);
             let visible = readback_renderer(&device, &queue, &renderer, mode, viewport);
             assert_ne!(
@@ -6605,7 +6934,9 @@ mod tests {
             SphericalRenderMode::Globe,
             viewport,
         );
-        renderer.set_human_markers(&device, &queue, &[], &[back_globe_marker]);
+        renderer
+            .set_human_markers(&device, &queue, &[], &[back_globe_marker])
+            .unwrap();
         renderer.set_auxiliary_visibility(true, true, false, true);
         let globe_back = readback_renderer(
             &device,
@@ -6645,8 +6976,12 @@ mod tests {
             ..globe_marker
         };
         renderer.clear_human_markers();
-        renderer.set_human_roads(&device, &queue, &[map_road], &[globe_road]);
-        renderer.set_human_settlements(&device, &queue, &[map_city], &[globe_city]);
+        renderer
+            .set_human_roads(&device, &queue, &[map_road], &[globe_road])
+            .unwrap();
+        renderer
+            .set_human_settlements(&device, &queue, &[map_city], &[globe_city])
+            .unwrap();
         for mode in [SphericalRenderMode::Map, SphericalRenderMode::Globe] {
             let uniform = match mode {
                 SphericalRenderMode::Map => {
@@ -6676,7 +7011,9 @@ mod tests {
             lod_tier: crate::view::HumanRoadLodTier::Local,
             ..map_road
         };
-        renderer.set_human_roads(&device, &queue, &[local_map_road], &[]);
+        renderer
+            .set_human_roads(&device, &queue, &[local_map_road], &[])
+            .unwrap();
         renderer.set_human_visibility(false, true, false, false, false);
         let far_uniform =
             SphericalFrameUniform::for_map(&fixture.packet, MapCamera::default(), viewport)

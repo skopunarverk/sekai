@@ -1321,20 +1321,7 @@ fn child_frame(frame: TriangleFrame, midpoints: [Anchor; 3], child: u8) -> Trian
     }
 }
 
-/// The renormalized-sum midpoint of one subdivision edge — the single
-/// definition the value walk and the display geometry share, so both walk
-/// one tree. The sum is commutative, so both sides of a shared edge derive
-/// the bit-identical midpoint.
-///
-/// # Panics
-///
-/// Panics when `a` and `b` are antipodal, which no fan subdivision edge is.
-pub fn geometric_midpoint(a: UnitVector3, b: UnitVector3) -> UnitVector3 {
-    let [ax, ay, az] = a.components();
-    let [bx, by, bz] = b.components();
-    UnitVector3::new(ax + bx, ay + by, az + bz)
-        .expect("fan subdivision midpoints stay strictly inside one hemisphere")
-}
+pub use crate::world::spatial::geometric_midpoint;
 
 /// The four children of one subdivision triangle in the frozen display
 /// order: 0 = (A, AB, CA), 1 = (AB, B, BC), 2 = (CA, BC, C), 3 = (AB, BC, CA).

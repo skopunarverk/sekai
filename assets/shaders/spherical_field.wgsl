@@ -74,6 +74,8 @@ struct SourceStencil {
 struct SeamStencil {
     source: SourceStencil,
     fraction: f32,
+    third: SourceStencil,
+    third_fraction: f32,
 }
 
 struct OverlayOutput {
@@ -256,7 +258,8 @@ fn source_scalar(source: SourceStencil) -> f32 {
 }
 
 fn no_seam() -> SeamStencil {
-    return SeamStencil(SourceStencil(vec3(0u), vec2(0.0)), 0.0);
+    let empty = SourceStencil(vec3(0u), vec2(0.0));
+    return SeamStencil(empty, 0.0, empty, 0.0);
 }
 
 fn amplified_vertex(position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamStencil) -> AmplifiedOutput {
@@ -271,7 +274,11 @@ fn amplified_vertex(position: vec4<f32>, attrs: AmplifiedAttributes, seam: SeamS
         scalar = attrs.lake_and_precip.y;
     } else if attrs.terrain.y != 0.0 && frame.field_kind == 0u && frame.amplified_mode != 1u {
         scalar = source_scalar(SourceStencil(attrs.cells, attrs.climate.xy));
-        if seam.fraction > 0.0 {
+        if seam.third_fraction != 0.0 {
+            scalar = scalar * (1.0 - seam.fraction - seam.third_fraction)
+                + source_scalar(seam.source) * seam.fraction
+                + source_scalar(seam.third) * seam.third_fraction;
+        } else if seam.fraction != 0.0 {
             scalar = mix(scalar, source_scalar(seam.source), seam.fraction);
         }
         scalar += frame.lapse_rate_c_per_m * attrs.climate.z;
@@ -287,8 +294,11 @@ fn vs_map_amplified(
     attrs: AmplifiedAttributes,
     @location(9) seam_cells: vec3<u32>,
     @location(10) seam_weights: vec3<f32>,
+    @location(11) third_cells: vec3<u32>,
+    @location(12) third_weights: vec3<f32>,
 ) -> AmplifiedOutput {
-    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z);
+    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z,
+        SourceStencil(third_cells, third_weights.xy), third_weights.z);
     return amplified_vertex(vec4<f32>(position, 0.0, 1.0), attrs, seam);
 }
 
@@ -321,7 +331,12 @@ fn source_composite(source: SourceStencil, slot: u32) -> vec4<f32> {
 
 fn blended_composite(source: SourceStencil, seam: SeamStencil, slot: u32) -> vec4<f32> {
     let color = source_composite(source, slot);
-    if seam.fraction > 0.0 {
+    if seam.third_fraction != 0.0 {
+        return color * (1.0 - seam.fraction - seam.third_fraction)
+            + source_composite(seam.source, slot) * seam.fraction
+            + source_composite(seam.third, slot) * seam.third_fraction;
+    }
+    if seam.fraction != 0.0 {
         return mix(color, source_composite(seam.source, slot), seam.fraction);
     }
     return color;
@@ -351,8 +366,11 @@ fn vs_map_amplified_composite(
     attrs: AmplifiedAttributes,
     @location(9) seam_cells: vec3<u32>,
     @location(10) seam_weights: vec3<f32>,
+    @location(11) third_cells: vec3<u32>,
+    @location(12) third_weights: vec3<f32>,
 ) -> AmplifiedCompositeOutput {
-    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z);
+    let seam = SeamStencil(SourceStencil(seam_cells, seam_weights.xy), seam_weights.z,
+        SourceStencil(third_cells, third_weights.xy), third_weights.z);
     return amplified_composite_vertex(vec4<f32>(position, 0.0, 1.0), attrs, seam);
 }
 

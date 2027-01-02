@@ -174,6 +174,7 @@ fn index_pick_batches(batches: impl IntoIterator<Item = DetailBatch>) -> Vec<Det
 pub(super) fn picked_reading(
     context: &AmplifiedDetailContext,
     (batches, mesh): (&[DetailPickBatch], &AmplifiedSurfaceMesh),
+    cuts: &crate::view::ProjectionCuts,
     direction: UnitVector3,
     view: SphericalPresentationViewState,
 ) -> Option<(u8, DerivedReading)> {
@@ -209,7 +210,7 @@ pub(super) fn picked_reading(
                 .iter()
                 .fold(0, |leaf, step| 4 * leaf + usize::from(*step));
             if let Some(sample) =
-                sample_amplified_triangle(mesh, entry.first_leaf + offset, view, direction)
+                sample_amplified_triangle(mesh, cuts, entry.first_leaf + offset, view, direction)
             {
                 return Some((level, DerivedReading::from_display_bed(cell, sample)));
             }
@@ -238,8 +239,9 @@ pub(super) fn picked_reading(
                         .find_map(|entry| {
                             let leaves = entry.first_leaf..entry.first_leaf + entry.batch.leaves();
                             leaves.into_iter().find_map(|triangle| {
-                                let sample =
-                                    sample_amplified_triangle(mesh, triangle, view, direction)?;
+                                let sample = sample_amplified_triangle(
+                                    mesh, cuts, triangle, view, direction,
+                                )?;
                                 Some((
                                     entry.batch.leaf_level(),
                                     DerivedReading::from_display_bed(candidate, sample),
@@ -1467,10 +1469,14 @@ mod tests {
     }
 
     fn test_context() -> AmplifiedDetailContext {
+        formation_context(162)
+    }
+
+    fn formation_context(target_cell_count: u32) -> AmplifiedDetailContext {
         let surface = GeodesicVoronoiBuilder::build_cancellable(
             &SphericalSpaceSpec {
                 radius: Meters::new(6_371_000.0).unwrap(),
-                target_cell_count: 162,
+                target_cell_count,
             },
             || false,
         )
@@ -1550,6 +1556,53 @@ mod tests {
             river_orders: Vec::new(),
             river_drainage_area_km2: Vec::new(),
         }
+    }
+
+    // This specific view exceeds the minimum WebGPU buffer limit only
+    // when the two vertex streams are incorrectly packed together.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "real Draft 8x upload on a dedicated 256 MiB GPU device"]
+    fn draft_map_upload_on_256_mib_device() {
+        use crate::gpu::spherical::{checked_upload, SphericalFieldRenderer};
+        use eframe::wgpu;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("GPU required for upload test");
+        let mut descriptor = crate::gpu::wgpu_device_descriptor(&adapter);
+        let limit = 256 * 1024 * 1024;
+        descriptor.required_limits.max_buffer_size = limit;
+        descriptor.required_limits.max_vertex_buffers = 8;
+        descriptor.required_limits.max_vertex_attributes = 16;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&descriptor, None)).unwrap();
+        assert_eq!(device.limits().max_buffer_size, limit);
+        let context = formation_context(
+            crate::world::natural::NaturalQualityProfile::Draft.authoritative_target_cell_count(),
+        );
+        let view = map_view(8.0);
+        let selection = select_detail_batches(&context, &view, [1000.0; 2]);
+        let mesh = build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
+        let map = crate::view::project_amplified_map(&mesh, view.projection()).unwrap();
+        eprintln!(
+            "Draft {:?} limit={} leaves={} base={} seam={}",
+            adapter.get_info().name,
+            limit,
+            mesh.triangle_count(),
+            map.base_positions().len(),
+            map.seam_vertices().len()
+        );
+        assert_eq!(map.vertex_count(), 2_452_050);
+        let mut renderer =
+            SphericalFieldRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        checked_upload(&device, || {
+            renderer.set_amplified_map_mesh(&device, &queue, &mesh, &map, [0.; 2])?;
+            Ok::<_, crate::gpu::spherical::SphericalRenderError>(queue.submit([]))
+        })
+        .unwrap()
+        .unwrap();
+        let _ = device.poll(wgpu::Maintain::Wait);
     }
 
     #[test]
@@ -2044,6 +2097,9 @@ mod tests {
             let selection = uniform_selection(&context, level);
             let mesh = build_detail_mesh(&context, &selection, &mut cache).unwrap();
             let batches = selection.into_pick_batches();
+            let cuts = crate::view::project_amplified_map(&mesh, map_view(1.0).projection())
+                .unwrap()
+                .into_cuts();
             let indices = mesh.indices();
             let mut water_kinds = std::collections::HashSet::new();
             for triangle in (0..mesh.triangle_count()).step_by(13) {
@@ -2054,7 +2110,8 @@ mod tests {
                 let [cx, cy, cz] = corner(2);
                 let centroid = UnitVector3::new(ax + bx + cx, ay + by + cy, az + bz + cz).unwrap();
                 let (picked_level, reading) =
-                    picked_reading(&context, (&batches, &mesh), centroid, map_view(1.0)).unwrap();
+                    picked_reading(&context, (&batches, &mesh), &cuts, centroid, map_view(1.0))
+                        .unwrap();
                 assert_eq!(picked_level, level);
                 let LocatedPrimitive::Triangle { cell, sector, path } =
                     context.evaluator.locate(centroid, level)
@@ -2115,8 +2172,12 @@ mod tests {
             atlas,
         )
         .unwrap();
+        let cuts = crate::view::project_amplified_map(&mesh, projection)
+            .unwrap()
+            .into_cuts();
         let read = |point| {
-            let sample = sample_amplified_triangle(&mesh, 0, view, direction(point)).unwrap();
+            let sample =
+                sample_amplified_triangle(&mesh, &cuts, 0, view, direction(point)).unwrap();
             DerivedReading::from_display_bed(CellId::from_raw(0), sample)
         };
         let ocean = read([0.05, 0.05]);
@@ -2138,23 +2199,51 @@ mod tests {
         assert!((local_temp_c - 5.0).abs() < 0.000_01);
     }
 
-    /// A single real publication binds the chart, both water masks and inspector evidence.
-    /// Only the two mixed source cells below need their detail geometry baked.
-    #[test]
-    #[ignore = "one real Atlas Draft publication for coastal and lake biome picking"]
-    fn atlas_biome_drawn_leaf_and_inspector() {
+    // All internal arcs cancel in opposite directions. The only remaining
+    // edges must be a polar boundary or its mirror on the other seam copy.
+    fn assert_closed_chart(map: &crate::view::ProjectedAmplifiedMap, p: SphericalProjection) {
+        let position = |i: u32| {
+            let j = i as usize;
+            let xy =
+                map.base_positions().get(j).copied().unwrap_or_else(|| {
+                    map.seam_vertices()[j - map.base_positions().len()].position
+                });
+            xy.map(|x| if x == 0.0 { 0 } else { x.to_bits() })
+        };
+        let mut edges = rustc_hash::FxHashSet::default();
+        for tri in map.indices().chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(position);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if !edges.remove(&(v, u)) {
+                    assert!(edges.insert((u, v)));
+                }
+            }
+        }
+        let mirror = |[x, y]: [u64; 2]| [(-f64::from_bits(x)).to_bits(), y];
+        for &(a, b) in &edges {
+            if a[1] == b[1] && f64::from_bits(a[1]).abs() == p.bounds().max_y() {
+                continue;
+            }
+            assert!(
+                edges.contains(&(mirror(b), mirror(a))),
+                "unpaired {:?} {:?} {p:?}",
+                a.map(f64::from_bits),
+                b.map(f64::from_bits)
+            );
+        }
+    }
+
+    fn atlas_fixture() -> (
+        crate::app::TemplateApp,
+        crate::app::PublishedSphericalPresentation,
+        AmplifiedDetailContext,
+    ) {
         use crate::app::{
-            derived_pick, InstalledDetailPick, PublishedSphericalPresentation,
-            SphericalCanvasAction, SphericalWorldFieldDocument, TemplateApp,
+            PublishedSphericalPresentation, SphericalCanvasAction, SphericalWorldFieldDocument,
+            TemplateApp,
         };
-        use crate::ui::field::localization::{
-            BIOME_BASIS, BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP, BIOME_WATER,
-        };
-        use crate::ui::spherical::derived_pick_rows;
-        use crate::view::SelectedSurfaceEntity;
         use crate::world::natural::potential_biome_field_id;
         use std::sync::Arc;
-
         let mut app = TemplateApp::default();
         app.spherical_canvas_state
             .apply(SphericalCanvasAction::SetViewMode(SphericalViewMode::Map))
@@ -2177,6 +2266,65 @@ mod tests {
             river_orders: vec![],
             river_drainage_area_km2: vec![],
         };
+        (app, published, context)
+    }
+
+    // A real Atlas publication supplies the irregular skinny fans absent
+    // from regular icosahedral surfaces. Keep the full sweep offline.
+    #[test]
+    #[ignore = "Release Atlas L1/L2 projection sweep"]
+    fn atlas_projection_sweep() {
+        let (_, _, context) = atlas_fixture();
+        for level in [1, 2] {
+            let selection = if level == 1 {
+                uniform_selection(&context, level)
+            } else {
+                select_detail_batches(&context, &map_view(4.0), [1000.0; 2])
+            };
+            let mesh = build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
+            assert!(selection.batches.iter().all(|b| b.leaf_level() == level));
+            assert_eq!(mesh.triangle_count(), selection.leaves);
+            for kind in [
+                SphericalProjectionKind::EqualEarth,
+                SphericalProjectionKind::Equirectangular,
+            ] {
+                for m in [
+                    0.0,
+                    2.629906664283821,
+                    3.1197559463580298,
+                    2.4652242303915486,
+                    2.6294478181962493,
+                ] {
+                    let projection = SphericalProjection::new(kind, m).unwrap();
+                    let t = std::time::Instant::now();
+                    let result = crate::view::project_amplified_map(&mesh, projection);
+                    eprintln!(
+                        "Atlas L{level} {} {kind:?} {m} {:?} {:?}",
+                        mesh.triangle_count(),
+                        t.elapsed(),
+                        result.as_ref().map(|map| map.indices().len())
+                    );
+                    let map = result.unwrap();
+                    assert!(map.indices().len() >= mesh.indices().len());
+                    assert_closed_chart(&map, projection);
+                }
+            }
+        }
+    }
+
+    /// A single real publication binds the chart, both water masks and inspector evidence.
+    /// Only the two mixed source cells below need their detail geometry baked.
+    #[test]
+    #[ignore = "one real Atlas Draft publication for coastal and lake biome picking"]
+    fn atlas_biome_drawn_leaf_and_inspector() {
+        use crate::app::{derived_pick, InstalledDetailPick, SphericalCanvasAction};
+        use crate::ui::field::localization::{
+            BIOME_BASIS, BIOME_MONTHLY_RAIN, BIOME_MONTHLY_TEMP, BIOME_WATER,
+        };
+        use crate::ui::spherical::derived_pick_rows;
+        use crate::view::SelectedSurfaceEntity;
+        let (mut app, published, context) = atlas_fixture();
+        let doc = published.document().atlas().unwrap();
         let s = doc.snapshot();
         let fields = s.fields();
         let mut counts = std::collections::BTreeMap::new();
@@ -2225,6 +2373,12 @@ mod tests {
                 let mesh =
                     build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
                 let batches = selection.into_pick_batches();
+                let cuts = crate::view::project_amplified_map(
+                    &mesh,
+                    app.spherical_canvas_state.projection(),
+                )
+                .unwrap()
+                .into_cuts();
                 for tri in mesh.indices().chunks_exact(3) {
                     let direction = leaf_center(
                         [tri[0], tri[1], tri[2]].map(|v| mesh.directions()[v as usize]),
@@ -2238,6 +2392,7 @@ mod tests {
                             context: &context,
                             batches: &batches,
                             mesh: &mesh,
+                            cuts: &cuts,
                             mineral_composite: false,
                         }),
                         &published,
@@ -2321,8 +2476,11 @@ mod tests {
         .unwrap();
         let mesh = build_detail_mesh(&context, &selection, &mut BatchCache::default()).unwrap();
         let batches = selection.into_pick_batches();
+        let cuts = crate::view::project_amplified_map(&mesh, map_view(1.0).projection())
+            .unwrap()
+            .into_cuts();
         let (level, reading) =
-            picked_reading(&context, (&batches, &mesh), direction, map_view(1.0)).unwrap();
+            picked_reading(&context, (&batches, &mesh), &cuts, direction, map_view(1.0)).unwrap();
         assert_eq!(level, 2, "the displayed subtree has one coarse leaf");
         assert_eq!(reading, context.evaluator.read(direction, 2));
     }

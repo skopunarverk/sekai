@@ -131,7 +131,7 @@ pub use spherical_camera::{
 };
 pub(crate) use spherical_mesh::{
     encode_amplified_source, sample_amplified_triangle, AtlasDisplayCategories, AtlasDisplayVertex,
-    AtlasSeamSample, AtlasSiteSample,
+    AtlasSeamSample, AtlasSiteSample, ProjectionCuts,
 };
 pub use spherical_mesh::{
     project_amplified_map, project_unit_direction, river_width_vectors, AmplifiedMapVertex,

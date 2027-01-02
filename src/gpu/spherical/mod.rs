@@ -3,6 +3,7 @@ mod overlay;
 mod renderer;
 
 pub use callback::SphericalPaintCallback;
+pub(crate) use renderer::checked_upload;
 pub use renderer::{
     RiverGlobeSegment, RiverMapSegment, SphericalFieldRenderer, SphericalGpuPacket,
     SphericalRenderError, SphericalRenderMode, SphericalUploadCounters,

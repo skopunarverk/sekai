@@ -15,6 +15,7 @@ const NEWTON_TOLERANCE: f64 = 1.0e-13;
 const JACOBIAN_STEP: f64 = 1.0e-7;
 const MIN_MAPPED_LENGTH: f64 = 1.0e-12;
 const OUTLINE_EDGE_ULPS: usize = 4;
+pub(super) const SEAM_SNAP_EPSILON: f64 = 64.0 * f64::EPSILON * PI;
 
 /// The available spherical map projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -153,12 +154,10 @@ impl SphericalProjection {
         self,
         direction: UnitVector3,
     ) -> Result<ProjectionPoint, SphericalProjectionError> {
-        let (latitude, longitude) = crate::world::spatial::latitude_longitude_radians(direction);
-        if !longitude.is_finite() || !latitude.is_finite() {
-            return Err(SphericalProjectionError::NonFiniteInput);
-        }
-        let relative_longitude = wrap_radians(longitude - self.central_meridian);
-        self.forward_latitude_relative_longitude(latitude, relative_longitude)
+        self.forward_latitude_relative_longitude(
+            latitude(direction),
+            relative_longitude(direction, self.central_meridian),
+        )
     }
 
     pub(crate) fn forward_latitude_relative_longitude(
@@ -177,14 +176,17 @@ impl SphericalProjection {
         let point = match self.kind {
             SphericalProjectionKind::EqualEarth => {
                 let theta = (m() * latitude.sin()).asin();
-                let theta2 = theta * theta;
-                let theta6 = theta2 * theta2 * theta2;
-                let denominator =
-                    m() * (A1 + 3.0 * A2 * theta2 + theta6 * (7.0 * A3 + 9.0 * A4 * theta2));
-                ProjectionPoint::new(
-                    relative_longitude * theta.cos() / denominator,
-                    equal_earth_y(theta),
-                )
+                let y = equal_earth_y(theta);
+                // The outline is a function of the representable ordinate.
+                // Two polar cuts at the same rounded y must have one x, even
+                // when their original theta values differ by a few ulps.
+                let x = if relative_longitude.abs() == PI {
+                    let edge_theta = equal_earth_theta_for_y(y, MAX_NEWTON_ITERATIONS)?;
+                    equal_earth_half_width(edge_theta).copysign(relative_longitude)
+                } else {
+                    relative_longitude * theta.cos() / (m() * equal_earth_derivative(theta))
+                };
+                ProjectionPoint::new(x, y)
             }
             SphericalProjectionKind::Equirectangular => {
                 ProjectionPoint::new(relative_longitude / PI, latitude / FRAC_PI_2)
@@ -366,6 +368,15 @@ impl SphericalProjection {
             }
         }
     }
+
+    /// Smallest half-period of any parallel. A triangle that wraps in
+    /// longitude spans at least this much projected x, even at the poles.
+    pub(super) fn polar_half_width(self) -> f64 {
+        match self.kind {
+            SphericalProjectionKind::EqualEarth => equal_earth_half_width(m().asin()),
+            SphericalProjectionKind::Equirectangular => 1.0,
+        }
+    }
 }
 
 fn equal_earth_y(theta: f64) -> f64 {
@@ -433,6 +444,23 @@ fn equal_earth_theta_for_y(y: f64, max_iterations: usize) -> Result<f64, Spheric
         }
     }
     Err(SphericalProjectionError::NewtonDidNotConverge)
+}
+
+// In the polar cap z can round to +/-1 while the horizontal components
+// still resolve latitude. Keep that information in the cylindrical chart.
+pub(super) fn latitude(direction: UnitVector3) -> f64 {
+    let [x, y, z] = direction.components();
+    z.atan2(x.hypot(y))
+}
+
+pub(super) fn relative_longitude(direction: UnitVector3, central_meridian: f64) -> f64 {
+    let [x, y, _] = direction.components();
+    let longitude = wrap_radians(y.atan2(x) - central_meridian);
+    if PI - longitude.abs() <= SEAM_SNAP_EPSILON {
+        PI.copysign(longitude)
+    } else {
+        longitude
+    }
 }
 
 fn wrap_radians(angle: f64) -> f64 {

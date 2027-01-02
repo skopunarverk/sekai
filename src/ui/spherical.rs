@@ -48,6 +48,8 @@ pub enum SphericalCanvasAction {
     SetProjectionKind(SphericalProjectionKind),
     /// Rebuilds map geometry for a normalized central meridian in radians.
     SetCentralMeridianRadians(f64),
+    /// Reframes the map around the current view's longitude in one transaction.
+    CenterMeridianAndReset(f64),
     /// Pans only the active projection camera in normalized canvas units.
     PanMap { delta: [f64; 2] },
     /// Multiplies only the active projection camera zoom about an NDC
@@ -351,6 +353,15 @@ impl SphericalCanvasState {
                 }
                 self.projection =
                     SphericalProjection::new(kind, self.projection.central_meridian())?;
+                Ok(if self.camera_invalidation().field_layers() {
+                    SphericalCanvasInvalidation::MAP_GEOMETRY_AND_FIELD_LAYERS
+                } else {
+                    SphericalCanvasInvalidation::MAP_GEOMETRY
+                })
+            }
+            SphericalCanvasAction::CenterMeridianAndReset(longitude) => {
+                self.projection = SphericalProjection::new(self.projection.kind(), longitude)?;
+                self.map_camera.reset(self.projection.kind());
                 Ok(if self.camera_invalidation().field_layers() {
                     SphericalCanvasInvalidation::MAP_GEOMETRY_AND_FIELD_LAYERS
                 } else {
@@ -832,7 +843,12 @@ impl SphericalCanvasState {
         }
     }
 
-    /// Returns whether the composite/isoline GPU buffers need re-upload, and clears the flag.
+    /// Returns whether the composite/isoline GPU buffers need re-upload.
+    pub(crate) const fn composite_dirty(&self) -> bool {
+        self.composite_dirty
+    }
+
+    /// Clears the refresh request only once the candidate is installed.
     pub fn take_composite_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.composite_dirty, false)
     }
@@ -3436,8 +3452,7 @@ fn show_quick_overlay_bar(
                             ))
                             .clicked()
                     {
-                        actions.push(SphericalCanvasAction::SetCentralMeridianRadians(center_lon));
-                        actions.push(SphericalCanvasAction::ResetMap);
+                        actions.push(SphericalCanvasAction::CenterMeridianAndReset(center_lon));
                     }
                 }
             }

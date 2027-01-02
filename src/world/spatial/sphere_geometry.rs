@@ -60,6 +60,21 @@ pub enum SphereGeometryError {
     ZeroLengthVector,
 }
 
+/// The renormalized-sum midpoint of one subdivision edge — the single
+/// definition the value walk and the display geometry share, so both walk
+/// one tree. The sum is commutative, so both sides of a shared edge derive
+/// the bit-identical midpoint.
+///
+/// # Panics
+///
+/// Panics when `a` and `b` are antipodal, which no fan subdivision edge is.
+pub fn geometric_midpoint(a: UnitVector3, b: UnitVector3) -> UnitVector3 {
+    let [ax, ay, az] = a.components();
+    let [bx, by, bz] = b.components();
+    UnitVector3::new(ax + bx, ay + by, az + bz)
+        .expect("fan subdivision midpoints stay strictly inside one hemisphere")
+}
+
 /// Returns the shortest angular separation between two unit vectors in radians.
 pub fn central_angle(a: UnitVector3, b: UnitVector3) -> f64 {
     central_angle_raw(a.components(), b.components())

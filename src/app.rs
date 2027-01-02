@@ -113,6 +113,55 @@ use crate::{
     },
 };
 
+const WORLD_WORKER_STOPPED: &str = "世界构建线程意外终止";
+const DETAIL_WORKER_STOPPED: &str = "细节重建线程已退出";
+const WORLD_CANCELLED: &str = "已取消本次世界构建";
+const DISPLAY_UPDATE_FAILED: &str = "地图显示更新失败，请重试。";
+
+fn display_update_error(error: impl std::fmt::Display) -> String {
+    log::error!("map display update failed: {error}");
+    DISPLAY_UPDATE_FAILED.to_owned()
+}
+
+fn runtime_status_text(status: &str) -> &str {
+    use crate::ui::i18n::tr;
+    match status {
+        WORLD_WORKER_STOPPED => tr(
+            "世界生成意外中断，请重新生成。",
+            "World generation stopped unexpectedly. Please try again.",
+        ),
+        DETAIL_WORKER_STOPPED => tr(
+            "地图细节更新已中断，请重新打开地图。",
+            "Map detail updates stopped. Please reopen the map.",
+        ),
+        WORLD_CANCELLED => tr(WORLD_CANCELLED, "World generation cancelled."),
+        DISPLAY_UPDATE_FAILED => tr(
+            DISPLAY_UPDATE_FAILED,
+            "The map could not be updated. Please try again.",
+        ),
+        other => other,
+    }
+}
+
+// Build diagnostics and cancellation are also consumed by the project
+// workflow. Only a rendering failure gets the generic display message.
+fn installation_error(error: &AppRuntimeError) -> String {
+    match error {
+        AppRuntimeError::SphericalPresentation(
+            SphericalPresentationError::Mesh(_)
+            | SphericalPresentationError::Projection(_)
+            | SphericalPresentationError::Gpu(_)
+            | SphericalPresentationError::Display(_),
+        )
+        | AppRuntimeError::MissingSphericalRenderer
+        | AppRuntimeError::MissingSphericalPublication => display_update_error(error),
+        AppRuntimeError::WorldBuild(_)
+        | AppRuntimeError::StaleWorldBuild
+        | AppRuntimeError::FormationSurface(_)
+        | AppRuntimeError::SphericalPresentation(_) => error.to_string(),
+    }
+}
+
 const CURRENT_SLICE_STATUS_TEXT: &str =
     "当前切片：空间 → 板块/地壳 → 地形/地质 → 初步气候 → 水文/侵蚀";
 const FORMATION_SLICE_STATUS_TEXT: &str =
@@ -640,7 +689,10 @@ fn execute_detail_rebuild(
             return DetailRebuildAnswer::Failed("细节网格装配失败".to_owned());
         };
         let projection = request.view.projection();
-        let map_projected = crate::view::project_amplified_map(&mesh, projection);
+        let map_projected = match crate::view::project_amplified_map(&mesh, projection) {
+            Ok(projected) => projected,
+            Err(error) => return DetailRebuildAnswer::Failed(error.to_string()),
+        };
         log::debug!(
             "detail rebuild #{}: zoom {:.0}, canvas {:?}, {} leaves, selection {:016x}, {:.0} ms",
             request.serial,
@@ -763,7 +815,8 @@ mod amplified_detail_engine_tests {
             0.0,
         )
         .expect("equal earth at 0 rad is valid");
-        let map_projected = crate::view::project_amplified_map(&mesh, projection);
+        let map_projected = crate::view::project_amplified_map(&mesh, projection)
+            .expect("the test octant projects to a polar sector");
         DetailRebuildResult {
             world_identity: (0, None),
             answer: DetailRebuildAnswer::Refreshed(Box::new(AmplifiedDetailPayload {
@@ -861,6 +914,7 @@ struct InstalledDetailPick<'a> {
     context: &'a amplified_mesh::AmplifiedDetailContext,
     batches: &'a [amplified_mesh::DetailPickBatch],
     mesh: &'a crate::view::AmplifiedSurfaceMesh,
+    cuts: &'a crate::view::ProjectionCuts,
     mineral_composite: bool,
 }
 
@@ -869,12 +923,14 @@ impl<'a> InstalledDetailPick<'a> {
         context: Option<&'a amplified_mesh::AmplifiedDetailContext>,
         batches: Option<&'a [amplified_mesh::DetailPickBatch]>,
         mesh: Option<&'a crate::view::AmplifiedSurfaceMesh>,
+        cuts: Option<&'a crate::view::ProjectionCuts>,
         mineral_composite: bool,
     ) -> Option<Self> {
         Some(Self {
             context: context?,
             batches: batches?,
             mesh: mesh?,
+            cuts: cuts?,
             mineral_composite,
         })
     }
@@ -902,6 +958,7 @@ fn derived_pick_for_direction(
     let (level, reading) = amplified_mesh::picked_reading(
         geometry.context,
         (geometry.batches, geometry.mesh),
+        geometry.cuts,
         direction,
         state.presentation_view_state(),
     )?;
@@ -991,6 +1048,7 @@ struct PreparedWorldPublication {
     expected_packet: Option<Arc<crate::gpu::spherical::SphericalGpuPacket>>,
     stage_cache: MemoryStageCache,
     amplified: Option<AmplifiedDisplayBundle>,
+    cuts: Option<crate::view::ProjectionCuts>,
     graph: AppRuntimeGraph,
     stage_ids: Vec<String>,
 }
@@ -1148,6 +1206,7 @@ pub struct TemplateApp {
     reduce_loading_motion: bool,
     formation_geometry: Option<FormationGeometrySlot>,
     amplified_mesh: Option<std::sync::Arc<crate::view::AmplifiedSurfaceMesh>>,
+    amplified_cuts: Option<crate::view::ProjectionCuts>,
     /// Picking must use the installed mesh's batches, not the newest requested LOD.
     amplified_pick_batches: Option<Vec<amplified_mesh::DetailPickBatch>>,
     amplified_context: Option<std::sync::Arc<amplified_mesh::AmplifiedDetailContext>>,
@@ -1349,6 +1408,7 @@ impl Default for TemplateApp {
             build_canvas_size: [0.0; 2],
             reduce_loading_motion: false,
             amplified_mesh: None,
+            amplified_cuts: None,
             amplified_pick_batches: None,
             amplified_context: None,
             amplified_detail: None,
@@ -1509,8 +1569,9 @@ impl TemplateApp {
             }
             None => {
                 log::error!("spherical world requires the wgpu render state");
-                app.spherical_runtime_error =
-                    Some("spherical world requires the wgpu render state".to_owned());
+                app.spherical_runtime_error = Some(display_update_error(
+                    AppRuntimeError::MissingSphericalRenderer,
+                ));
             }
         }
         app
@@ -1600,31 +1661,32 @@ impl TemplateApp {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut renderer = crate::gpu::spherical::SphericalFieldRenderer::new(
-            &render_state.device,
-            render_state.target_format,
-        );
-        let published = {
-            let mut gpu = SphericalRendererPreparer::new(
-                &mut renderer,
-                &render_state.device,
-                &render_state.queue,
-            );
-            #[cfg(test)]
-            if failure == MigrationFailurePoint::GpuPrepare {
-                gpu.fail_next_prepare_for_test();
-            }
-            #[cfg(not(test))]
-            let _ = failure;
-            PublishedSphericalPresentation::try_new(candidate, &mut gpu)?
-        };
-        // The amplified display is committed only after the publication
-        // succeeded, exactly like the replacement path: a failed lineage,
-        // GPU or validation step must leave no mesh, rivers or detail engine
-        // behind (and no engine that could overwrite the install error).
+        let (renderer, published, cuts) =
+            crate::gpu::spherical::checked_upload(&render_state.device, || {
+                let mut renderer = crate::gpu::spherical::SphericalFieldRenderer::new(
+                    &render_state.device,
+                    render_state.target_format,
+                );
+                let published = {
+                    let mut gpu = SphericalRendererPreparer::new(
+                        &mut renderer,
+                        &render_state.device,
+                        &render_state.queue,
+                    );
+                    #[cfg(test)]
+                    if failure == MigrationFailurePoint::GpuPrepare {
+                        gpu.fail_next_prepare_for_test();
+                    }
+                    #[cfg(not(test))]
+                    let _ = failure;
+                    PublishedSphericalPresentation::try_new(candidate, &mut gpu)?
+                };
+                let cuts = self.upload_bundle(amplified.as_ref(), &mut renderer, render_state)?;
+                Ok::<_, SphericalPresentationError>((renderer, published, cuts))
+            })
+            .map_err(SphericalPresentationError::from)??;
         self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(&mut renderer, render_state, None)
-            .map_err(SphericalPresentationError::from)?;
+        self.amplified_cuts = cuts;
 
         render_state
             .renderer
@@ -1702,84 +1764,43 @@ impl TemplateApp {
         }
         let awaiting = engine.sent_serial != engine.answered_serial;
         if let Some(failure) = poll.error {
-            self.spherical_runtime_error = Some(failure);
+            self.spherical_runtime_error = Some(display_update_error(failure));
         }
         if let Some(payload) = poll.install {
-            let selection_hash = payload.selection_hash;
-            let current_projection = self
-                .spherical_canvas_state
-                .presentation_view_state()
-                .projection();
-            // Guard against a projection switch that landed while the worker was
-            // projecting the old map view: re-project the fresh 3D mesh cleanly.
-            let map_projected = if payload.projection == current_projection {
-                payload.map_projected
-            } else {
-                crate::view::project_amplified_map(&payload.mesh, current_projection)
-            };
-            self.amplified_mesh = Some(std::sync::Arc::new(payload.mesh));
-            self.amplified_pick_batches = Some(payload.pick_batches);
-            self.river_polylines = Some(std::sync::Arc::new(payload.rivers));
-            let mut uploaded = false;
-            let mut upload_error = None;
-            if let Some(render_state) = self.render_state.clone() {
-                let mut egui_renderer = render_state.renderer.write();
-                if let Some(renderer) = egui_renderer
-                    .callback_resources
-                    .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
-                {
-                    match self.upload_amplified_display(
-                        renderer,
-                        &render_state,
-                        Some(&map_projected),
-                    ) {
-                        Ok(()) => uploaded = true,
-                        Err(error) => upload_error = Some(error.to_string()),
-                    }
-                }
-            }
-            drop(map_projected);
-            if let Some(error) = upload_error {
-                self.spherical_runtime_error = Some(error);
-            } else if let Some(engine) = &mut self.amplified_detail {
-                log::debug!(
-                    "detail installed {:016x} (answered #{} of #{}, uploaded {})",
-                    selection_hash,
-                    engine.answered_serial,
-                    engine.sent_serial,
-                    uploaded
-                );
-                if uploaded {
-                    // The screen now shows this selection.
-                    engine.installed_hash = selection_hash;
-                    engine.installed_river_hash = selection_hash;
-                } else {
-                    // Nothing reached the GPU; forget the probe so the next
-                    // frame re-requests and the install retries instead of
-                    // freezing on the stale mesh.
-                    engine.last_probe = None;
-                }
+            // The current projection already owns a complete selection. Never
+            // install a late answer from the old chart or reuse its hash.
+            if payload.projection != self.spherical_canvas_state.projection() {
+                engine.last_probe = None;
+            } else if let Err(error) = self.install_detail(payload) {
+                self.spherical_runtime_error = Some(display_update_error(error));
             }
             ctx.request_repaint();
         } else if let Some((rivers, selection_hash)) = poll.install_rivers {
-            self.river_polylines = Some(std::sync::Arc::new(rivers));
-            let mut uploaded = false;
-            if let Some(render_state) = self.render_state.clone() {
-                let mut egui_renderer = render_state.renderer.write();
-                if let Some(renderer) = egui_renderer
-                    .callback_resources
-                    .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
-                {
-                    self.upload_river_segments(renderer, &render_state);
-                    uploaded = true;
-                }
-            }
-            if let Some(engine) = &mut self.amplified_detail {
-                if uploaded {
-                    engine.installed_river_hash = selection_hash;
-                } else {
-                    engine.last_probe = None;
-                }
+            let Some(rs) = self.render_state.clone() else {
+                engine.last_probe = None;
+                return;
+            };
+            let result = self.update_display(
+                &rs,
+                false,
+                |app, current, target| {
+                    Self::upload_river_segments_for_view(
+                        app.river_radius_m.map(|r| (rivers.as_slice(), r)),
+                        current.map().projection(),
+                        target,
+                        &rs,
+                    )?;
+                    Ok(Arc::new(rivers))
+                },
+                |app, _, lines| {
+                    app.river_polylines = Some(lines);
+                    if let Some(engine) = &mut app.amplified_detail {
+                        engine.installed_river_hash = selection_hash;
+                    }
+                },
+            );
+            if let Err(error) = result {
+                self.spherical_runtime_error = Some(display_update_error(error));
             }
             ctx.request_repaint();
         }
@@ -1844,16 +1865,17 @@ impl TemplateApp {
         }) {
             // The engine thread is gone; say so instead of freezing the
             // display on a stale mesh without a word.
-            self.spherical_runtime_error = Some("细节重建线程已退出".to_owned());
+            log::error!("detail worker disconnected");
+            self.spherical_runtime_error = Some(DETAIL_WORKER_STOPPED.to_owned());
         }
     }
 
     /// The camera-relative rebase anchors for detail uploads: the map
-    /// camera center on the projection plane and the globe front
-    /// direction. Any nearby point works — precision degrades smoothly
-    /// with distance and every detail swap refreshes the anchors.
-    fn amplified_detail_anchors(&self) -> ([f64; 2], [f64; 3]) {
-        let view = self.spherical_canvas_state.presentation_view_state();
+    /// camera center on the projection plane and the globe front direction.
+    fn amplified_detail_anchors(
+        &self,
+        view: crate::view::SphericalPresentationViewState,
+    ) -> ([f64; 2], [f64; 3]) {
         let globe_anchor = view.globe_camera().front_direction();
         let map_origin = self
             .amplified_detail
@@ -1880,69 +1902,93 @@ impl TemplateApp {
         (map_origin, globe_anchor)
     }
 
-    /// Uploads (or clears) the amplified meshes and river polylines.
-    ///
-    /// Uses `preprojected` when supplied by the detail worker, otherwise
-    /// projects on demand and drops the temporary projection immediately after
-    /// the GPU upload completes.
-    fn upload_amplified_display(
+    fn install_detail(&mut self, payload: AmplifiedDetailPayload) -> Result<(), AppRuntimeError> {
+        let Some(render_state) = self.render_state.clone() else {
+            if let Some(engine) = &mut self.amplified_detail {
+                engine.last_probe = None;
+            }
+            return Err(AppRuntimeError::MissingSphericalRenderer);
+        };
+        self.update_display(
+            &render_state,
+            false,
+            |app, current, target| {
+                if payload.projection != current.map().projection() {
+                    return Err(SphericalPresentationError::ViewStateMismatch);
+                }
+                app.upload_detail(&payload.mesh, &payload.map_projected, target, &render_state)?;
+                Self::upload_river_segments_for_view(
+                    app.river_radius_m.map(|r| (payload.rivers.as_slice(), r)),
+                    payload.projection,
+                    target,
+                    &render_state,
+                )?;
+                Ok((
+                    payload.map_projected.into_cuts(),
+                    payload.mesh,
+                    payload.pick_batches,
+                    payload.rivers,
+                ))
+            },
+            |app, _, (cuts, mesh, batches, rivers)| {
+                app.amplified_mesh = Some(Arc::new(mesh));
+                app.amplified_cuts = Some(cuts);
+                app.amplified_pick_batches = Some(batches);
+                app.river_polylines = Some(Arc::new(rivers));
+                if let Some(engine) = &mut app.amplified_detail {
+                    engine.installed_hash = payload.selection_hash;
+                    engine.installed_river_hash = payload.selection_hash;
+                }
+            },
+        )
+    }
+
+    fn upload_detail(
         &self,
+        mesh: &crate::view::AmplifiedSurfaceMesh,
+        projected: &crate::view::ProjectedAmplifiedMap,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-        preprojected: Option<&crate::view::ProjectedAmplifiedMap>,
-    ) -> Result<(), crate::gpu::spherical::SphericalRenderError> {
-        match self.amplified_mesh.as_deref() {
-            Some(mesh) => {
-                let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-                let computed;
-                let projected = match preprojected {
-                    Some(projected) => projected,
-                    None => {
-                        let projection = self
-                            .spherical_canvas_state
-                            .presentation_view_state()
-                            .projection();
-                        computed = crate::view::project_amplified_map(mesh, projection);
-                        &computed
-                    }
-                };
-                renderer.set_amplified_map_mesh(
-                    &render_state.device,
-                    &render_state.queue,
-                    mesh,
-                    projected,
-                    map_origin,
-                )?;
-                renderer.set_amplified_globe_mesh(
-                    &render_state.device,
-                    &render_state.queue,
-                    mesh,
-                    globe_anchor,
-                )?;
-            }
-            None => renderer.clear_amplified_meshes(),
-        }
-        self.upload_river_segments(renderer, render_state);
+    ) -> Result<(), SphericalPresentationError> {
+        let (map_origin, globe_anchor) =
+            self.amplified_detail_anchors(self.spherical_canvas_state.presentation_view_state());
+        renderer.set_amplified_map_mesh(
+            &render_state.device,
+            &render_state.queue,
+            mesh,
+            projected,
+            map_origin,
+        )?;
+        renderer.set_amplified_globe_mesh(
+            &render_state.device,
+            &render_state.queue,
+            mesh,
+            globe_anchor,
+        )?;
         Ok(())
     }
 
-    /// Uploads (or clears) both presenters' river polyline instances.
-    fn upload_river_segments(
+    fn upload_bundle(
         &self,
+        bundle: Option<&AmplifiedDisplayBundle>,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
+    ) -> Result<Option<crate::view::ProjectionCuts>, SphericalPresentationError> {
+        let Some(bundle) = bundle else {
+            renderer.clear_amplified_meshes();
+            renderer.clear_river_segments();
+            return Ok(None);
+        };
+        let projection = self.spherical_canvas_state.projection();
+        let map = crate::view::project_amplified_map(&bundle.mesh, projection)?;
+        self.upload_detail(&bundle.mesh, &map, renderer, render_state)?;
         Self::upload_river_segments_for_view(
-            self.river_polylines
-                .as_deref()
-                .zip(self.river_radius_m)
-                .map(|(rivers, radius)| (rivers.as_slice(), radius)),
-            self.spherical_canvas_state
-                .presentation_view_state()
-                .projection(),
+            Some((&bundle.rivers, bundle.river_radius_m)),
+            projection,
             renderer,
             render_state,
-        );
+        )?;
+        Ok(Some(map.into_cuts()))
     }
 
     fn upload_river_segments_for_view(
@@ -1950,10 +1996,10 @@ impl TemplateApp {
         projection: crate::view::SphericalProjection,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
+    ) -> Result<(), SphericalPresentationError> {
         let Some((rivers, radius_m)) = rivers else {
             renderer.clear_river_segments();
-            return;
+            return Ok(());
         };
         let bounds = projection.bounds();
         let half_width = (bounds.max_x() - bounds.min_x()) * 0.5;
@@ -2003,18 +2049,19 @@ impl TemplateApp {
                 width_vector,
             });
         }
-        renderer.set_river_segments(&render_state.device, &render_state.queue, &map, &globe);
+        renderer.set_river_segments(&render_state.device, &render_state.queue, &map, &globe)?;
+        Ok(())
     }
 
     fn upload_coastline_segments(
         presentation: &PublishedSphericalPresentation,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
-        let Ok(catalog) = presentation.document().catalog_for_ui() else {
-            renderer.clear_coastline_segments();
-            return;
-        };
+    ) -> Result<(), SphericalPresentationError> {
+        let catalog = presentation
+            .document()
+            .catalog_for_ui()
+            .map_err(crate::view::DisplayPrepareError::from)?;
         let land_ocean_id = crate::world::natural::land_ocean_field_id();
         let Some(land_ocean) = catalog
             .get(&land_ocean_id)
@@ -2022,7 +2069,7 @@ impl TemplateApp {
             .and_then(|view| view.category_values())
         else {
             renderer.clear_coastline_segments();
-            return;
+            return Ok(());
         };
         let surface = presentation.document().surface_for_ui();
         let is_coast_edge: Vec<bool> = surface
@@ -2040,21 +2087,22 @@ impl TemplateApp {
             presentation.map(),
             presentation.globe(),
             &is_coast_edge,
-        );
+        )?;
+        Ok(())
     }
 
     fn upload_human_markers(
         presentation: &PublishedSphericalPresentation,
         renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
         render_state: &RenderState,
-    ) {
+    ) -> Result<(), SphericalPresentationError> {
         let Some(atlas_doc) = presentation.document().atlas() else {
             renderer.clear_human_borders();
             renderer.clear_human_roads();
             renderer.clear_human_waterways();
             renderer.clear_human_settlements();
             renderer.clear_human_markers();
-            return;
+            return Ok(());
         };
         let primitives = atlas_doc
             .human_geometry()
@@ -2064,48 +2112,61 @@ impl TemplateApp {
             &render_state.queue,
             &primitives.map_borders,
             &primitives.globe_borders,
-        );
+        )?;
         renderer.set_human_roads(
             &render_state.device,
             &render_state.queue,
             &primitives.map_roads,
             &primitives.globe_roads,
-        );
+        )?;
         renderer.set_human_waterways(
             &render_state.device,
             &render_state.queue,
             &primitives.map_waterways,
             &primitives.globe_waterways,
-        );
+        )?;
         renderer.set_human_settlements(
             &render_state.device,
             &render_state.queue,
             &primitives.map_settlements,
             &primitives.globe_settlements,
-        );
+        )?;
         renderer.set_human_markers(
             &render_state.device,
             &render_state.queue,
             &primitives.map_passes,
             &primitives.globe_passes,
-        );
+        )?;
+        Ok(())
     }
 
     fn sync_composite_overlay_if_needed(&mut self) {
-        if !self.spherical_canvas_state.take_composite_dirty() {
+        if !self.spherical_canvas_state.composite_dirty()
+            || self.spherical_presentation.read_resource(Option::is_none)
+        {
             return;
         }
-        let Some(render_state) = self.render_state.clone() else {
+        let Some(rs) = self.render_state.clone() else {
             return;
         };
-        let mut egui_renderer = render_state.renderer.write();
-        let Some(renderer) = egui_renderer
-            .callback_resources
-            .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
-        else {
-            return;
-        };
-        let isolines_enabled = self.spherical_canvas_state.show_isolines();
+        if let Err(error) = self.update_display(
+            &rs,
+            false,
+            |app, current, target| app.upload_composite(current, target, &rs),
+            |app, _, ()| {
+                app.spherical_canvas_state.take_composite_dirty();
+            },
+        ) {
+            self.spherical_runtime_error = Some(display_update_error(error));
+        }
+    }
+
+    fn upload_composite(
+        &self,
+        presentation: &PublishedSphericalPresentation,
+        renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
+        render_state: &RenderState,
+    ) -> Result<(), SphericalPresentationError> {
         let active_layers = self.spherical_canvas_state.composite_layers().to_vec();
         let opacity = self.spherical_canvas_state.composite_opacity();
         let selected_month = self.spherical_canvas_state.selected_month();
@@ -2113,82 +2174,92 @@ impl TemplateApp {
         let show_mineral_heatmap = self.mineral_view.show_heatmap;
         let focused_species_id = self.mineral_view.focused_species_id.clone();
         let category_filter = self.mineral_view.category_filter;
-        self.spherical_presentation.read_resource(|current| {
-            let Some(presentation) = current.as_ref() else {
-                renderer.clear_composite_overlay();
-                renderer.clear_isoline_segments();
-                return;
-            };
-            if presentation.layers().fill().field_id()
-                == &crate::world::natural::circulation_mean_air_temperature_c_field_id()
+        if presentation.layers().fill().field_id()
+            == &crate::world::natural::circulation_mean_air_temperature_c_field_id()
+        {
+            if let (Some(month), Some(climate)) =
+                (selected_month, presentation.document().climate_snapshot())
             {
-                if let (Some(month), Some(climate)) =
-                    (selected_month, presentation.document().climate_snapshot())
-                {
-                    let m = month.min(crate::world::natural::CLIMATE_MONTH_COUNT - 1);
-                    let monthly_bits: Vec<u32> = climate
-                        .fields()
-                        .monthly_air_temperature_c()
-                        .values()
-                        .iter()
-                        .map(|row| row[m].to_bits())
-                        .collect();
-                    renderer.update_fill_raw_values(&render_state.queue, &monthly_bits);
-                } else {
-                    renderer.update_fill_raw_values(
-                        &render_state.queue,
-                        presentation.layers().fill().raw_values(),
-                    );
-                }
-            }
-            let mute_mineral_backdrop = self.mineral_composite_active();
-            let mineral_overlay = active_minerals.as_deref().and_then(|layer| {
-                (mute_mineral_backdrop || show_mineral_heatmap).then_some(
-                    composite_overlay::MineralOverlayRequest {
-                        mute_backdrop: mute_mineral_backdrop,
-                        show_heatmap: show_mineral_heatmap,
-                        layer,
-                        focused_species_id: focused_species_id.as_deref(),
-                        category_filter,
-                    },
-                )
-            });
-            let clean_base_map =
-                !self.spherical_canvas_state.thematic_fill_active() && !mute_mineral_backdrop;
-            let base_composite = composite_overlay::build_composite_overlay_rgba(
-                presentation,
-                clean_base_map,
-                &active_layers,
-                opacity,
-                selected_month,
-                mineral_overlay,
-            );
-            if let Some(colors) = self
-                .terrain_sculpt_preview
-                .merge_into_composite_rgba(base_composite)
-            {
-                renderer.set_composite_overlay_colors(
+                let m = month.min(crate::world::natural::CLIMATE_MONTH_COUNT - 1);
+                let monthly_bits: Vec<u32> = climate
+                    .fields()
+                    .monthly_air_temperature_c()
+                    .values()
+                    .iter()
+                    .map(|row| row[m].to_bits())
+                    .collect();
+                renderer.replace_fill_raw_values(
                     &render_state.device,
                     &render_state.queue,
-                    &colors,
-                );
+                    &monthly_bits,
+                )?;
             } else {
-                renderer.clear_composite_overlay();
-            }
-            if isolines_enabled {
-                let styles =
-                    composite_overlay::build_isoline_edge_styles(presentation, selected_month);
-                renderer.set_isoline_segments(
+                renderer.replace_fill_raw_values(
                     &render_state.device,
                     &render_state.queue,
-                    presentation.map(),
-                    presentation.globe(),
-                    &styles,
-                );
-            } else {
-                renderer.clear_isoline_segments();
+                    presentation.layers().fill().raw_values(),
+                )?;
             }
+        }
+        let mute_mineral_backdrop = self.mineral_composite_active();
+        let mineral_overlay = active_minerals.as_deref().and_then(|layer| {
+            (mute_mineral_backdrop || show_mineral_heatmap).then_some(
+                composite_overlay::MineralOverlayRequest {
+                    mute_backdrop: mute_mineral_backdrop,
+                    show_heatmap: show_mineral_heatmap,
+                    layer,
+                    focused_species_id: focused_species_id.as_deref(),
+                    category_filter,
+                },
+            )
         });
+        let clean_base_map =
+            !self.spherical_canvas_state.thematic_fill_active() && !mute_mineral_backdrop;
+        let base_composite = composite_overlay::build_composite_overlay_rgba(
+            presentation,
+            clean_base_map,
+            &active_layers,
+            opacity,
+            selected_month,
+            mineral_overlay,
+        );
+        if let Some(colors) = self
+            .terrain_sculpt_preview
+            .merge_into_composite_rgba(base_composite)
+        {
+            renderer.set_composite_overlay_colors(
+                &render_state.device,
+                &render_state.queue,
+                &colors,
+            )?;
+        } else {
+            renderer.clear_composite_overlay();
+        }
+        self.upload_isolines(presentation, renderer, render_state)
+    }
+
+    fn upload_isolines(
+        &self,
+        presentation: &PublishedSphericalPresentation,
+        renderer: &mut crate::gpu::spherical::SphericalFieldRenderer,
+        render_state: &RenderState,
+    ) -> Result<(), SphericalPresentationError> {
+        if self.spherical_canvas_state.show_isolines() {
+            let styles = composite_overlay::build_isoline_edge_styles(
+                presentation,
+                self.spherical_canvas_state.selected_month(),
+            );
+            renderer.set_isoline_segments(
+                &render_state.device,
+                &render_state.queue,
+                presentation.map(),
+                presentation.globe(),
+                &styles,
+            )?;
+        } else {
+            renderer.clear_isoline_segments();
+        }
+        Ok(())
     }
 
     /// Returns the formation profile surface of the selected tier and radius, from the
@@ -2409,8 +2480,12 @@ impl TemplateApp {
                 .map_err(|error| {
                     // Surface the report's error diagnostics: "inspect the
                     // report diagnostics" is useless if nothing displays them.
-                    let mut message = error.to_string();
-                    if let crate::app::SphericalPresentationError::Build(failure) = &error {
+                    let error = AppRuntimeError::SphericalPresentation(error);
+                    let mut message = installation_error(&error);
+                    if let AppRuntimeError::SphericalPresentation(
+                        SphericalPresentationError::Build(failure),
+                    ) = &error
+                    {
                         for diagnostic in failure.report.diagnostics().iter().filter(|diagnostic| {
                             diagnostic.severity() == crate::engine::DiagnosticSeverity::Error
                         }) {
@@ -2781,7 +2856,7 @@ impl TemplateApp {
                     pending.cancellation.cancel();
                     self.authoring.invalidate_build();
                     if let Some((_, completion)) = &mut pending.completion {
-                        completion.result = Err("世界构建线程意外终止".to_owned());
+                        completion.result = Err(WORLD_WORKER_STOPPED.to_owned());
                     }
                 }
             }
@@ -2874,7 +2949,8 @@ impl TemplateApp {
                 let orphaned = std::mem::take(&mut self.stage_cache);
                 self.stage_cache =
                     settle_world_build_stage_cache(orphaned, pending.retained_stage_cache, false);
-                self.spherical_runtime_error = Some("世界构建线程意外终止".to_owned());
+                log::error!("world build worker disconnected before completion");
+                self.spherical_runtime_error = Some(WORLD_WORKER_STOPPED.to_owned());
                 if let Some(observation) = self.build_observation.take() {
                     observation.worker_exited();
                     observation.emit(observation.termination.unwrap_or(BuildOutcome::Failed));
@@ -3019,65 +3095,44 @@ impl TemplateApp {
                 .ensure_publication_current(expected)
                 .map_err(SphericalPresentationError::from)?;
         }
-        let mut renderer = crate::gpu::spherical::SphericalFieldRenderer::new(
-            &render_state.device,
-            render_state.target_format,
-        );
-        let mut gpu = SphericalRendererPreparer::new(
-            &mut renderer,
-            &render_state.device,
-            &render_state.queue,
-        );
-        #[cfg(test)]
-        if failure == MigrationFailurePoint::GpuPrepare {
-            gpu.fail_next_prepare_for_test();
-        }
-        #[cfg(not(test))]
-        let _ = failure;
-        let view = self.spherical_canvas_state.presentation_view_state();
-        let published = self.spherical_presentation.read_resource(|current| {
-            PublishedSphericalPresentation::prepare_detached_world(
-                candidate,
-                if pending.replacement {
-                    current.as_ref()
-                } else {
-                    None
-                },
-                view,
-                self.spherical_canvas_state.field_state(),
-                &mut gpu,
-            )
-        })?;
-        if let Some(bundle) = completion.amplified.as_ref() {
-            let projected = crate::view::project_amplified_map(&bundle.mesh, view.projection());
-            let (map_origin, globe_anchor) = self.amplified_detail_anchors();
-            renderer
-                .set_amplified_map_mesh(
+        let (renderer, published, cuts) =
+            crate::gpu::spherical::checked_upload(&render_state.device, || {
+                let mut renderer = crate::gpu::spherical::SphericalFieldRenderer::new(
+                    &render_state.device,
+                    render_state.target_format,
+                );
+                let mut gpu = SphericalRendererPreparer::new(
+                    &mut renderer,
                     &render_state.device,
                     &render_state.queue,
-                    &bundle.mesh,
-                    &projected,
-                    map_origin,
-                )
-                .map_err(SphericalPresentationError::from)?;
-            drop(projected);
-            renderer
-                .set_amplified_globe_mesh(
-                    &render_state.device,
-                    &render_state.queue,
-                    &bundle.mesh,
-                    globe_anchor,
-                )
-                .map_err(SphericalPresentationError::from)?;
-            Self::upload_river_segments_for_view(
-                Some((&bundle.rivers, bundle.river_radius_m)),
-                view.projection(),
-                &mut renderer,
-                render_state,
-            );
-        }
-        Self::upload_coastline_segments(&published, &mut renderer, render_state);
-        Self::upload_human_markers(&published, &mut renderer, render_state);
+                );
+                #[cfg(test)]
+                if failure == MigrationFailurePoint::GpuPrepare {
+                    gpu.fail_next_prepare_for_test();
+                }
+                #[cfg(not(test))]
+                let _ = failure;
+                let view = self.spherical_canvas_state.presentation_view_state();
+                let published = self.spherical_presentation.read_resource(|current| {
+                    PublishedSphericalPresentation::prepare_detached_world(
+                        candidate,
+                        if pending.replacement {
+                            current.as_ref()
+                        } else {
+                            None
+                        },
+                        view,
+                        self.spherical_canvas_state.field_state(),
+                        &mut gpu,
+                    )
+                })?;
+                let cuts =
+                    self.upload_bundle(completion.amplified.as_ref(), &mut renderer, render_state)?;
+                Self::upload_coastline_segments(&published, &mut renderer, render_state)?;
+                Self::upload_human_markers(&published, &mut renderer, render_state)?;
+                Ok::<_, SphericalPresentationError>((renderer, published, cuts))
+            })
+            .map_err(SphericalPresentationError::from)??;
         Ok(PreparedWorldPublication {
             token: completion.token,
             cancellation: pending.cancellation.clone(),
@@ -3086,6 +3141,7 @@ impl TemplateApp {
             expected_packet,
             stage_cache: completion.stage_cache,
             amplified: completion.amplified,
+            cuts,
             graph: match self.authoring.draft().world_pipeline {
                 WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
                 WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
@@ -3139,6 +3195,7 @@ impl TemplateApp {
             .with_resource(|current| *current = Some(prepared.published));
         self.published_world_token = Some(prepared.token);
         self.store_amplified_bundle(prepared.amplified);
+        self.amplified_cuts = prepared.cuts;
         self.stage_cache = prepared.stage_cache;
         self.spherical_inspector_cache = SphericalInspectorCache::default();
         self.active_runtime_graph = Some(prepared.graph);
@@ -3397,7 +3454,7 @@ impl TemplateApp {
             observation.worker_exited();
         }
         let install = if cancellation.is_cancelled() {
-            Err(AppRuntimeError::WorldBuild("已取消本次世界构建".to_owned()))
+            Err(AppRuntimeError::WorldBuild(WORLD_CANCELLED.to_owned()))
         } else if completion.token != token || !self.authoring.accepts(token) {
             Err(AppRuntimeError::StaleWorldBuild)
         } else if let Err(error) = &completion.result {
@@ -3449,7 +3506,7 @@ impl TemplateApp {
                 self.build_observation = None;
             }
         }
-        self.spherical_runtime_error = install.err().map(|error| error.to_string());
+        self.spherical_runtime_error = install.as_ref().err().map(installation_error);
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -3464,7 +3521,7 @@ impl TemplateApp {
                 Ok(())
             }
             Err(error) => {
-                self.spherical_runtime_error = Some(error.to_string());
+                self.spherical_runtime_error = Some(installation_error(&error));
                 Err(error)
             }
         }
@@ -3534,29 +3591,32 @@ impl TemplateApp {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let mut egui_renderer = render_state.renderer.write();
-        let renderer = egui_renderer
-            .callback_resources
-            .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
-            .ok_or(AppRuntimeError::MissingSphericalRenderer)?;
-        let mut gpu = SphericalRendererPreparer::new(
-            &mut *renderer,
-            &render_state.device,
-            &render_state.queue,
-        );
-        let reconciled_state = self.spherical_presentation.with_resource(|current| {
-            let current = current
-                .as_mut()
-                .ok_or(AppRuntimeError::MissingSphericalPublication)?;
-            current.try_replace(candidate, &mut gpu)?;
-            Ok::<_, AppRuntimeError>(current.state().clone())
-        })?;
-        self.store_amplified_bundle(amplified);
-        self.upload_amplified_display(renderer, render_state, None)
-            .map_err(SphericalPresentationError::from)?;
-        drop(egui_renderer);
-        self.spherical_canvas_state
-            .replace_field_state(reconciled_state);
+        self.update_display(
+            render_state,
+            false,
+            |app, current, target| {
+                let cuts = app.upload_bundle(amplified.as_ref(), target, render_state)?;
+                let mut gpu = SphericalRendererPreparer::new(
+                    target,
+                    &render_state.device,
+                    &render_state.queue,
+                );
+                let published = current.detached_replacement(candidate, &mut gpu)?;
+                Self::upload_coastline_segments(&published, target, render_state)?;
+                Self::upload_human_markers(&published, target, render_state)?;
+                target.clear_composite_overlay();
+                target.clear_isoline_segments();
+                Ok((published, amplified, cuts))
+            },
+            |app, current, (published, bundle, cuts)| {
+                app.spherical_canvas_state
+                    .replace_field_state(published.state().clone());
+                app.spherical_canvas_state.mark_composite_dirty();
+                *current = published;
+                app.store_amplified_bundle(bundle);
+                app.amplified_cuts = cuts;
+            },
+        )?;
         self.active_runtime_graph = Some(match self.authoring.draft().world_pipeline {
             WorldPipeline::SekaiAtlas => AppRuntimeGraph::SekaiAtlas,
             WorldPipeline::Formation => AppRuntimeGraph::SphericalFormation,
@@ -3567,15 +3627,154 @@ impl TemplateApp {
         Ok(())
     }
 
+    // Every late upload is bound to one precise CPU/GPU packet, including
+    // selection-only swaps where the map geometry revision does not change.
+    fn update_display<T>(
+        &mut self,
+        rs: &RenderState,
+        projection_only: bool,
+        stage: impl FnOnce(
+            &Self,
+            &PublishedSphericalPresentation,
+            &mut crate::gpu::spherical::SphericalFieldRenderer,
+        ) -> Result<T, SphericalPresentationError>,
+        commit: impl FnOnce(&mut Self, &mut PublishedSphericalPresentation, T),
+    ) -> Result<(), AppRuntimeError> {
+        let publication = self.spherical_presentation.clone();
+        let mut target = {
+            let read = rs.renderer.read();
+            let live = read
+                .callback_resources
+                .get::<crate::gpu::spherical::SphericalFieldRenderer>()
+                .ok_or(AppRuntimeError::MissingSphericalRenderer)?;
+            live.staged_target(projection_only)
+        };
+        let (expected, prepared) = publication.read_resource(|current| {
+            let current = current
+                .as_ref()
+                .ok_or(AppRuntimeError::MissingSphericalPublication)?;
+            let packet = Arc::clone(current.gpu_packet_arc());
+            target
+                .ensure_publication_current(&packet)
+                .map_err(SphericalPresentationError::from)?;
+            let prepared = crate::gpu::spherical::checked_upload(&rs.device, || {
+                stage(self, current, &mut target)
+            })
+            .map_err(SphericalPresentationError::from)??;
+            Ok::<_, AppRuntimeError>((packet, prepared))
+        })?;
+        let mut write = rs.renderer.write();
+        let live = write
+            .callback_resources
+            .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
+            .ok_or(AppRuntimeError::MissingSphericalRenderer)?;
+        live.ensure_publication_current(&expected)
+            .map_err(SphericalPresentationError::from)?;
+        publication.with_resource(|current| {
+            let current = current
+                .as_mut()
+                .ok_or(AppRuntimeError::MissingSphericalPublication)?;
+            if !Arc::ptr_eq(current.gpu_packet_arc(), &expected) {
+                return Err(AppRuntimeError::StaleWorldBuild);
+            }
+            live.commit_staged(target);
+            commit(self, current, prepared);
+            Ok(())
+        })
+    }
+
+    fn switch_projection(
+        &mut self,
+        action: SphericalCanvasAction,
+        render_state: &RenderState,
+        failure: MigrationFailurePoint,
+    ) -> Result<(), AppRuntimeError> {
+        let mut canvas = self.spherical_canvas_state.clone();
+        if !canvas
+            .apply(action)
+            .map_err(|e| AppRuntimeError::WorldBuild(e.to_string()))?
+            .map_geometry()
+        {
+            return Ok(());
+        }
+        let view = canvas.presentation_view_state();
+        let projection = view.projection();
+        self.update_display(
+            render_state,
+            true,
+            |app, current, target| {
+                let cuts = if let Some(mesh) = app.amplified_mesh.as_ref() {
+                    let map = crate::view::project_amplified_map(mesh, projection)?;
+                    let (origin, _) = app.amplified_detail_anchors(view);
+                    target.set_amplified_map_mesh(
+                        &render_state.device,
+                        &render_state.queue,
+                        mesh,
+                        &map,
+                        origin,
+                    )?;
+                    Some(map.into_cuts())
+                } else {
+                    None
+                };
+                let mut gpu = SphericalRendererPreparer::new(
+                    target,
+                    &render_state.device,
+                    &render_state.queue,
+                );
+                #[cfg(test)]
+                if failure == MigrationFailurePoint::GpuPrepare {
+                    gpu.fail_next_prepare_for_test();
+                }
+                #[cfg(not(test))]
+                let _ = failure;
+                let published = current.detached_projection(view, &mut gpu)?;
+                canvas.replace_field_state(published.state().clone());
+                Self::upload_river_segments_for_view(
+                    app.river_polylines
+                        .as_deref()
+                        .zip(app.river_radius_m)
+                        .map(|(lines, r)| (lines.as_slice(), r)),
+                    projection,
+                    target,
+                    render_state,
+                )?;
+                Self::upload_coastline_segments(&published, target, render_state)?;
+                Self::upload_human_markers(&published, target, render_state)?;
+                // The active monthly fill and composite are field data. Preserve
+                // both and leave any pending field refresh for its own transaction.
+                app.upload_isolines(&published, target, render_state)?;
+                Ok((published, canvas, cuts))
+            },
+            |app, current, (published, canvas, cuts)| {
+                *current = published;
+                app.spherical_canvas_state = canvas;
+                app.amplified_cuts = cuts;
+            },
+        )
+    }
+
     fn apply_spherical_action(&mut self, action: SphericalCanvasAction) {
         let Some(render_state) = self.render_state.clone() else {
-            self.spherical_runtime_error = Some("球面呈现缺少 wgpu render state".to_owned());
+            self.spherical_runtime_error = Some(display_update_error(
+                AppRuntimeError::MissingSphericalRenderer,
+            ));
             return;
         };
         if matches!(action, SphericalCanvasAction::RegenerateAsSpherical) {
-            // Rebuilds run on a worker thread so the UI keeps rendering
-            // the current world during the solve.
             self.request_spherical_world_build();
+            return;
+        }
+        if matches!(
+            action,
+            SphericalCanvasAction::SetProjectionKind(_)
+                | SphericalCanvasAction::CenterMeridianAndReset(_)
+                | SphericalCanvasAction::SetCentralMeridianRadians(_)
+        ) {
+            self.spherical_runtime_error = self
+                .switch_projection(action, &render_state, MigrationFailurePoint::None)
+                .err()
+                .map(display_update_error);
             return;
         }
 
@@ -3584,7 +3783,9 @@ impl TemplateApp {
             .callback_resources
             .get_mut::<crate::gpu::spherical::SphericalFieldRenderer>()
         else {
-            self.spherical_runtime_error = Some("球面 callback renderer 尚未注册".to_owned());
+            self.spherical_runtime_error = Some(display_update_error(
+                AppRuntimeError::MissingSphericalRenderer,
+            ));
             return;
         };
         let result = self.spherical_presentation.with_resource(|current| {
@@ -3603,42 +3804,12 @@ impl TemplateApp {
         });
         match result {
             Ok(invalidation) => {
-                let mut runtime_error = None;
-                // The amplified map mesh is projection-bound; re-project it
-                // whenever the cell map geometry was replaced so both display
-                // modes stay valid after a projection or meridian change.
-                if invalidation.map_geometry() {
-                    if let Some(mesh) = self.amplified_mesh.clone() {
-                        let projection = self
-                            .spherical_canvas_state
-                            .presentation_view_state()
-                            .projection();
-                        let (map_origin, _) = self.amplified_detail_anchors();
-                        let projected = crate::view::project_amplified_map(&mesh, projection);
-                        if let Err(error) = renderer.set_amplified_map_mesh(
-                            &render_state.device,
-                            &render_state.queue,
-                            &mesh,
-                            &projected,
-                            map_origin,
-                        ) {
-                            runtime_error = Some(error.to_string());
-                        }
-                    }
-                    self.upload_river_segments(renderer, &render_state);
-                    self.spherical_presentation.read_resource(|current| {
-                        if let Some(published) = current.as_ref() {
-                            Self::upload_coastline_segments(published, renderer, &render_state);
-                            Self::upload_human_markers(published, renderer, &render_state);
-                        }
-                    });
-                    self.spherical_canvas_state.mark_overlay_dirty();
-                } else if invalidation.field_layers() {
+                if invalidation.field_layers() {
                     self.spherical_canvas_state.mark_overlay_dirty();
                 }
-                self.spherical_runtime_error = runtime_error;
+                self.spherical_runtime_error = None;
             }
-            Err(error) => self.spherical_runtime_error = Some(error),
+            Err(error) => self.spherical_runtime_error = Some(display_update_error(error)),
         }
     }
 
@@ -3750,6 +3921,7 @@ impl TemplateApp {
                                     self.amplified_context.as_deref(),
                                     self.amplified_pick_batches.as_deref(),
                                     self.amplified_mesh.as_deref(),
+                                    self.amplified_cuts.as_ref(),
                                     self.mineral_composite_active(),
                                 ),
                                 presentation,
@@ -4866,6 +5038,7 @@ impl eframe::App for TemplateApp {
                             self.amplified_context.as_deref(),
                             self.amplified_pick_batches.as_deref(),
                             self.amplified_mesh.as_deref(),
+                            self.amplified_cuts.as_ref(),
                             self.mineral_composite_active(),
                         ),
                         presentation,
@@ -5586,7 +5759,7 @@ impl eframe::App for TemplateApp {
                                         ui.add_space(6.0);
                                         ui.colored_label(
                                             crate::ui::theme::rgb(p.status_error),
-                                            status,
+                                            runtime_status_text(status),
                                         );
                                     }
 
@@ -8693,6 +8866,188 @@ mod natural_app_tests {
             initial_hash: 0,
             pick_batches: Vec::new(),
         }
+    }
+
+    #[test]
+    fn switch_projection_reuses_installed_globe_and_field_uploads() {
+        let rs = request_test_render_state();
+        let mut app = create_from_persisted(TemplateApp::default(), &rs);
+        app.apply_spherical_action(SphericalCanvasAction::SelectOverlay(Some(
+            boundary_strength_field_id(),
+        )));
+        assert!(app.spherical_runtime_error.is_none());
+        app.sync_composite_overlay_if_needed();
+        let counters = || {
+            rs.renderer
+                .read()
+                .callback_resources
+                .get::<crate::gpu::spherical::SphericalFieldRenderer>()
+                .unwrap()
+                .upload_counters()
+        };
+        let before = counters();
+        assert!(before.globe_overlay_instances > 0);
+        app.switch_projection(
+            SphericalCanvasAction::SetCentralMeridianRadians(0.75),
+            &rs,
+            MigrationFailurePoint::None,
+        )
+        .unwrap();
+        let after = counters();
+        assert_eq!(after.map_geometry, before.map_geometry + 1);
+        assert_eq!(
+            after.map_overlay_instances,
+            before.map_overlay_instances + 1
+        );
+        assert_eq!(after.globe_geometry, before.globe_geometry);
+        assert_eq!(
+            after.globe_overlay_instances,
+            before.globe_overlay_instances
+        );
+        assert_eq!(after.fill_field, before.fill_field);
+        assert_eq!(after.diagnostics, before.diagnostics);
+        assert_eq!(after.palettes, before.palettes);
+    }
+
+    #[test]
+    fn center_meridian_and_reset_commits_both_or_neither() {
+        let rs = request_test_render_state();
+        let mut app = create_from_persisted(TemplateApp::default(), &rs);
+        app.apply_spherical_action(SphericalCanvasAction::PanMap {
+            delta: [0.125, 0.125],
+        });
+        let before = app.spherical_canvas_state.clone();
+        let action = SphericalCanvasAction::CenterMeridianAndReset(0.75);
+        assert!(app
+            .switch_projection(action.clone(), &rs, MigrationFailurePoint::GpuPrepare)
+            .is_err());
+        assert_eq!(app.spherical_canvas_state, before);
+        app.apply_spherical_action(SphericalCanvasAction::CenterMeridianAndReset(f64::NAN));
+        assert_eq!(app.spherical_canvas_state, before);
+        assert!(app.spherical_runtime_error.is_some());
+        app.apply_spherical_action(action);
+        assert!(app.spherical_runtime_error.is_none());
+        let view = app.spherical_canvas_state.presentation_view_state();
+        assert_eq!(view.projection().central_meridian(), 0.75);
+        assert_eq!(view.map_camera().pan(view.projection().kind()), [0.; 2]);
+    }
+
+    #[test]
+    fn failed_overlay_candidate_keeps_the_requested_refresh_pending() {
+        let rs = request_test_render_state();
+        let mut app = create_from_persisted(TemplateApp::default(), &rs);
+        app.spherical_canvas_state.mark_overlay_dirty();
+        let result = app.update_display(
+            &rs,
+            false,
+            |_, _, target| {
+                target.set_composite_overlay_colors(&rs.device, &rs.queue, &[[1.; 4]])?;
+                Err::<(), _>(super::SphericalPresentationError::Gpu(
+                    crate::gpu::spherical::SphericalRenderError::InvalidOverlayInstances,
+                ))
+            },
+            |app, _, ()| {
+                app.spherical_canvas_state.take_composite_dirty();
+            },
+        );
+        assert!(result.is_err());
+        assert!(app.spherical_canvas_state.composite_dirty());
+        // A native device error can arrive after all synchronous checks
+        // passed. It must suppress the same commit callback as a typed error.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let result = app.update_display(
+                &rs,
+                false,
+                |_, _, target| {
+                    target.set_composite_overlay_colors(&rs.device, &rs.queue, &[[1.; 4]])?;
+                    let invalid = rs.device.create_buffer(&eframe::wgpu::BufferDescriptor {
+                        label: Some("missing COPY_DST"),
+                        size: 4,
+                        usage: eframe::wgpu::BufferUsages::VERTEX,
+                        mapped_at_creation: false,
+                    });
+                    rs.queue.write_buffer(&invalid, 0, &[0; 4]);
+                    Ok(())
+                },
+                |app, _, ()| {
+                    app.spherical_canvas_state.take_composite_dirty();
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(super::AppRuntimeError::SphericalPresentation(
+                    super::SphericalPresentationError::Gpu(
+                        crate::gpu::spherical::SphericalRenderError::UploadFailed { .. }
+                    )
+                ))
+            ));
+            assert!(app.spherical_canvas_state.composite_dirty());
+        }
+        app.sync_composite_overlay_if_needed();
+        assert!(!app.spherical_canvas_state.composite_dirty());
+    }
+
+    #[test]
+    fn failed_projection_after_detail_upload_keeps_installed_view_and_pick_snapshot() {
+        let rs = request_test_render_state();
+        let mut app = create_from_persisted(TemplateApp::default(), &rs);
+        let candidate = prepare_test_replacement_candidate(
+            &app,
+            RootSeed::new(8),
+            &mut MemoryStageCache::new(),
+        );
+        app.install_replacement_candidate(candidate, &rs, Some(test_amplified_bundle()))
+            .unwrap();
+        let packet = app
+            .spherical_presentation
+            .read_resource(|current| Arc::clone(current.as_ref().unwrap().gpu_packet_arc()));
+        let canvas = app.spherical_canvas_state.clone();
+        let cuts = app.amplified_cuts.clone().unwrap();
+        let mesh = Arc::clone(app.amplified_mesh.as_ref().unwrap());
+        let action = SphericalCanvasAction::SetCentralMeridianRadians(3.1197559463580298);
+        assert!(app
+            .switch_projection(action.clone(), &rs, MigrationFailurePoint::GpuPrepare)
+            .is_err());
+        assert_eq!(app.spherical_canvas_state, canvas);
+        assert_eq!(app.amplified_cuts.as_ref(), Some(&cuts));
+        assert!(Arc::ptr_eq(&mesh, app.amplified_mesh.as_ref().unwrap()));
+        app.spherical_presentation.read_resource(|current| {
+            assert!(Arc::ptr_eq(
+                &packet,
+                current.as_ref().unwrap().gpu_packet_arc()
+            ))
+        });
+        rs.renderer
+            .read()
+            .callback_resources
+            .get::<crate::gpu::spherical::SphericalFieldRenderer>()
+            .unwrap()
+            .ensure_publication_current(&packet)
+            .unwrap();
+        app.apply_spherical_action(action);
+        assert!(app.spherical_runtime_error.is_none());
+        assert_ne!(app.spherical_canvas_state.projection(), canvas.projection());
+        assert_ne!(app.amplified_cuts.as_ref(), Some(&cuts));
+        app.spherical_presentation.read_resource(|current| {
+            let current = current.as_ref().unwrap();
+            assert_eq!(
+                current.map().projection(),
+                app.spherical_canvas_state.projection()
+            );
+            rs.renderer
+                .read()
+                .callback_resources
+                .get::<crate::gpu::spherical::SphericalFieldRenderer>()
+                .unwrap()
+                .ensure_publication_current(current.gpu_packet_arc())
+                .unwrap();
+        });
+        app.apply_spherical_action(SphericalCanvasAction::SetCentralMeridianRadians(f64::NAN));
+        assert_eq!(
+            app.spherical_runtime_error,
+            Some(super::display_update_error("test"))
+        );
     }
 
     fn assert_no_amplified_display_state(app: &TemplateApp) {
