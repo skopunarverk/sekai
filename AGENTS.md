@@ -182,6 +182,17 @@
 - 每次交付都要附上用户验证步骤：如何启动、在哪个面板/视图看、预期看到
   什么。
 
+## 发版与 Changelog 纪律（用户指令，2027-01-02）
+
+- `CHANGELOG.md` 是本项目发版更新日志的**唯一事实源（SSOT）**。
+- 每次发版（包括推送主干触发 Nightly Release、打 `v*` 正式标签发布 Release，
+  或更新外部网盘安装包）前，必须先在 `CHANGELOG.md` 中写清楚本次变更的
+  用户可读更新内容（按新增 / 优化 / 修复分条说明）；面向用户的更新日志严禁
+  暴露内部阶段代号、协议号或底层实现黑话。
+- GitHub Release（含 Nightly 与 `v*` 正式版）正文必须由 `CHANGELOG.md` 对应
+  章节生成（Nightly 读取 `## [Unreleased]`，正式版读取 `## [vX.Y.Z]`），
+  不得仅留默认模板或裸 compare 链接。
+
 ## Agent Guidelines for Rust Code Quality
 
 This document provides guidelines for maintaining high-quality Rust code. These rules MUST be

@@ -246,6 +246,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -261,6 +263,38 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          LAST_TAG="$(git tag -l 'v*' --sort=-creatordate | head -n 1 || true)"
+          SECTION=""
+          if [[ -f CHANGELOG.md ]]; then
+            SECTION="$(awk '
+              /^## \[Unreleased\]/ { in_sec = 1; next }
+              /^## \[/ && in_sec { exit }
+              in_sec { print }
+            ' CHANGELOG.md | sed -e 's/\r$//' -e '/./,$!d')"
+          fi
+          if [[ -z "${SECTION}" && -n "${LAST_TAG}" ]]; then
+            SECTION="$(git log "${LAST_TAG}..HEAD" --no-merges --pretty='- %s' | head -n 30)"
+          fi
+          {
+            echo "## 更新内容 / What's Changed"
+            echo ""
+            if [[ -n "${SECTION}" ]]; then
+              printf '%s\n' "${SECTION}"
+            else
+              echo "- Latest automated build from \`main\`."
+            fi
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 安装说明 / Package Notes"
+            echo "- Desktop archives include the executable, \`SOURCE-OFFER.txt\`, and complete \`licenses/\`."
+            echo "- The standalone Android APK in CI uses a fresh disposable key for each build; keep the local signed build for in-place tablet upgrades."
+            echo ""
+            echo "**Commit:** ${GITHUB_SHA}"
+            if [[ -n "${LAST_TAG}" ]]; then
+              echo "**Full Changelog:** https://github.com/skopunarverk/sekai/compare/${LAST_TAG}...${GITHUB_SHA}"
+            fi
+          } > release-notes.md
           # Delete any prior nightly release and tag so stale bare executables never linger.
           gh release delete nightly --yes --cleanup-tag || true
           git push origin :refs/tags/nightly || true
@@ -268,10 +302,7 @@ jobs:
             --prerelease \
             --target "${GITHUB_SHA}" \
             --title "Nightly Build" \
-            --notes "Automated nightly build from the latest commit on main branch.
-          Desktop archives include the executable, source offer and licenses. The standalone Android APK uses a fresh CI key for each build. Keep the local tablet build installed for in-place upgrades with its original key.
-
-          **Commit:** ${GITHUB_SHA}"
+            --notes-file release-notes.md
 
   release:
     name: Formal Release
@@ -282,6 +313,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -296,10 +329,45 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          TAG_NO_V="${TAG#v}"
+          PREV_TAG="$(git tag -l 'v*' --sort=-creatordate | grep -vxF "${TAG}" | head -n 1 || true)"
+          SECTION=""
+          if [[ -f CHANGELOG.md ]]; then
+            for heading in "${TAG}" "${TAG_NO_V}"; do
+              SECTION="$(awk -v target="## [${heading}]" '
+                index($0, target) == 1 { in_sec = 1; next }
+                /^## \[/ && in_sec { exit }
+                in_sec { print }
+              ' CHANGELOG.md | sed -e 's/\r$//' -e '/./,$!d')"
+              if [[ -n "${SECTION}" ]]; then
+                break
+              fi
+            done
+          fi
+          if [[ -n "${SECTION}" ]]; then
+            {
+              printf '%s\n' "${SECTION}"
+              if [[ -n "${PREV_TAG}" ]]; then
+                echo ""
+                echo "**Full Changelog**: https://github.com/skopunarverk/sekai/compare/${PREV_TAG}...${TAG}"
+              fi
+            } > release-notes.md
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release edit "${TAG}" --title "Sekai ${TAG}" --notes-file release-notes.md
+              gh release upload "${TAG}" release-assets/* --clobber
+            else
+              gh release create "${TAG}" release-assets/* \
+                --title "Sekai ${TAG}" \
+                --notes-file release-notes.md
+            fi
           else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --title "Sekai ${GITHUB_REF_NAME}" \
-              --generate-notes
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              gh release upload "${TAG}" release-assets/* --clobber
+            else
+              gh release create "${TAG}" release-assets/* \
+                --title "Sekai ${TAG}" \
+                --generate-notes
+            fi
           fi
