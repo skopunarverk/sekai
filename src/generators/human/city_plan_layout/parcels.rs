@@ -125,6 +125,7 @@ struct Corridor {
     a: CityPoint2,
     b: CityPoint2,
     half: f32,
+    outer: f32,
 }
 
 type Quad = [CityPoint2; 4];
@@ -202,16 +203,12 @@ impl Occupancy {
     }
 }
 
-/// Remove only empty leaf spans. Shared vertices and both ends of every
-/// realized facade are protected, even on a street with several T junctions.
-pub(super) fn trim_leaves(
-    roads: &mut Vec<CityRoadPolyline>,
-    mut occupied: Vec<Occupancy>,
-    first_outer: usize,
-    outer: &mut Vec<Vec<CityPoint2>>,
-) {
+// With empty occupancy this gives the spans that cannot be shortened even
+// if every removable lane disappears. Adding facades can only extend them.
+fn protect_junctions(roads: &[CityRoadPolyline], occupied: &mut [Occupancy]) {
+    let mut removed = vec![false; roads.len()];
     let mut incidence = std::collections::HashMap::new();
-    for road in roads.iter() {
+    for road in roads {
         for p in &road.points {
             *incidence.entry(p.key()).or_insert(0usize) += 1;
         }
@@ -219,11 +216,8 @@ pub(super) fn trim_leaves(
     // Peel empty leaves to a fixed point before shortening the surviving paths.
     loop {
         let mut changed = false;
-        for (i, r) in roads.iter_mut().enumerate() {
-            if r.kind != CityRoadKind::SecondarySuburb
-                || r.points.is_empty()
-                || occupied[i].0.is_some()
-            {
+        for (i, r) in roads.iter().enumerate() {
+            if r.kind != CityRoadKind::SecondarySuburb || removed[i] || occupied[i].0.is_some() {
                 continue;
             }
             if r.points
@@ -233,7 +227,8 @@ pub(super) fn trim_leaves(
                 .count()
                 < 2
             {
-                for p in r.points.drain(..) {
+                removed[i] = true;
+                for p in &r.points {
                     *incidence.get_mut(&p.key()).expect("published vertex") -= 1;
                 }
                 changed = true;
@@ -243,8 +238,8 @@ pub(super) fn trim_leaves(
             break;
         }
     }
-    for (i, r) in roads.iter_mut().enumerate() {
-        if r.kind != CityRoadKind::SecondarySuburb || r.points.is_empty() {
+    for (i, r) in roads.iter().enumerate() {
+        if r.kind != CityRoadKind::SecondarySuburb || removed[i] {
             continue;
         }
         for (j, p) in r.points.iter().enumerate() {
@@ -252,7 +247,24 @@ pub(super) fn trim_leaves(
                 occupied[i].include(j as f32);
             }
         }
-        let Some((lo, hi)) = occupied[i].0 else {
+    }
+}
+
+/// Remove only empty leaf spans. Shared vertices and both ends of every
+/// realized facade are protected, even on a street with several T junctions.
+pub(super) fn trim_leaves(
+    roads: &mut Vec<CityRoadPolyline>,
+    mut occupied: Vec<Occupancy>,
+    first_outer: usize,
+    outer: &mut Vec<Vec<CityPoint2>>,
+) {
+    protect_junctions(roads, &mut occupied);
+    for (i, (r, span)) in roads.iter_mut().zip(occupied).enumerate() {
+        if r.kind != CityRoadKind::SecondarySuburb {
+            continue;
+        }
+        let Some((lo, hi)) = span.0 else {
+            r.points.clear();
             continue;
         };
         let at = |t: f32| {
@@ -260,7 +272,15 @@ pub(super) fn trim_leaves(
             if t.fract() == 0.0 {
                 r.points[j]
             } else {
-                r.points[j].lerp(r.points[j + 1], t.fract())
+                // Widen before interpolation. Only the final f32 coordinates can
+                // move the trimmed segment appreciably off its reserved axis.
+                let a = r.points[j];
+                let (dx, dy) = r.points[j + 1].offset_from(a);
+                let u = f64::from(t.fract());
+                CityPoint2::new(
+                    (f64::from(a.x_m) + u * dx) as f32,
+                    (f64::from(a.y_m) + u * dy) as f32,
+                )
             }
         };
         let mut path = vec![at(lo)];
@@ -307,6 +327,9 @@ struct Bin {
 
 struct Space<'a> {
     terrain: &'a TerrainView<'a>,
+    roads: &'a [CityRoadPolyline],
+    occupation: Vec<Occupancy>,
+    clearance: f32,
     bins: Vec<Bin>,
     corridors: Vec<Corridor>,
     lots: Vec<Quad>,
@@ -314,18 +337,67 @@ struct Space<'a> {
     stamp: usize,
 }
 
-impl Space<'_> {
+impl<'a> Space<'a> {
+    fn new(
+        terrain: &'a TerrainView<'a>,
+        roads: &'a [CityRoadPolyline],
+        walls: &[CityWallChain],
+    ) -> Self {
+        let mut space = Self {
+            terrain,
+            roads,
+            occupation: vec![Occupancy::default(); roads.len()],
+            clearance: terrain.world_w.max(terrain.world_h) * f32::EPSILON,
+            bins: (0..terrain.gw * terrain.gh)
+                .map(|_| Bin::default())
+                .collect(),
+            corridors: Vec::new(),
+            lots: Vec::new(),
+            seen: Vec::new(),
+            stamp: 0,
+        };
+        for wall in walls {
+            space.reserve(&wall.points, WALL_CLEARANCE_M, None);
+        }
+        protect_junctions(roads, &mut space.occupation);
+        for (id, road) in roads.iter().enumerate() {
+            space.reserve(&road.points, road.width_m * 0.5, Some(id));
+        }
+        space
+    }
+
     fn reserve(&mut self, path: &[CityPoint2], half: f32, owner: Option<usize>) {
-        for w in path.windows(2) {
+        let lane = owner.filter(|&i| self.roads[i].kind == CityRoadKind::SecondarySuburb);
+        // The two facade endpoints may touch different segments. Index the
+        // widest possible frontage reach of this entire road.
+        let buffered = if lane.is_some() {
+            half + self.clearance
+        } else {
+            half
+        };
+        let outer = if owner.is_some() {
+            buffered + EPS
+        } else {
+            half
+        };
+        for (j, w) in path.windows(2).enumerate() {
+            // A movable tip rounds by at most half a coordinate unit per axis.
+            // Shared spans stay fixed. Do not move their buildable boundaries.
+            let movable = lane.is_some_and(|i| {
+                self.occupation[i]
+                    .0
+                    .is_none_or(|(lo, hi)| (j as f32) < lo || (j as f32) >= hi)
+            });
             let id = self.corridors.len();
-            for i in self.terrain.cells(w, half) {
+            for i in self.terrain.cells(w, outer) {
                 self.bins[i].roads.push(id);
             }
             self.corridors.push(Corridor {
                 owner,
                 a: w[0],
                 b: w[1],
-                half,
+                half: if movable { buffered } else { half },
+                outer,
             });
             self.seen.push(0);
         }
@@ -336,7 +408,7 @@ impl Space<'_> {
         }
         // Midpoints of compound wings are stored in f32 after reserving the
         // envelope. Leave one coordinate rounding unit outside independent lots.
-        let clearance = f64::from(self.terrain.world_w * f32::EPSILON);
+        let clearance = f64::from(self.clearance);
         self.stamp += 1;
         for i in self.terrain.cells(r, 0.0) {
             let t = self.terrain;
@@ -366,6 +438,15 @@ impl Space<'_> {
                         corridor.half
                     };
                     if corridor_intersects(r, corridor.a, corridor.b, half) {
+                        return false;
+                    }
+                    // Exclude a second possible owner. Both ends must be in
+                    // range of the same street, possibly on different legs.
+                    if corridor.owner.is_some_and(|id| {
+                        id != owner
+                            && r[0].distance_to_segment(corridor.a, corridor.b) <= corridor.outer
+                            && r[1].distance_to_path(&self.roads[id].points) <= corridor.outer
+                    }) {
                         return false;
                     }
                 }
@@ -704,17 +785,7 @@ pub(super) fn build_rows(
     terrain: &TerrainView<'_>,
     rng: &mut ChaCha8Rng,
 ) -> (Vec<CityBuildingFootprint>, Vec<Occupancy>) {
-    let mut occupation = vec![Occupancy::default(); streets.roads.len()];
-    let mut space = Space {
-        terrain,
-        bins: (0..terrain.gw * terrain.gh)
-            .map(|_| Bin::default())
-            .collect(),
-        corridors: Vec::new(),
-        lots: Vec::new(),
-        seen: Vec::new(),
-        stamp: 0,
-    };
+    let mut space = Space::new(terrain, streets.roads, streets.walls);
     let mut fronts = Vec::new();
     let polygons: Vec<_> = blocks.iter().map(Block::polygon).collect();
     for (i, block) in blocks.iter().enumerate() {
@@ -729,9 +800,6 @@ pub(super) fn build_rows(
             }
         }
     }
-    for wall in streets.walls {
-        space.reserve(&wall.points, WALL_CLEARANCE_M, None);
-    }
     let entrances: Vec<_> = streets
         .roads
         .iter()
@@ -740,7 +808,6 @@ pub(super) fn build_rows(
         .chain(streets.bridgeheads.iter().copied())
         .collect();
     for (road, r) in streets.roads.iter().enumerate() {
-        space.reserve(&r.points, r.width_m * 0.5, Some(road));
         if r.kind != CityRoadKind::MajorArterial && road < streets.first_branch {
             continue;
         }
@@ -876,8 +943,8 @@ pub(super) fn build_rows(
                     continue;
                 };
                 if road.kind == CityRoadKind::SecondarySuburb {
-                    occupation[f.road].record(road, a);
-                    occupation[f.road].record(road, b);
+                    space.occupation[f.road].record(road, a);
+                    space.occupation[f.road].record(road, b);
                 }
                 let use_zone = if f.road >= first_fringe {
                     streets.fringe_uses[f.road - first_fringe].0
@@ -893,7 +960,7 @@ pub(super) fn build_rows(
             }
         }
     }
-    (houses, occupation)
+    (houses, space.occupation)
 }
 
 // Ward.hx-style subtraction in frontage coordinates. Cut a rear corner; each
@@ -1157,6 +1224,45 @@ mod tests {
         let obb = super::super::compute_min_area_obb(&quad);
         assert!(2.0 * obb.half_w.min(obb.half_h) < f64::from(CITY_PLAN_MIN_FRONTAGE_M));
         assert!(street_lot_geometry(&quad).is_none());
+    }
+
+    #[test]
+    fn kosdos_rear_corner_clears_the_trimmed_lane() {
+        // v16 Kosdos, lot 93 and lane 83. Only the first endpoint moves.
+        let p = CityPoint2::new;
+        let lot = [
+            p(548.533_9, 152.261_72),
+            p(544.041_8, 152.263_55),
+            p(544.037_23, 141.038_13),
+            p(548.528_14, 138.230_26),
+        ];
+        let mut roads = vec![CityRoadPolyline {
+            points: vec![p(548.035_64, 128.932_39), p(536.545_65, 155.416_61)],
+            kind: CityRoadKind::SecondarySuburb,
+            width_m: 2.0 * REGULAR_STREET_HALF_M,
+            entry_label: None,
+        }];
+        let (world_w, world_h) =
+            CityBoundaryConditions::window_dimensions_for_tier(SettlementTier::Town);
+        let terrain = TerrainView {
+            gw: 1,
+            gh: 1,
+            world_w,
+            world_h,
+            cell_m: world_w,
+            elevation_m: &[0.],
+            slope_deg: &[0.],
+            grad_x: &[0.],
+            grad_y: &[0.],
+            surface: &[crate::world::human::CitySurfaceKind::DryLand],
+            dist_water_m: &[world_w],
+        };
+        let fits = Space::new(&terrain, &roads, &[]).fits(&lot, 1);
+        assert!(!roads[0].crosses_footprint(&lot));
+        let occupied = vec![Occupancy(Some((0.182_018_47, 1.0)))];
+        trim_leaves(&mut roads, occupied, 1, &mut Vec::new());
+        assert!(roads[0].crosses_footprint(&lot));
+        assert!(!fits);
     }
 
     #[test]
